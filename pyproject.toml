@@ -24,6 +24,9 @@ include = ["medivote*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q --strict-markers -p no:cacheprovider"
+# A test that is still running after this many seconds gets the stack of every thread printed
+# (it is not stopped): a hang on a machine nobody can log in to then says where it is.
+faulthandler_timeout = 600
 markers = [
     "slow: long-running tests (large rings, many voters); deselect with -m 'not slow'",
 ]

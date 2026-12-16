@@ -54,7 +54,8 @@ from __future__ import annotations
 from typing import Any, Mapping, NamedTuple
 
 from ..chain.app import BlockContext, ChainApp, TxContext
-from ..chain.state import State
+from ..chain.state import State, StateView
+from ..chain.tx import Tx
 from ..codec import canonical_bytes, tagged_hash
 from ..crypto import dlog
 from ..crypto.elgamal import Ciphertext
@@ -73,10 +74,10 @@ from ..protocol.dkg import (
     verify_commitment_opening,
     verify_shares_msg,
 )
-from ..protocol.election import MODE_ENCRYPTED_RANKING, MODE_PAIRWISE, ElectionConfig
+from ..protocol.election import MAX_TRUSTEES, MODE_ENCRYPTED_RANKING, MODE_PAIRWISE, ElectionConfig
 from ..protocol.pairwise import PairwiseBallot, matrix_from_totals, pairs, verify_pairwise_ballot
-from ..protocol.roll import MIN_ROLL_KEYS, RollEntry, assign_rings, is_ring_index, roll_digest, verify_possession
-from ..tally import TallyResult, tally
+from ..protocol.roll import MIN_ROLL_KEYS, RollEntry, is_ring_index, verify_possession
+from ..tally import MAX_CANDIDATES, TallyResult, tally
 from . import schema
 from .schema import (
     MAX_ACTIVE_ELECTIONS,
@@ -118,7 +119,6 @@ from .schema import (
     k_ring,
     k_rings,
     k_roll,
-    k_roll_prefix,
     k_seed,
     k_seed_share,
     k_totals,
@@ -488,10 +488,12 @@ def _roll_seal(state: State, ctx: TxContext) -> None:
         raise ValidationError("the count does not match the roll on the chain")
     if count < MIN_ROLL_KEYS:
         raise ValidationError(f"a roll needs at least {MIN_ROLL_KEYS} voters")
-    keys = [point_from_hex(value) for _, value in state.iter_prefix(k_roll_prefix(election_id))]
+    # From the stored encodings, not from decoded points: every key was decoded and
+    # proven when it was added, and decoding the whole roll again costs seconds.
+    keys = schema.roll_encodings(state, election_id)
     if len(keys) != count:
         raise ValidationError("the stored roll does not match its count")
-    if roll_digest(keys) != claimed:
+    if schema.roll_digest_of(keys) != claimed:
         raise ValidationError("the digest does not match the roll on the chain")
     # The rings are not assigned here: whoever seals could then choose, by what is on
     # the roll, who hides among whom.  They follow from the ring seed, which the
@@ -538,12 +540,14 @@ def _ring_seed_share(state: State, ctx: TxContext) -> None:
         seed, shared = beacon.ring_seed(
             election_id, digest, config.threshold, keys.verification_keys, partials
         )
-        roll = [point_from_hex(value) for _, value in state.iter_prefix(k_roll_prefix(election_id))]
-        if len(roll) != meta["roll_count"] or roll_digest(roll) != digest:
+        # protocol.roll.assign_rings, on the stored encodings (schema.rings_of): the
+        # whole roll is ordered here, and it must not be decoded into points for it.
+        roll = schema.roll_encodings(state, election_id)
+        if len(roll) != meta["roll_count"] or schema.roll_digest_of(roll) != digest:
             raise ValidationError("the stored roll does not match its seal")
-        rings = assign_rings(election_id, roll, config.ring_size, seed=seed)
+        rings = schema.rings_of(election_id, roll, config.ring_size, seed)
         for index, ring in enumerate(rings):
-            state.set(k_ring(election_id, index), [member.to_hex() for member in ring])
+            state.set(k_ring(election_id, index), [member.hex() for member in ring])
         state.set(k_rings(election_id), [len(ring) for ring in rings])
         state.set(
             k_seed(election_id),
@@ -596,6 +600,12 @@ def _ballot_cast(state: State, ctx: TxContext) -> None:
         ballot = PairwiseBallot.from_obj(raw, config)
     if ballot.key_image.to_hex() != image_hex or ballot.ring_index != ring_index:
         raise ValidationError("malformed ballot")  # unreachable: decoding is strict
+    # The signature must have one response per member of the ring it names.  Checked on
+    # the stored ring before that ring is decoded into points, so that a ballot pays
+    # (see _cost_ballot) for the ring it makes a node decode and check.
+    members = state.get(k_ring(election_id, ballot.ring_index))
+    if not isinstance(members, list) or len(members) != len(ballot.signature.responses):
+        raise ValidationError("the ballot does not verify")  # as from the signature check: it cannot
     ring = load_ring(state, election_id, ballot.ring_index)
     if ring is None:
         raise ValidationError("the ballot names a ring the election does not have")
@@ -1010,17 +1020,160 @@ def end_block(state: State, ctx: BlockContext) -> None:
         _fail(state, election_id, meta, failure, ctx.height)
 
 
+# -- what a transaction may cost ---------------------------------------------------------
+#
+# ``ChainApp`` adds up a cost per transaction and refuses a block over
+# ``params.block_cost_limit`` before it executes any of it.  A unit is about a
+# millisecond of checking on one core.  The numbers below were measured on the
+# reference machine (0.43 ms for a scalar multiplication, 0.09 ms to decode a
+# point) and rounded up by a quarter to a half; tests/unit/test_review_election.py
+# runs a block full of each expensive type and holds it to one millisecond of
+# processor time per unit.
+#
+# A cost is the most the handler can spend on the transaction, valid or not, in
+# any state, and is known before the handler runs.  It is worked out from the
+# transaction and from the *definition* of the election it names, read from
+# the committed state: the number of trustees, the threshold, the number of
+# candidates and the ballot mode.  A definition never changes once it is in
+# the state, so every node gets the same number for the same transaction in
+# the same block.  A transaction that names an election the committed state
+# does not have can only be valid if that election was created earlier in the
+# same block.  A ballot or a decryption share for it is then refused before
+# any cryptography (it is not open, and not closed), so these cost 1; every
+# other type is charged as for the largest election there can be (32 trustees,
+# threshold 32, 64 candidates), because a whole ceremony and a roll can follow
+# their election into the block that creates it.
+
+
+def _length(value: object, most: int) -> int:
+    """``len(value)`` for a list, capped at ``most``; 0 for anything else."""
+    return min(len(value), most) if isinstance(value, list) else 0
+
+
+def _field(value: object, key: str) -> object:
+    return value.get(key) if isinstance(value, dict) else None
+
+
+def election_tx_cost(view: StateView, tx: Tx) -> int:
+    """What an election transaction counts towards the work limit of its block.
+
+    ``view`` is the committed state (``app.state``).  Never raises for a
+    transaction of one of the election types, whatever its payload holds;
+    always at least 1.  See the comment above for what the number means and
+    docs/TRANSACTIONS.md ("Cost") for the table.
+    """
+    payload = tx.payload
+    kind = tx.type
+    if kind == schema.TX_ELECTION_CREATE:
+        definition = _field(payload, "config")
+        # Decoding a definition: about 0.25 ms per trustee (two keys) and little else.
+        trustees = _length(_field(definition, "trustees"), MAX_TRUSTEES)
+        return 3 + trustees // 3 + _length(_field(definition, "candidates"), MAX_CANDIDATES) // 16
+    election_id = _field(payload, "election_id")
+    if not schema.is_hex(election_id, 64):
+        return 1
+    assert isinstance(election_id, str)
+    stored = view.get(k_config(bytes.fromhex(election_id)))
+    if isinstance(stored, dict):
+        n = _length(stored.get("trustees"), MAX_TRUSTEES)
+        candidates = _length(stored.get("candidates"), MAX_CANDIDATES)
+        threshold = stored.get("threshold")
+        t = threshold if is_int(threshold, 1, MAX_TRUSTEES) else MAX_TRUSTEES
+        assert isinstance(t, int)
+        ranked = stored.get("ballot_mode") == MODE_ENCRYPTED_RANKING
+    elif kind in (schema.TX_BALLOT_CAST, schema.TX_DECRYPT_SHARE):
+        return 1
+    else:
+        n, candidates, t, ranked = MAX_TRUSTEES, MAX_CANDIDATES, MAX_TRUSTEES, True
+    # Every handler loads the definition; decoding it is the price of a cold cache.
+    base = 2 + n // 3 + candidates // 16
+    if kind == schema.TX_DKG_PRECOMMIT:
+        return base
+    if kind == schema.TX_DKG_COMMIT:
+        # Decoding the coefficients sent, one proof of knowledge, and, for the commitment
+        # that completes the set, ceremony_result: n proofs and n sums of t terms.
+        sent = _length(_field(_field(payload, "commitment"), "coefficients"), 255)
+        return base + 2 + max(sent, t) // 4 + n + (n * t) // 8
+    if kind == schema.TX_DKG_SHARES:
+        sent = _length(_field(_field(payload, "shares"), "boxes"), 255)
+        return base + 2 + sent // 4 + n
+    if kind == schema.TX_DKG_COMPLAINT:
+        return base + 5 + n
+    if kind == schema.TX_DKG_READY:
+        return base + 3 + n // 8
+    if kind == schema.TX_ROLL_ADD:
+        entries = _length(_field(payload, "entries"), MAX_ROLL_ADD)
+        return base + 1 + entries + entries // 4
+    if kind == schema.TX_ROLL_SEAL:
+        count = _field(payload, "count")
+        keys = count if is_int(count, 0, MAX_ROLL_KEYS) else 0
+        assert isinstance(keys, int)
+        return base + 2 + keys // 100
+    if kind == schema.TX_RING_SEED_SHARE:
+        # Any share can be the one that reaches the threshold and orders the whole roll.
+        # The size of the roll is final once the committed state says it is sealed;
+        # before that (a seal earlier in the same block) the largest roll is assumed.
+        meta = view.get(k_meta(bytes.fromhex(election_id)))
+        keys = MAX_ROLL_KEYS
+        if isinstance(meta, dict) and meta.get("roll_sealed") is True and is_int(meta.get("roll_count"), 0, MAX_ROLL_KEYS):
+            keys = meta["roll_count"]
+        return base + 4 + n // 8 + 2 * t + keys // 80
+    if kind == schema.TX_BALLOT_CAST:
+        ballot = _field(payload, "ballot")
+        # One response per ring member: the handler refuses a signature whose length is
+        # not the size of the ring it names before it decodes that ring.
+        members = _length(_field(_field(ballot, "signature"), "s"), 1024)
+        cost = base + 2 + members + members // 2
+        if ranked:
+            return cost + 3
+        pair_count = candidates * (candidates - 1) // 2
+        triple_count = candidates * (candidates - 1) * (candidates - 2) // 6
+        return cost + pair_count + PAIRWISE_PROOF_COST * (pair_count + triple_count)
+    if kind == schema.TX_DECRYPT_SHARE:
+        points = _length(_field(_field(payload, "batch"), "points"), 4096)
+        # Per position, in tenths: decoding its point and its base and its part of the
+        # batch proof (5); when it reaches the threshold, the proofs of the `t` batches
+        # that decide it once more and their combination (4 each: see the limit below);
+        # and in encrypted_ranking mode the ballot it opens (12: the ballot is decoded
+        # and its box verified again).  Per batch: `t` proofs' fixed part (2 each).
+        #
+        # LIMIT.  This covers the earlier batches only when they are cut like this one
+        # (`t - 1` batches over the same positions).  combine_batches verifies every
+        # earlier batch that decides one of this batch's positions *in full*, however
+        # the other trustees cut theirs: a batch of one position can set off `t - 1`
+        # proofs of 512 points, a batch of 512 positions `512 * (t - 1)` small proofs.
+        # That work is not bounded by anything in this transaction and no cost declared
+        # here covers it; see docs/TRANSACTIONS.md ("Cost") and
+        # tests/unit/test_review_election.py (the strict xfail).
+        tenths = points * (5 + 4 * t + (12 if ranked else 1))
+        return base + 3 + 2 * t + (tenths + 9) // 10
+    return 1
+
+
+#: Units per 0/1 proof of a pairwise ballot (``bitproof.verify_in_set_batch``).
+PAIRWISE_PROOF_COST = 3
+
+
 def install(app: ChainApp) -> None:
-    """Register every election transaction handler and the end-of-block hook on ``app``."""
-    app.register(schema.TX_ELECTION_CREATE, _election_create, signed=True)
-    app.register(schema.TX_DKG_PRECOMMIT, _dkg_precommit, signed=True)
-    app.register(schema.TX_DKG_COMMIT, _dkg_commit, signed=True)
-    app.register(schema.TX_DKG_SHARES, _dkg_shares, signed=True)
-    app.register(schema.TX_DKG_COMPLAINT, _dkg_complaint, signed=True)
-    app.register(schema.TX_DKG_READY, _dkg_ready, signed=True)
-    app.register(schema.TX_ROLL_ADD, _roll_add, signed=True)
-    app.register(schema.TX_ROLL_SEAL, _roll_seal, signed=True)
-    app.register(schema.TX_RING_SEED_SHARE, _ring_seed_share, signed=True)
-    app.register(schema.TX_BALLOT_CAST, _ballot_cast, signed=False)
-    app.register(schema.TX_DECRYPT_SHARE, _decrypt_share, signed=True)
+    """Register every election transaction handler, its cost and the end-of-block hook on ``app``.
+
+    The cost of a transaction is :func:`election_tx_cost` with the
+    application's committed state: every node of a chain installs the same
+    handlers with the same costs.
+    """
+
+    def cost(tx: Tx) -> int:
+        return election_tx_cost(app.state, tx)
+
+    app.register(schema.TX_ELECTION_CREATE, _election_create, signed=True, cost=cost)
+    app.register(schema.TX_DKG_PRECOMMIT, _dkg_precommit, signed=True, cost=cost)
+    app.register(schema.TX_DKG_COMMIT, _dkg_commit, signed=True, cost=cost)
+    app.register(schema.TX_DKG_SHARES, _dkg_shares, signed=True, cost=cost)
+    app.register(schema.TX_DKG_COMPLAINT, _dkg_complaint, signed=True, cost=cost)
+    app.register(schema.TX_DKG_READY, _dkg_ready, signed=True, cost=cost)
+    app.register(schema.TX_ROLL_ADD, _roll_add, signed=True, cost=cost)
+    app.register(schema.TX_ROLL_SEAL, _roll_seal, signed=True, cost=cost)
+    app.register(schema.TX_RING_SEED_SHARE, _ring_seed_share, signed=True, cost=cost)
+    app.register(schema.TX_BALLOT_CAST, _ballot_cast, signed=False, cost=cost)
+    app.register(schema.TX_DECRYPT_SHARE, _decrypt_share, signed=True, cost=cost)
     app.on_end_block(end_block)

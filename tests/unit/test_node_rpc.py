@@ -773,17 +773,17 @@ class FakeWriter:
 
 def test_an_answer_is_handed_over_completely_or_dropped_never_left_queued_behind_a_closed_connection(tmp_path, monkeypatch):
     waits = []
-    real_wait_for = asyncio.wait_for
+    real_within = rpc_module.within
 
-    def recording_wait_for(awaitable, timeout):
-        waits.append((getattr(awaitable, "__name__", ""), timeout))
-        return real_wait_for(awaitable, timeout)
+    def recording_within(seconds, awaitable):
+        waits.append((getattr(awaitable, "__name__", ""), seconds))
+        return real_within(seconds, awaitable)
 
     async def scenario():
         timeouts = FAST.__class__(**{**FAST.__dict__, "rpc_request_ms": 200})
         async with serving(tmp_path, timeouts=timeouts) as (node, chain):
             monkeypatch.setattr(rpc_module, "MIN_SEND_RATE", 1000)
-            monkeypatch.setattr(rpc_module.asyncio, "wait_for", recording_wait_for)
+            monkeypatch.setattr(rpc_module, "within", recording_within)
             for takes in (True, False):
                 reader = asyncio.StreamReader()
                 reader.feed_data(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")

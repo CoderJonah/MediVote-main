@@ -14,11 +14,22 @@ same height give the same answers.
 
 Routes
 ------
-``GET  /v1/status``            ``{chain_id, height, tip_hash, genesis_hash, validators_hash, time_ms}``
+``GET  /v1/status``            ``{chain_id, height, tip_hash, genesis_hash, validators_hash, time_ms}``, and
+                               ``signing_blocked`` while this node's validator may not sign (below)
 ``GET  /v1/blocks/<height>``   ``{block, commit}``: hex of ``Block.encode()`` and of the commit's canonical JSON
 ``POST /v1/txs``               body ``{"tx": "<hex of Tx.encode()>"}`` -> ``{tx_id, content_id}``
 ``GET  /v1/txs/<tx_id>``       ``{height, index, tx, proof}`` (Merkle proof under the header's ``tx_root``)
 ``GET  /v1/state?key=<key>``   ``{key, value, height, state_root, proof}``; ``value`` and ``proof`` null when absent
+
+``signing_blocked`` is the one thing in ``/v1/status`` that is about this node
+and not about the chain.  It is left out while nothing keeps the node from
+signing (also for a node that has no validator key and never signs): the
+answer then has exactly the six fields it always had, for clients that compare
+the whole answer.  Otherwise it is one sentence that says why this validator
+follows the chain without signing at the height being decided (its sign guard
+rules the height out after a restore or a lost guard file,
+``ChainDriver.signing_blocked``; or its consensus log failed,
+``ChainDriver.wal_error``).
 
 ``add_route`` adds more.  A handler is a plain function of a :class:`Request`
 that returns a JSON value or raises :class:`RpcError`.
@@ -53,6 +64,16 @@ What a hostile client meets
   and answers ``503 busy`` with a ``Retry-After`` meanwhile.  So whatever is
   asked and however often, costly answers take at most about a fifth of the
   loop's time.  Paths that are not costly are never refused for this.
+* *Costly transactions.*  Validating a submitted transaction also runs on
+  that loop, and a ballot with a large ring takes about half a second to
+  refuse.  The work is bounded by the driver, not here: a node builds its
+  driver with ``check_budget`` (``medivote.node.service``; one block's worth
+  of work between two blocks unless ``limits.tx_check_budget`` says
+  otherwise), and what is submitted beyond it is answered ``503
+  mempool_full`` with a ``Retry-After`` and is not looked at, not even its
+  signature.  The same budget covers what peers pass on.  An ``RpcServer``
+  over a driver that was built without a budget validates everything it is
+  sent.
 * *Reflected values.*  Nothing from a request is ever put into a response
   header.  Error messages are fixed sentences or the chain's own validation
   messages, cut to 512 printable characters, and always inside JSON.
@@ -88,6 +109,7 @@ from ..chain.store import NotFound
 from ..chain.tx import Tx
 from ..codec import MAX_SAFE_INT, canonical_bytes, from_hex, to_hex
 from ..errors import EncodingError, MediVoteError, ValidationError
+from .aio import stop_tasks, within
 from .config import check_allowed_hosts
 from .static import MAX_STATIC_BYTES, STATIC_CSP, StaticFiles  # noqa: F401 - both names stay importable from here
 
@@ -137,11 +159,12 @@ _LOG = logging.getLogger(__name__)
 class RpcError(MediVoteError):
     """An error a handler wants the client to see: HTTP status, a short code, a message."""
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str, retry_after: Optional[int] = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.retry_after = retry_after  # seconds, sent as ``Retry-After``; ``None``: no such header
 
 
 @dataclass(frozen=True)
@@ -289,7 +312,7 @@ class RpcServer:
 
     def _status(self, request: Request) -> Any:
         genesis = self._driver.genesis
-        return {
+        answer: dict[str, Any] = {
             "chain_id": genesis.chain_id,
             "genesis_hash": to_hex(genesis.hash()),
             "height": request.height,
@@ -297,6 +320,21 @@ class RpcServer:
             "tip_hash": to_hex(self._driver.store.tip_hash),
             "validators_hash": to_hex(genesis.validators_hash),
         }
+        blocked = self._signing_blocked()
+        if blocked is not None:
+            answer["signing_blocked"] = blocked  # only then: a healthy node's answer keeps its shape
+        return answer
+
+    def _signing_blocked(self) -> Optional[str]:
+        """Why this node's validator signs nothing at the height being decided, or ``None``.
+
+        The sign guard's reason first (a restore, a lost or old guard file), then a
+        failed consensus log.  The sentences are the driver's own: they name heights
+        and what the operator has to do, never a path or a key.
+        """
+        driver = self._driver
+        reason = driver.signing_blocked or driver.wal_error
+        return None if reason is None else _printable(reason, MAX_ERROR_CHARS)
 
     def _block(self, request: Request) -> Any:
         text = request.params["height"]
@@ -322,7 +360,12 @@ class RpcServer:
         try:
             self._submit(tx)
         except MempoolFull as exc:
-            raise RpcError(503, "mempool_full", "the node has no room for more transactions now") from exc
+            # No room, or the node has validated as much as it may before the next block
+            # (``ChainDriver(check_budget=...)``): either way the next block changes it.
+            wait = -(-self._driver.genesis.params.block_interval_ms // 1000)
+            raise RpcError(
+                503, "mempool_full", "the node has no room for more transactions now", max(1, min(wait, 3600))
+            ) from exc
         except ValidationError as exc:
             raise RpcError(400, "invalid_tx", str(exc)) from exc
         return {"content_id": to_hex(tx.content_id), "tx_id": to_hex(tx.tx_id)}
@@ -442,7 +485,11 @@ class RpcServer:
             return _error(404, "not_found", "no such route")
         except RpcError as exc:
             status = exc.status if exc.status in _REASONS and exc.status >= 400 else 500
-            return _error(status, str(exc.code), str(exc.message))
+            refused = _error(status, str(exc.code), str(exc.message))
+            wait = getattr(exc, "retry_after", None)
+            if isinstance(wait, int) and not isinstance(wait, bool) and 0 < wait <= 86_400:
+                return _Response(refused.status, refused.body, retry_after=wait)
+            return refused
         except NotFound:
             return _error(404, "not_found", "not found")
         except Exception:  # noqa: BLE001 - whatever went wrong, the client learns nothing about it
@@ -552,7 +599,7 @@ class RpcServer:
                 response = _error(503, "busy", "too many connections")
             else:
                 try:
-                    response = await asyncio.wait_for(self._read_request(reader), self._timeout)
+                    response = await within(self._timeout, self._read_request(reader))
                 except asyncio.TimeoutError:
                     response = _error(408, "timeout", "the request took too long")
                 except (asyncio.IncompleteReadError, OSError):
@@ -562,14 +609,14 @@ class RpcServer:
             writer.transport.set_write_buffer_limits(high=0)
             rendered = self._render(response)
             writer.write(rendered)
-            await asyncio.wait_for(writer.drain(), self._timeout + len(rendered) / MIN_SEND_RATE)
+            await within(self._timeout + len(rendered) / MIN_SEND_RATE, writer.drain())
             sent = True
             if self._open <= 2 * self._max_connections:
                 # Closing with unread input makes the system reset the connection, which can
                 # destroy the answer on its way.  Say "done", then swallow a bounded rest.
                 if writer.can_write_eof():
                     writer.write_eof()
-                await asyncio.wait_for(self._discard(reader), min(self._timeout, LINGER_S))
+                await within(min(self._timeout, LINGER_S), self._discard(reader))
         except (asyncio.TimeoutError, OSError):
             pass
         finally:
@@ -589,6 +636,13 @@ class RpcServer:
     # -- life cycle ----------------------------------------------------------------------------
 
     async def start(self) -> None:
+        if not is_loopback_host(self._host):
+            # Whoever embeds the server hears it too, not only the command line's user.
+            _LOG.warning(
+                "the HTTP API listens on %s, not on loopback: it has no TLS and no authentication%s",
+                _printable(self._host, 255),
+                "" if self._hosts is not None else ", and it answers under any Host name",
+            )
         self._server = await asyncio.start_server(
             self._serve, host=self._host, port=self._port, limit=self._max_header
         )
@@ -598,13 +652,10 @@ class RpcServer:
         if server is None:
             return
         server.close()
-        tasks = list(self._connections)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks, timeout=max(1.0, self._timeout))  # each ends at its next wait
+        # Each connection ends at its next wait; one that does not is cancelled again, then left.
+        await stop_tasks(list(self._connections), what="HTTP connection", patience=max(1.0, self._timeout))
         try:
-            await asyncio.wait_for(server.wait_closed(), 1.0)
+            await within(1.0, server.wait_closed())
         except (asyncio.TimeoutError, OSError):
             pass
 

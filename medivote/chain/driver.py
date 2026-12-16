@@ -236,7 +236,7 @@ from typing import Callable, Optional, Union
 from ..codec import MAX_SAFE_INT
 from ..crypto.sigs import SigningKey
 from ..errors import ChainError, MediVoteError, StorageError, ValidationError
-from .app import ChainApp
+from .app import DEFAULT_TX_COST, ChainApp
 from .block import Block, commit_finalises, commit_hash, compute_tx_root
 from .commit import Commit
 from .consensus import (
@@ -1164,8 +1164,10 @@ class ChainDriver:
         within one block interval of its clock, whichever ends first), one
         transaction and then only as many as cost no more than the budget
         together (``ChainApp.tx_cost``; a refused one has cost its work
-        too).  Beyond it ``MempoolFull`` is raised without looking at the
-        transaction, which is not remembered as refused.
+        too, and so has one that turns out to be queued already under
+        another signature, or to find no room).  Beyond it ``MempoolFull`` is
+        raised without looking at the transaction, not even at its
+        signature, and it is not remembered as refused.
         """
         if not isinstance(tx, Tx):
             raise ValidationError("not a transaction")
@@ -1184,6 +1186,21 @@ class ChainDriver:
         refused = pool.rejected_by_id(tx.tx_id)  # these very bytes again: not even a signature check
         if refused is not None:
             raise ValidationError(f"rejected recently: {refused}")
+        # From here on a transaction costs real work, and the first of it is its signature check.
+        # The budget is therefore asked now and not after that check: signed transactions with a
+        # signature that is new (and wrong) every time would otherwise each be verified, budget or not.
+        if self._check_budget is not None:
+            try:
+                cost = self._app.tx_cost(tx)
+            except ValidationError:
+                cost = DEFAULT_TX_COST  # no handler, or no cost: refused below, after a signature check at most
+            if self._check_spent and self._check_spent + cost > self._check_budget:
+                # Nothing was learnt about the transaction: it is not remembered as refused.
+                raise MempoolFull(
+                    "this node has validated as many transactions as it may before the next block; "
+                    "send it again later"
+                )
+            self._check_spent += cost  # spent whether the transaction turns out valid or not
         forged = tx.is_signed and not tx.signature_valid()  # shares its content id with the real one
         if not forged:
             if tx.content_id in pool:
@@ -1196,17 +1213,7 @@ class ChainDriver:
         if not pool.has_room_for(tx):
             raise MempoolFull("the mempool is full")
         try:
-            if self._check_budget is not None:
-                cost = self._app.tx_cost(tx)
-                if self._check_spent and self._check_spent + cost > self._check_budget:
-                    raise MempoolFull(
-                        "this node has validated as many transactions as it may before the next block; "
-                        "send it again later"
-                    )
-                self._check_spent += cost  # spent whether the transaction turns out valid or not
             self._app.check_tx(tx, time_ms=now)
-        except MempoolFull:
-            raise  # nothing was learnt about the transaction: it is not remembered as refused
         except ValidationError as exc:
             pool.remember_reject(tx, str(exc))
             raise

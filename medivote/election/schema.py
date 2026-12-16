@@ -49,13 +49,14 @@ computes.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..chain.state import StateView
 from ..codec import canonical_bytes, canonical_loads, from_hex, tagged_hash
 from ..crypto.group import Point
 from ..errors import CryptoError, EncodingError, ValidationError
 from ..protocol import beacon, decryption
+from ..protocol import roll as _roll
 from ..protocol.election import ELECTION_ID_BYTES, ElectionConfig
 
 # -- transaction types ---------------------------------------------------------
@@ -519,6 +520,67 @@ def load_bases(view: StateView, election_id: bytes, first: int, count: int) -> l
             raise ValidationError("stored decryption base is corrupt") from exc
         position += len(take)
     return bases
+
+
+def roll_encodings(view: StateView, election_id: bytes) -> list[bytes]:
+    """The 33-byte encoding of every key on the roll, in state order (by x-coordinate).
+
+    Read from the state as they are: every one was decoded and its proof of
+    possession checked when ``roll_add`` put it there, so nothing here costs
+    a square root.  (Decoding 20,000 keys into points takes about two
+    seconds on a node whose cache is cold; a digest and the rings need only
+    the bytes.)
+    """
+    out: list[bytes] = []
+    for _, value in view.iter_prefix(k_roll_prefix(election_id)):
+        if not is_point_hex(value):
+            raise ValidationError("a stored roll key is corrupt")
+        out.append(bytes.fromhex(value))
+    return out
+
+
+def roll_digest_of(encodings: Iterable[bytes]) -> bytes:
+    """``protocol.roll.roll_digest`` of the keys with these encodings, without decoding them.
+
+    Equal, for encodings of distinct usable points, to
+    ``roll_digest(Point.from_bytes(e) for e in encodings)``: the digest is a
+    tagged hash of the sorted encodings and of nothing else.
+    """
+    return _roll._digest(encodings)
+
+
+def rings_of(election_id: bytes, encodings: Sequence[bytes], ring_size: int, seed: bytes) -> list[list[bytes]]:
+    """``protocol.roll.assign_rings(election_id, keys, ring_size, seed=seed)`` on encodings.
+
+    The same rule, step for step (see the module docstring of
+    :mod:`medivote.protocol.roll`), for a roll the chain has sealed: at least
+    two keys, all distinct, no two with one x-coordinate (the state keeps a
+    roll key under its x-coordinate, so both hold by construction, and both
+    are checked again here).  Returns the rings as lists of encodings in the
+    order ``assign_rings`` puts the members.  tests/unit/test_review_election.py
+    compares the two functions on every shape of roll.
+    """
+    election = check_id(election_id)
+    size = _roll.check_ring_size(ring_size)
+    chosen = _roll.check_ring_seed(seed)
+    if chosen is None:
+        raise ValidationError("the rings of an election need its ring seed")
+    keys = list(encodings)
+    if len(keys) < _roll.MIN_ROLL_KEYS:
+        raise ValidationError(f"a roll needs at least {_roll.MIN_ROLL_KEYS} keys")
+    if any(not isinstance(key, bytes) or len(key) != 33 or key[0] not in (2, 3) for key in keys):
+        raise ValidationError("a stored roll key is corrupt")
+    if len({key[1:] for key in keys}) != len(keys):
+        raise ValidationError("two roll keys share an x-coordinate")
+    digest = _roll._digest(keys)
+    ordered = sorted(
+        keys, key=lambda key: (tagged_hash(_roll._TAG_ORDER_SEEDED, election, digest, chosen, key), key)
+    )
+    runs = [ordered[start : start + size] for start in range(0, len(ordered), size)]
+    if len(runs) > 1 and len(runs[-1]) < _roll.min_ring_members(size):
+        tail = runs.pop()
+        runs[-1] = runs[-1] + tail
+    return [sorted(run) for run in runs]
 
 
 def decode_hash(value: object, what: str) -> bytes:

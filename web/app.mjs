@@ -397,18 +397,32 @@ export function start(doc, environment = browserEnvironment(doc)) {
 
       // Whether the two winners agree, and the explanation of the count.  The
       // page's own sentence comes from the numbers of the result; an
-      // explanation file is laid out by tallyview.mjs once its numbers are
-      // found to be the ones of this result.
+      // explanation (from a file the voter chose, else from the node) is laid
+      // out by tallyview.mjs once its numbers are found to be the ones of
+      // this result.  Its sentences are never checked: the page says whose they are.
       say($('agreement-output'), agreementSentence(result));
       const file = $('explanation-file').files?.[0];
-      if (!file) {
-        say($('explanation-output'), 'No explanation file was chosen. If the organisers published one, choose it above and show the result again.');
-        return;
+      let parsed;
+      if (file) {
+        parsed = parseExplanation(new TextDecoder().decode(await environment.readFile(file)));
+      } else {
+        let fromNode;
+        try {
+          fromNode = await session.loadExplanation();
+        } catch (error) {
+          // The result above stays: only the explanation is missing.
+          say($('explanation-output'), `The node's explanation of the count could not be loaded. ${explain(error)}`);
+          return;
+        }
+        if (!fromNode.found) {
+          say($('explanation-output'), 'No explanation file was chosen, and the node has no explanation of this count. If the organisers published one, choose it above and show the result again.');
+          return;
+        }
+        parsed = { ok: true, obj: fromNode.explanation };
       }
-      const parsed = parseExplanation(new TextDecoder().decode(await environment.readFile(file)));
       const explained = parsed.ok ? explainedResult(parsed.obj, summary.result, summary.candidates) : parsed;
       if (!explained.ok) {
-        say($('explanation-output'), `The explanation file is not shown. ${explained.problem}`);
+        say($('explanation-output'), `${file ? 'The explanation file' : "The node's explanation"} is not shown. ${explained.problem}`);
         return;
       }
       if (explained.agreement.length > 0) fill($('agreement-output'), ...explained.agreement.map((text) => el(doc, 'p', text)));
@@ -417,7 +431,7 @@ export function start(doc, environment = browserEnvironment(doc)) {
         el(
           doc,
           'p',
-          'This explanation comes from the file you chose. Its candidates and its numbers (the head-to-head table, the winners, the counting rule) were compared with the result above and are the same. Its sentences were written by the counting software and are not checked by this page.',
+          `This explanation comes from ${file ? 'the file you chose' : 'the node'}. Its candidates and its numbers (the head-to-head table, the winners, the counting rule) were compared with the result above and are the same. Its sentences were written by the counting software and are not checked by this page.`,
         ),
         ...renderSections(doc, explained.sections),
       );

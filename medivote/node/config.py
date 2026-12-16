@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Optional, Union
 
 from ..chain.consensus import TimeoutConfig
-from ..chain.genesis import read_file_bounded, write_file_atomic
+from ..chain.genesis import MAX_BLOCK_COST_LIMIT, read_file_bounded, write_file_atomic
 from ..codec import from_hex, to_hex
 from ..crypto.sigs import PUBLIC_KEY_BYTES, is_weak_public_key
 from ..errors import EncodingError, StorageError, ValidationError
@@ -166,7 +166,15 @@ class Timeouts:
 
 @dataclass(frozen=True)
 class Limits:
-    """Every size and count limit.  ``max_frame_bytes`` 0 means: derived from the chain's block size."""
+    """Every size and count limit.  ``max_frame_bytes`` 0 means: derived from the chain's block size.
+
+    ``tx_check_budget`` is the most work the node spends on validating submitted
+    transactions (from HTTP clients and from peers together) between two blocks, in the
+    units of the chain's block work limit (``ChainDriver(check_budget=...)``); 0 means:
+    that limit itself, one block's worth.  Beyond it a submission is answered "try again
+    later" without being looked at, so that no stream of transactions, however costly
+    each is to refuse, keeps the node from voting in time.
+    """
 
     max_frame_bytes: int = 0
     max_peers: int = 64
@@ -179,9 +187,11 @@ class Limits:
     rpc_max_connections: int = 64
     snapshot_every: int = 1
     snapshots_kept: int = 2
+    tx_check_budget: int = 0
 
     def __post_init__(self) -> None:
         bounds = {
+            "tx_check_budget": (0, MAX_BLOCK_COST_LIMIT),
             "max_frame_bytes": (0, 256 * 1024 * 1024),
             "max_peers": (1, 1024),
             "peer_queue": (1, 1_000_000),

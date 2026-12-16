@@ -24,7 +24,7 @@ main_module = sys.modules["medivote.cli.main"]
 
 PASSWORD = "correct horse battery staple"
 OTHER_PASSWORD = "Tr0ub4dor&3 is a different one"
-GROUPS = ["backup", "genesis", "keys", "node", "store", "tally"]
+GROUPS = ["audit", "backup", "election", "genesis", "keys", "node", "store", "tally"]
 #: Environment variables the tests name with --password-env; the command line knows no name by itself.
 PASSWORD_VAR = "MEDIVOTE_TEST_PASSWORD"
 NEW_PASSWORD_VAR = "MEDIVOTE_TEST_NEW_PASSWORD"

@@ -90,7 +90,7 @@ from typing import Any, Callable, TypeVar, Union
 
 from ..codec import canonical_bytes, canonical_loads, from_hex, to_hex
 from ..crypto.group import Point
-from ..crypto.threshold import DkgCommitment
+from ..crypto.threshold import DkgCommitment, PartialDecryption
 from ..errors import MediVoteError, ValidationError
 from ..protocol.ballot import RankedBallot
 from ..protocol.decryption import DecryptionBatch
@@ -101,6 +101,10 @@ from ..protocol.roll import RollEntry
 from ..tally import MAX_BALLOTS, MAX_CANDIDATES
 
 TRANSCRIPT_VERSION = 1
+#: Version of a record that also carries the commit-then-reveal ceremony
+#: (commitment hashes, salts, proofs of the shares) and the parts of the ring
+#: seed.  ``to_obj`` writes it exactly when the record has those four fields.
+TRANSCRIPT_VERSION_SEEDED = 2
 
 #: Most trustee messages of one kind a transcript may carry (the wire limit
 #: of a trustee index; an election has at most 32 trustees).
@@ -139,7 +143,9 @@ _TRANSCRIPT_KEYS = frozenset(
         "version",
     }
 )
+_SEEDED_KEYS = frozenset({"dkg_hashes", "dkg_salts", "ready_proofs", "ring_seed_shares"})
 _RESULT_KEYS = frozenset({"ballots", "pairwise", "rule", "spoiled", "tie_seed", "winner"})
+_PARTIAL_KEYS = frozenset({"index", "point", "proof"})
 
 _T = TypeVar("_T")
 
@@ -322,6 +328,54 @@ def _point_from_obj(value: object, what: str) -> Point:
         raise ValidationError(f"transcript: {what}: {exc}") from exc
 
 
+def _indexed_to_obj(items: object, what: str) -> list[Any]:
+    """``((trustee index, 32 bytes), ...)`` as ``[[index, hex], ...]``."""
+    if not isinstance(items, tuple) or len(items) > MAX_CEREMONY_MESSAGES:
+        raise ValidationError(f"transcript cannot be encoded: {what}")
+    out: list[Any] = []
+    for item in items:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not _is_int(item[0], 1, MAX_CEREMONY_MESSAGES)
+            or not isinstance(item[1], bytes)
+            or len(item[1]) != DIGEST_BYTES
+        ):
+            raise ValidationError(f"transcript cannot be encoded: {what}")
+        out.append([item[0], to_hex(item[1])])
+    return out
+
+
+def _indexed_from_obj(raw: object, what: str) -> tuple[tuple[int, bytes], ...]:
+    if not isinstance(raw, list) or len(raw) > MAX_CEREMONY_MESSAGES:
+        raise ValidationError(f"transcript: {what} must be a list of [trustee, hex] pairs")
+    out: list[tuple[int, bytes]] = []
+    for item in raw:
+        if (
+            not isinstance(item, list)
+            or len(item) != 2
+            or not _is_int(item[0], 1, MAX_CEREMONY_MESSAGES)
+            or not isinstance(item[1], str)
+            or len(item[1]) != 2 * DIGEST_BYTES
+        ):
+            raise ValidationError(f"transcript: {what} must be a list of [trustee, hex] pairs")
+        try:
+            out.append((item[0], from_hex(item[1], DIGEST_BYTES)))
+        except MediVoteError as exc:
+            raise ValidationError(f"transcript: {what}: {exc}") from exc
+    return tuple(out)
+
+
+def partial_from_obj(obj: Any) -> PartialDecryption:
+    """Strict decoding of ``{"index", "point", "proof"}``; raises :class:`ValidationError`."""
+    if not isinstance(obj, dict) or set(obj) != _PARTIAL_KEYS:
+        raise ValidationError("malformed partial: need exactly index, point and proof")
+    try:
+        return PartialDecryption.from_obj(obj)
+    except (MediVoteError, TypeError) as exc:
+        raise ValidationError(f"malformed partial: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class ElectionTranscript:
     """Everything public about one election (see the module docstring).
@@ -342,6 +396,26 @@ class ElectionTranscript:
     verification_keys: tuple[Point, ...] | None = None
     roll_digest: bytes | None = None
     ballot_digest: bytes | None = None
+    #: The four fields of a commit-then-reveal ceremony and a seeded roll
+    #: (round 4 chains).  All ``None``: the record does not carry them (the
+    #: older form, wire version 1).  ``dkg_hashes`` and ``dkg_salts`` are
+    #: ``(trustee index, 32 bytes)`` pairs in the order the record accepted
+    #: them; ``ready_proofs`` and ``ring_seed_shares`` are the trustees'
+    #: proofs of their share and their parts of the ring seed.
+    dkg_hashes: tuple[tuple[int, bytes], ...] | None = None
+    dkg_salts: tuple[tuple[int, bytes], ...] | None = None
+    ready_proofs: tuple[PartialDecryption, ...] | None = None
+    ring_seed_shares: tuple[PartialDecryption, ...] | None = None
+
+    @property
+    def seeded(self) -> bool:
+        """True when the record carries the commit-then-reveal and ring seed fields."""
+        return (
+            self.dkg_hashes is not None
+            or self.dkg_salts is not None
+            or self.ready_proofs is not None
+            or self.ring_seed_shares is not None
+        )
 
     def to_obj(self) -> dict[str, Any]:
         """The canonical-JSON-safe form (version 1).
@@ -375,7 +449,30 @@ class ElectionTranscript:
             verification_keys = [
                 _point_to_obj(key, "a verification key") for key in self.verification_keys
             ]
+        extra: dict[str, Any] = {}
+        version = TRANSCRIPT_VERSION
+        if self.seeded:
+            if (
+                self.dkg_hashes is None
+                or self.dkg_salts is None
+                or self.ready_proofs is None
+                or self.ring_seed_shares is None
+            ):
+                raise ValidationError(
+                    "transcript cannot be encoded: give all of dkg_hashes, dkg_salts, "
+                    "ready_proofs and ring_seed_shares, or none"
+                )
+            version = TRANSCRIPT_VERSION_SEEDED
+            extra = {
+                "dkg_hashes": _indexed_to_obj(self.dkg_hashes, "dkg_hashes"),
+                "dkg_salts": _indexed_to_obj(self.dkg_salts, "dkg_salts"),
+                "ready_proofs": _encode_list(self.ready_proofs, "ready_proofs", PartialDecryption),
+                "ring_seed_shares": _encode_list(
+                    self.ring_seed_shares, "ring_seed_shares", PartialDecryption
+                ),
+            }
         return {
+            **extra,
             "ballot_digest": _digest_to_obj(self.ballot_digest, "ballot_digest"),
             "ballots": ballots,
             "decryption_batches": _encode_list(
@@ -394,7 +491,7 @@ class ElectionTranscript:
             "roll": _encode_list(self.roll, "roll", RollEntry),
             "roll_digest": _digest_to_obj(self.roll_digest, "roll_digest"),
             "verification_keys": verification_keys,
-            "version": TRANSCRIPT_VERSION,
+            "version": version,
         }
 
     @classmethod
@@ -406,11 +503,17 @@ class ElectionTranscript:
         against this election, so a ballot of another election or with a
         ciphertext of the wrong size is refused here).
         """
-        if not isinstance(obj, dict) or set(obj) != _TRANSCRIPT_KEYS:
+        if not isinstance(obj, dict) or "version" not in obj:
             raise ValidationError("malformed election transcript")
         version = obj["version"]
-        if isinstance(version, bool) or not isinstance(version, int) or version != TRANSCRIPT_VERSION:
+        if isinstance(version, bool) or not isinstance(version, int) or version not in (
+            TRANSCRIPT_VERSION,
+            TRANSCRIPT_VERSION_SEEDED,
+        ):
             raise ValidationError("unsupported election transcript version")
+        seeded = version == TRANSCRIPT_VERSION_SEEDED
+        if set(obj) != (_TRANSCRIPT_KEYS | _SEEDED_KEYS if seeded else _TRANSCRIPT_KEYS):
+            raise ValidationError("malformed election transcript")
         election = ElectionConfig.from_obj(obj["election"])
         if election.ballot_mode == MODE_ENCRYPTED_RANKING:
 
@@ -452,6 +555,18 @@ class ElectionTranscript:
             verification_keys=verification_keys,
             roll_digest=_digest_from_obj(obj["roll_digest"], "roll_digest"),
             ballot_digest=_digest_from_obj(obj["ballot_digest"], "ballot_digest"),
+            dkg_hashes=_indexed_from_obj(obj["dkg_hashes"], "dkg_hashes") if seeded else None,
+            dkg_salts=_indexed_from_obj(obj["dkg_salts"], "dkg_salts") if seeded else None,
+            ready_proofs=(
+                _decode_list(obj, "ready_proofs", MAX_CEREMONY_MESSAGES, partial_from_obj)
+                if seeded
+                else None
+            ),
+            ring_seed_shares=(
+                _decode_list(obj, "ring_seed_shares", MAX_CEREMONY_MESSAGES, partial_from_obj)
+                if seeded
+                else None
+            ),
         )
 
     def encode(self) -> bytes:

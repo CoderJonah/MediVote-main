@@ -140,7 +140,7 @@ from ..codec import canonical_bytes, tagged_hash
 from ..crypto import dlog
 from ..crypto.elgamal import Ciphertext
 from ..crypto.group import Point, hash_to_point
-from ..crypto.threshold import DkgCommitment
+from ..crypto.threshold import DkgCommitment, PartialDecryption, combine_partials, verify_partial
 from ..errors import MediVoteError
 from ..protocol.ballot import RankedBallot, open_ranked_ballot, verify_ranked_ballot
 from ..protocol.decryption import MAX_BATCH, DecryptionBatch, combine, verify_batch
@@ -185,7 +185,50 @@ DEFAULT_BALLOTS_DIGEST_TAG = "medivote/election/ballot-digest"
 #: ``tagged_hash`` tag of the tie-break seed.
 DEFAULT_TIE_SEED_TAG = "medivote/election/tie-seed"
 
+# The commit-then-reveal ceremony and the ring seed (round 4 chains).  The
+# audit's own copies of the tags; tests compare each derivation below with
+# the protocol's on random inputs.
+#: ``tagged_hash`` tag of the hash a trustee publishes before its commitment.
+TAG_COMMITMENT_HASH = "medivote/dkg/commitment-hash"
+#: ``hash_to_point`` tag of the base of the proof a trustee sends with ``dkg_ready``.
+TAG_SHARE_BASE = "election/share-proof-base"
+#: ``hash_to_point`` tag of the base the trustees multiply to make the ring seed.
+TAG_RING_BASE = "election/ring-seed-base"
+#: ``tagged_hash`` tag of the ring seed.
+TAG_RING_SEED = "medivote/election/ring-seed"
+#: ``tagged_hash`` tag of the context of both kinds of proof, and their purposes.
+TAG_BEACON_CONTEXT = "medivote/beacon/context"
+PURPOSE_RING_SEED = b"ring-seed"
+PURPOSE_READY = b"dkg-ready"
+
 _MAX_LISTED = 5  # how many offending positions a detail names
+
+
+def commitment_hash(election_id: bytes, salt: bytes, commitment: DkgCommitment) -> bytes:
+    """The hash a trustee publishes before its commitment (``dkg_precommit``)."""
+    return tagged_hash(
+        TAG_COMMITMENT_HASH, election_id, salt, canonical_bytes(commitment.to_obj())
+    )
+
+
+def share_proof_base(election_id: bytes) -> Point:
+    """The base of the proof of a share that comes with ``dkg_ready``."""
+    return hash_to_point(TAG_SHARE_BASE, election_id)
+
+
+def ring_seed_base(election_id: bytes, roll_digest_: bytes) -> Point:
+    """The base the trustees multiply by their shares to make the ring seed."""
+    return hash_to_point(TAG_RING_BASE, election_id, roll_digest_)
+
+
+def beacon_context(purpose: bytes, election_id: bytes, base: Point) -> bytes:
+    """The context of a ready proof or of a part of the ring seed."""
+    return tagged_hash(TAG_BEACON_CONTEXT, purpose, election_id, base.to_bytes())
+
+
+def ring_seed_from_point(election_id: bytes, shared: Point) -> bytes:
+    """The ring seed: ``tagged_hash(TAG_RING_SEED, election_id, encoding of x * base)``."""
+    return tagged_hash(TAG_RING_SEED, election_id, shared.to_bytes())
 
 
 def ballots_digest(
@@ -369,6 +412,11 @@ class _State:
     election_key: Point | None = None
     verification_keys: tuple[Point, ...] | None = None
     rings: tuple[tuple[Point, ...], ...] | None = None
+    ring_seed: bytes | None = None
+    roll_keys: tuple[Point, ...] | None = None  # set only when distinct and usable
+    roll_digest: bytes | None = None  # of those keys, recomputed
+    outcome: TallyResult | None = None
+    spoiled: int = 0
     ballots: tuple[Ballot, ...] | None = None  # set only when valid and unique
     digest: bytes | None = None  # of those ballots, recomputed
     tie_broken: bool = False
@@ -563,8 +611,20 @@ def _check_ceremony(transcript: ElectionTranscript, st: _State) -> None:
             )
     st.settle("ceremony.complaints", problems, "no complaints")
 
+    seeded = bool(getattr(transcript, "seeded", False))
+    if seeded:
+        # Every commitment as published, verified or not: a commitment that does
+        # not open its hash is a finding of its own.
+        published: dict[int, DkgCommitment] = {}
+        for item in _seq(transcript.dkg_commitments) or ():
+            if isinstance(item, DkgCommitment) and _is_trustee_index(item.index, n):
+                published.setdefault(item.index, item)
+        _check_precommits(transcript, st, published, n)
+
     if not commitments_ok:
         st.skip("ceremony.keys", "needs one valid commitment per trustee")
+        if seeded:
+            st.skip("ceremony.ready", "needs the verification keys")
         return
     try:
         key, verification_keys = ceremony_result(
@@ -572,6 +632,8 @@ def _check_ceremony(transcript: ElectionTranscript, st: _State) -> None:
         )
     except MediVoteError as exc:
         st.fail("ceremony.keys", f"the commitments do not give a key: {exc}")
+        if seeded:
+            st.skip("ceremony.ready", "needs the verification keys")
         return
     # Everything below is verified against the recomputed keys, whatever the
     # record says its keys are.
@@ -603,6 +665,95 @@ def _check_ceremony(transcript: ElectionTranscript, st: _State) -> None:
             else "; the transcript records no key to compare"
         ),
     )
+    if seeded:
+        _check_ready(transcript, st, n)
+
+
+def _indexed(raw: object, n: int, what: str, problems: _Problems) -> dict[int, bytes]:
+    """``(trustee, 32 bytes)`` pairs as a mapping; a bad or repeated one is a problem."""
+    found: dict[int, bytes] = {}
+    items = _seq(raw)
+    if items is None:
+        problems.append(f"the {what} are not a sequence")
+        return found
+    for position, item in enumerate(items):
+        if (
+            not isinstance(item, (tuple, list))
+            or len(item) != 2
+            or not _is_trustee_index(item[0], n)
+            or not isinstance(item[1], bytes)
+            or len(item[1]) != 32
+        ):
+            problems.append(f"{what} {position} is not 32 bytes from one of the {n} trustees")
+        elif item[0] in found:
+            problems.append(f"{what} {position}: a second one from trustee {item[0]}")
+        else:
+            found[item[0]] = item[1]
+    return found
+
+
+def _check_precommits(
+    transcript: ElectionTranscript, st: _State, commitments: dict[int, DkgCommitment], n: int
+) -> None:
+    """Commit, then reveal: every commitment opens the hash its trustee published first."""
+    election_id = st.election_id
+    assert election_id is not None
+    problems = _Problems()
+    hashes = _indexed(transcript.dkg_hashes, n, "commitment hash", problems)
+    salts = _indexed(transcript.dkg_salts, n, "commitment salt", problems)
+    for i in range(1, n + 1):
+        if i not in hashes:
+            problems.append(f"no commitment hash from trustee {i}")
+            continue
+        commitment = commitments.get(i)
+        if commitment is None:
+            continue  # reported by ceremony.commitments
+        if i not in salts:
+            problems.append(f"no salt for the commitment of trustee {i}")
+            continue
+        try:
+            opened = commitment_hash(election_id, salts[i], commitment) == hashes[i]
+        except (MediVoteError, TypeError, AttributeError, ValueError):
+            opened = False  # a hand-built commitment that has no encoding
+        if not opened:
+            problems.append(
+                f"the commitment of trustee {i} and its salt do not open the hash the trustee "
+                "published before any commitment was visible"
+            )
+    st.settle(
+        "ceremony.precommit",
+        problems,
+        f"each of {n} commitments opens the hash its trustee published first",
+    )
+
+
+def _check_ready(transcript: ElectionTranscript, st: _State, n: int) -> None:
+    """Every trustee proved that it holds the share behind its verification key."""
+    election_id, keys = st.election_id, st.verification_keys
+    assert election_id is not None and keys is not None
+    base = share_proof_base(election_id)
+    context = beacon_context(PURPOSE_READY, election_id, base)
+    problems = _Problems()
+    proven: set[int] = set()
+    proofs = _seq(transcript.ready_proofs)
+    if proofs is None:
+        problems.append("the proofs of the shares are not a sequence")
+    for position, proof in enumerate(proofs or ()):
+        if not isinstance(proof, PartialDecryption) or not _is_trustee_index(proof.index, n):
+            problems.append(f"proof {position} is not from one of the {n} trustees")
+        elif proof.index in proven:
+            problems.append(f"proof {position}: a second proof from trustee {proof.index}")
+        elif not verify_partial(keys[proof.index - 1], base, proof, context):
+            problems.append(
+                f"proof {position}: trustee {proof.index} did not prove the share behind its "
+                "verification key"
+            )
+        else:
+            proven.add(proof.index)
+    for i in range(1, n + 1):
+        if i not in proven:
+            problems.append(f"no valid proof of its share from trustee {i}")
+    st.settle("ceremony.ready", problems, f"each of {n} trustees proved that it holds its share")
 
 
 # -- 3. the roll ---------------------------------------------------------------------
@@ -667,11 +818,21 @@ def _check_roll(transcript: ElectionTranscript, st: _State) -> None:
                 f"keys ({digest.hex()}): the roll is not the sealed roll",
             )
 
+    seeded = bool(getattr(transcript, "seeded", False))
     if not usable:
+        if seeded:
+            st.skip("ring.seed", "needs a roll of distinct, usable keys")
         st.skip("roll.rings", "needs a roll of distinct, usable keys")
         return
+    st.roll_keys = tuple(keys)
+    seed: bytes | None = None
+    if seeded:
+        seed = _check_ring_seed(transcript, st, keys)
+        if seed is None:
+            st.skip("roll.rings", "needs the ring seed: without it the roll has no rings")
+            return
     try:
-        rings = assign_rings(election_id, keys, config.ring_size)
+        rings = assign_rings(election_id, keys, config.ring_size, seed=seed)
     except MediVoteError as exc:
         st.fail("roll.rings", f"the roll cannot be split into rings: {exc}")
         return
@@ -680,8 +841,82 @@ def _check_roll(transcript: ElectionTranscript, st: _State) -> None:
     st.ok(
         "roll.rings",
         f"{len(rings)} rings of {sizes[0]} to {sizes[-1]} keys recomputed from {len(keys)} keys"
+        + (
+            " and the ring seed"
+            if seeded
+            else " (the record carries no ring seed: assigned as a chain without one does)"
+        )
         + ("" if distinct else " (the roll itself failed a check)"),
     )
+
+
+def _check_ring_seed(
+    transcript: ElectionTranscript, st: _State, keys: Sequence[Point]
+) -> bytes | None:
+    """The ring seed recomputed from the trustees' parts, or ``None`` (reported)."""
+    config, election_id = st.config, st.election_id
+    assert config is not None and election_id is not None
+    verification_keys = st.verification_keys
+    if verification_keys is None:
+        st.skip("ring.seed", "needs the trustees' verification keys")
+        return None
+    n, threshold = len(config.trustees), config.threshold
+    try:
+        digest = roll_digest(keys)
+    except MediVoteError as exc:
+        st.fail("ring.seed", f"the roll has no digest: {exc}")
+        return None
+    st.roll_digest = digest
+    base = ring_seed_base(election_id, digest)
+    context = beacon_context(PURPOSE_RING_SEED, election_id, base)
+    problems = _Problems()
+    parts: dict[int, PartialDecryption] = {}
+    raw = _seq(transcript.ring_seed_shares)
+    if raw is None:
+        problems.append("the parts of the ring seed are not a sequence")
+    for position, part in enumerate(raw or ()):
+        if not isinstance(part, PartialDecryption) or not _is_trustee_index(part.index, n):
+            problems.append(f"part {position} is not from one of the {n} trustees")
+        elif part.index in parts:
+            problems.append(f"part {position}: a second part from trustee {part.index}")
+        elif len(parts) >= threshold:
+            problems.append(
+                f"part {position}: the seed is made from the first {threshold} parts and no "
+                "record accepts another"
+            )
+        elif not verify_partial(verification_keys[part.index - 1], base, part, context):
+            problems.append(
+                f"part {position} (trustee {part.index}) does not verify against the trustee's "
+                "verification key and the sealed roll"
+            )
+        else:
+            parts[part.index] = part
+    if problems.count:
+        st.settle("ring.seed", problems, "")
+        return None
+    if len(parts) < threshold:
+        st.skip(
+            "ring.seed",
+            f"{len(parts)} of the {threshold} parts needed: the ring seed was never made, so "
+            "the roll has no rings",
+        )
+        return None
+    try:
+        shared = combine_partials(list(parts.values()), threshold)
+    except MediVoteError as exc:
+        st.fail("ring.seed", f"the parts do not combine: {exc}")
+        return None
+    if not _usable(shared):
+        st.fail("ring.seed", "the parts combine to the identity")
+        return None
+    seed = ring_seed_from_point(election_id, shared)
+    st.ring_seed = seed
+    st.ok(
+        "ring.seed",
+        f"{threshold} proven parts combine to the ring seed {seed.hex()} "
+        f"(base from the sealed roll's digest {digest.hex()})",
+    )
+    return seed
 
 
 # -- 4. the ballots ------------------------------------------------------------------
@@ -1177,6 +1412,7 @@ def _check_result(transcript: ElectionTranscript, st: _State, params: AuditParam
         tie_seed=seed,
     )
     st.recomputed = recomputed
+    st.outcome, st.spoiled = outcome, spoiled
     st.tie_broken = bool(outcome.tie_broken)
     winner = "nobody" if outcome.winner is None else f"candidate {outcome.winner}"
     st.ok(

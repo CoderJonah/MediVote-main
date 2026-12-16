@@ -50,6 +50,10 @@
 //   (which cannot be proved).  `state_root` and `value` are the node's words
 //   and are not used: the root comes from the verified header and the value
 //   from the proof.
+// * `GET /v1/elections/<id>/explanation` -> `{height, data}` with the
+//   explanation of the count as Python wrote it, 404 until the election is
+//   tallied.  Its sentences cannot be checked here; its numbers are compared
+//   with the proved result by whoever shows it.
 // * An error is `{"error": {"code", "message"}}` with an HTTP status of 400
 //   and above; `not_found` with 404 for what the chain does not have.
 //
@@ -83,10 +87,15 @@ export const PATHS = Object.freeze({
   decryption: (idHex, start, limit) => `/v1/elections/${idHex}/decryption?start=${start}&limit=${limit}`,
   positions: (idHex, first, limit) => `/v1/elections/${idHex}/positions?first=${first}&limit=${limit}`,
   result: (idHex) => `/v1/elections/${idHex}/result`,
+  explanation: (idHex) => `/v1/elections/${idHex}/explanation`,
 });
 
-/** Most entries one page of ballots, decryption batches or positions may ask for. */
-export const MAX_PAGE = 1000;
+/**
+ * Most entries one page of ballots, decryption batches or positions may ask
+ * for: the node's own limit (`MAX_LIMIT` of medivote/node/routes.py), so that
+ * a page this client accepts is never one the node refuses.
+ */
+export const MAX_PAGE = 512;
 
 /** The state keys this client asks proofs for (medivote/election/schema.py). */
 export const STATE_KEYS = Object.freeze({
@@ -113,7 +122,17 @@ const TAG_VALIDATORS = 'medivote/validators';
 const TAG_HEADER = 'medivote/block/header';
 const TAG_VOTE_SIGNATURE = 'medivote/sig/consensus/vote';
 const GENESIS_KEYS = ['admins', 'chain_id', 'genesis_time_ms', 'params', 'validators'];
-const PARAM_KEYS = ['block_interval_ms', 'max_block_bytes', 'max_clock_drift_ms', 'max_tx_bytes', 'max_txs_per_block'];
+/**
+ * The chain parameters of a genesis document (medivote/chain/genesis.py
+ * `ChainParams`): the ones every document has, and the ones that are written
+ * only when they are set.  A light client uses none of them, but the document
+ * is decoded strictly, so both lists must be exactly Python's
+ * (tests/integration/test_web_against_node.py fails when they are not).
+ */
+export const PARAM_KEYS = Object.freeze(['block_interval_ms', 'max_block_bytes', 'max_clock_drift_ms', 'max_tx_bytes', 'max_txs_per_block']);
+export const OPTIONAL_PARAM_KEYS = Object.freeze(['max_block_cost']);
+/** The largest `max_block_cost` a genesis document may set (`MAX_BLOCK_COST_LIMIT` in Python); the smallest is 1. */
+export const MAX_BLOCK_COST = 1000000000;
 const HEADER_KEYS = [
   'chain_id',
   'height',
@@ -181,6 +200,22 @@ export function noneFailed(checks) {
 // -- the genesis document -------------------------------------------------------------------
 
 /**
+ * The `params` of a genesis document: every required key, any of the optional
+ * ones, and nothing else; all of them integers.  An optional parameter is
+ * absent or a number, never `null` (one encoding, as in Python).  Throws ChainError.
+ */
+function checkParams(params) {
+  if (!isPlainObject(params)) throw new ChainError('malformed chain parameters');
+  const optional = OPTIONAL_PARAM_KEYS.filter((key) => Object.hasOwn(params, key));
+  if (!hasExactKeys(params, [...PARAM_KEYS, ...optional]) || !PARAM_KEYS.every((key) => isInt(params[key], 0, Number.MAX_SAFE_INTEGER))) {
+    throw new ChainError('malformed chain parameters');
+  }
+  if (Object.hasOwn(params, 'max_block_cost') && !isInt(params.max_block_cost, 1, MAX_BLOCK_COST)) {
+    throw new ChainError('max_block_cost must be a number of at least 1, or absent');
+  }
+}
+
+/**
  * The parts of a genesis document a light client needs: the chain id and the
  * validator set.  Decoding is strict (canonical JSON, exact key sets, keys in
  * canonical order, no small-order keys, no duplicates).
@@ -217,9 +252,7 @@ export class Genesis {
     if (!hasExactKeys(obj, GENESIS_KEYS)) throw new ChainError('malformed genesis document');
     if (!isChainId(obj.chain_id)) throw new ChainError('invalid chain id');
     if (!isInt(obj.genesis_time_ms, 0, Number.MAX_SAFE_INTEGER)) throw new ChainError('malformed genesis time');
-    if (!hasExactKeys(obj.params, PARAM_KEYS) || !PARAM_KEYS.every((key) => isInt(obj.params[key], 0, Number.MAX_SAFE_INTEGER))) {
-      throw new ChainError('malformed chain parameters');
-    }
+    checkParams(obj.params);
     if (!Array.isArray(obj.admins) || obj.admins.length < 1 || obj.admins.length > MAX_ADMINS) {
       throw new ChainError('malformed administrator list');
     }
@@ -684,9 +717,11 @@ export class NodeClient {
 
   /**
    * The election `idHex`: `{config, status, electionKey, ringSizes,
-   * ballotCount, result, checks}`.  The definition is verified by recomputing
-   * its id.  The election key is verified by a state proof when the node
-   * gives one.  `status`, `ballotCount` and `result` are as the node says.
+   * ballotCount, result, chainTimeMs, checks}`.  The definition is verified by
+   * recomputing its id.  The election key is verified by a state proof when
+   * the node gives one; `chainTimeMs` is then the time of the block it was
+   * proved under (a block the genesis validators signed), else `null`.
+   * `status`, `ballotCount` and `result` are as the node says.
    */
   async election(idHex) {
     requireId(idHex, 'an election id');
@@ -712,6 +747,7 @@ export class NodeClient {
       checks.push(check('the election belongs to the chain of the genesis file', sameChain, sameChain ? '' : `it names chain ${config.chainId}`));
     }
     let electionKey = null;
+    let chainTimeMs = null;
     if (data.election_key !== null && data.election_key !== undefined) {
       electionKey = pointField(data.election_key, 'the node sent a malformed election key');
       const proved = await this.state(STATE_KEYS.electionKey(idHex));
@@ -722,6 +758,9 @@ export class NodeClient {
         const same = isPlainObject(proved.value) && proved.value.election_key === data.election_key;
         const ok = same ? combine(proved.checks) : false;
         checks.push(check(what, ok, same ? describe(proved.checks) : 'the proved state entry holds another key'));
+        // The chain's own clock: the time of the block the key was proved under,
+        // which the validators signed.  Only a verified block's time is kept.
+        if (ok === true) chainTimeMs = (await this.header(proved.height)).header.timeMs;
       }
     }
     const result = isPlainObject(data.result) ? data.result : null;
@@ -739,6 +778,7 @@ export class NodeClient {
       rollSealed: data.roll_sealed === true,
       failure: isPlainObject(data.failure) ? data.failure : null,
       viewHeight,
+      chainTimeMs,
       result,
       checks,
     };
@@ -806,6 +846,33 @@ export class NodeClient {
       result,
       height,
       checks,
+    };
+  }
+
+  /**
+   * `GET /v1/elections/<id>/explanation`: the plain-language explanation of
+   * the count (medivote/tally/report.py `Explanation.to_obj()`), as the node
+   * says it: `{found: true, explanation, height, checks}` with one unverified
+   * check, or `{found: false}` while the election has no result (the node's
+   * 404) or when the node does not have this route.  Nothing in it is proved:
+   * whoever shows it compares its numbers with the proved result first
+   * (ui/result.mjs `explainedResult`).
+   */
+  async explanation(idHex) {
+    requireId(idHex, 'an election id');
+    let answer;
+    try {
+      answer = await this.view(PATHS.explanation(idHex));
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.code === 'not_found')) return { found: false };
+      throw error;
+    }
+    if (!isPlainObject(answer.data)) throw new ChainError('the node sent a malformed explanation');
+    return {
+      found: true,
+      explanation: answer.data,
+      height: answer.height,
+      checks: [check('the explanation of the count', null, "these are the node's own words")],
     };
   }
 

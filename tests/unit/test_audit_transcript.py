@@ -451,3 +451,104 @@ def test_a_larger_election_round_trips_and_verifies() -> None:
     assert report.ok, report.summary()
     assert report.recomputed is not None and report.recomputed.ballots == 40
     assert canonical_loads(canonical_bytes(report.to_obj())) == report.to_obj()
+
+
+# -- version 2: the commit-then-reveal ceremony and the ring seed ---------------------------
+
+
+def _seeded(mode: str = RANKED) -> ElectionTranscript:
+    from medivote.protocol import beacon
+
+    transcript = built(mode).transcript
+    election_id = transcript.election.election_id
+    return replace(
+        transcript,
+        dkg_hashes=((1, bytes([1]) * 32), (2, bytes([2]) * 32)),
+        dkg_salts=((2, bytes([3]) * 32),),
+        ready_proofs=(beacon.ready_proof(election_id, 1, 5),),
+        ring_seed_shares=(beacon.ring_seed_share(election_id, bytes(32), 2, 7),),
+    )
+
+
+def test_a_record_without_the_new_fields_is_still_version_1_byte_for_byte() -> None:
+    transcript = built(RANKED).transcript
+    assert not transcript.seeded and transcript.to_obj()["version"] == 1
+    assert not transcript_module._SEEDED_KEYS & set(transcript.to_obj())
+
+
+@BOTH
+def test_version_2_round_trip(mode: str) -> None:
+    transcript = _seeded(mode)
+    assert transcript.seeded
+    obj = transcript.to_obj()
+    assert obj["version"] == transcript_module.TRANSCRIPT_VERSION_SEEDED == 2
+    assert set(obj) == set(built(mode).transcript.to_obj()) | {"dkg_hashes", "dkg_salts", "ready_proofs", "ring_seed_shares"}
+    assert obj["dkg_hashes"] == [[1, "01" * 32], [2, "02" * 32]] and obj["dkg_salts"] == [[2, "03" * 32]]
+    assert set(obj["ready_proofs"][0]) == set(obj["ring_seed_shares"][0]) == {"index", "point", "proof"}
+    assert ElectionTranscript.from_obj(obj) == transcript
+    assert ElectionTranscript.decode(transcript.encode()) == transcript
+
+
+def test_the_new_fields_come_all_four_or_not_at_all() -> None:
+    transcript = _seeded()
+    for name in ("dkg_hashes", "dkg_salts", "ready_proofs", "ring_seed_shares"):
+        with pytest.raises(ValidationError):
+            replace(transcript, **{name: None}).to_obj()
+        obj = transcript.to_obj()
+        del obj[name]
+        with pytest.raises(ValidationError):
+            ElectionTranscript.from_obj(obj)
+        old = built(RANKED).transcript.to_obj()
+        old[name] = transcript.to_obj()[name]
+        with pytest.raises(ValidationError):  # a version 1 record has exactly the version 1 keys
+            ElectionTranscript.from_obj(old)
+    empty = replace(transcript, dkg_hashes=(), dkg_salts=(), ready_proofs=(), ring_seed_shares=())
+    assert empty.seeded and ElectionTranscript.from_obj(empty.to_obj()) == empty
+
+
+@pytest.mark.parametrize(
+    "name, bad",
+    [
+        ("dkg_hashes", {}),
+        ("dkg_hashes", [[1]]),
+        ("dkg_hashes", [[0, "01" * 32]]),
+        ("dkg_hashes", [[True, "01" * 32]]),
+        ("dkg_hashes", [[1, "01" * 31]]),
+        ("dkg_hashes", [[1, "ZZ" * 32]]),
+        ("dkg_hashes", [[1, "AB" * 32]]),
+        ("dkg_salts", [["1", "01" * 32]]),
+        ("dkg_salts", [[1, 5]]),
+        ("ready_proofs", [{}]),
+        ("ready_proofs", "x"),
+        ("ready_proofs", [{"index": 1, "point": "00", "proof": {}}]),
+        ("ring_seed_shares", [None]),
+        ("ring_seed_shares", [{"index": 1, "point": "02" + "00" * 32, "proof": {}, "extra": 1}]),
+    ],
+)
+def test_version_2_is_strict_about_the_new_fields(name: str, bad: Any) -> None:
+    obj = _seeded().to_obj()
+    obj[name] = bad
+    with pytest.raises(ValidationError):
+        ElectionTranscript.from_obj(obj)
+
+
+def test_what_cannot_be_encoded_in_the_new_fields_is_refused() -> None:
+    transcript = _seeded()
+    for name, bad in (
+        ("dkg_hashes", [(1, bytes(32))]),
+        ("dkg_hashes", ((1, bytes(31)),)),
+        ("dkg_salts", ((0, bytes(32)),)),
+        ("dkg_salts", ((True, bytes(32)),)),
+        ("ready_proofs", ("x",)),
+        ("ring_seed_shares", [transcript.ring_seed_shares[0]]),  # type: ignore[index]
+    ):
+        with pytest.raises(ValidationError):
+            replace(transcript, **{name: bad}).to_obj()
+
+
+def test_other_versions_are_refused() -> None:
+    for version in (0, 3, True, "2", None):
+        obj = _seeded().to_obj()
+        obj["version"] = version
+        with pytest.raises(ValidationError):
+            ElectionTranscript.from_obj(obj)

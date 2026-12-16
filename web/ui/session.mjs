@@ -263,6 +263,42 @@ export class VotingSession {
   // -- steps 4 and 5: build, review, cast -----------------------------------------------------
 
   /**
+   * May a ballot be cast in the loaded election now, as far as this page can
+   * tell?  `{open: true}` or `{open: false, reason}` (a sentence for the voter).
+   *
+   * Two things must agree: the node says the election is `open`, and the
+   * chain's own clock (the time of the verified block the election key was
+   * proved under) is inside the voting period of the verified definition.
+   * The chain refuses a ballot outside the voting period anyway, but a
+   * ballot that was SENT is out of the voter's hands: a node that gets one
+   * before the opening holds a valid ballot it can cast later, whatever the
+   * voter has decided by then.  So none is built, and none is sent.
+   */
+  votingPhase() {
+    const election = this.#requireElection();
+    const { config } = election;
+    const opens = formatTime(config.opensAtMs);
+    const notYet = `Voting in this election has not opened yet (it opens ${opens}). Load the election again once it is open.`;
+    const over = 'Voting in this election is over.';
+    if (election.status !== 'open') {
+      const reason =
+        election.status === 'setup' || election.status === 'ready'
+          ? notYet
+          : election.status === 'closed' || election.status === 'tallied'
+            ? over
+            : election.status === 'failed'
+              ? 'This election was abandoned. No ballot can be cast in it.'
+              : `The node does not say that this election is open for voting (it reports the status: ${election.status ?? 'unknown'}).`;
+      return { open: false, reason };
+    }
+    if (election.chainTimeMs !== null && election.chainTimeMs !== undefined) {
+      if (election.chainTimeMs < config.opensAtMs) return { open: false, reason: `The node says this election is open, but the last block this page verified is from before the opening. ${notYet}` };
+      if (election.chainTimeMs >= config.closesAtMs) return { open: false, reason: `The node says this election is open, but the last block this page verified is from after the close. ${over}` };
+    }
+    return { open: true, reason: '' };
+  }
+
+  /**
    * Build the ballot for `ranking` (candidate indices, most preferred first)
    * and return what the review shows.  Nothing is sent.  The ballot is
    * verified here before it is offered for casting.
@@ -274,6 +310,9 @@ export class VotingSession {
    * it made up and learn which voter is casting.  `options.acceptUnverified`
    * (true) builds the ballot all the same and lists what was taken on trust
    * in `unverified`; the page does not offer this.
+   *
+   * No ballot is built outside the voting period either (`votingPhase`);
+   * no option changes that.
    */
   async prepare(ranking, options = {}) {
     const voter = this.#requireKey();
@@ -291,6 +330,8 @@ export class VotingSession {
           'Use a node that proves its answers, in a browser that can check the signatures of the validators.',
       );
     }
+    const phase = this.votingPhase();
+    if (!phase.open) throw new FlowError(`Your ballot was not built, and nothing was sent. ${phase.reason}`);
     const ballot = await voter.castBallot(config, election.electionKey, this.rings, ranking);
     const ring = this.rings[ballot.ringIndex];
     const valid =
@@ -329,6 +370,20 @@ export class VotingSession {
     this.#prepared = null;
     this.receipt = { electionId: preview.electionId, txId, keyImage: preview.keyImage };
     return this.receipt;
+  }
+
+  // -- step 7: the explanation of the count -------------------------------------------------------
+
+  /**
+   * Ask the node for the explanation of the loaded election's count:
+   * `{found: false}` when it has none (no result yet, or a node without this
+   * route), else `{found: true, explanation, height, checks}`.  The node's
+   * own words: show it only after `explainedResult` (ui/result.mjs) found its
+   * numbers to be the ones of the result.
+   */
+  async loadExplanation() {
+    if (this.client === null) throw new FlowError('Connect to a node first.');
+    return this.client.explanation(this.#requireElection().idHex);
   }
 
   // -- step 6: check the receipt ----------------------------------------------------------------

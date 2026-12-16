@@ -19,7 +19,7 @@ import os
 import time
 from typing import Any
 
-from ..chain.genesis import ChainParams, Genesis
+from ..chain.genesis import MAX_BLOCK_COST_LIMIT, ChainParams, Genesis
 from ..chain.validators import MAX_POWER, Validator, ValidatorSet
 from ..errors import MediVoteError
 from .common import (
@@ -101,11 +101,15 @@ def _init(args: argparse.Namespace) -> int:
     admins = [parse_public_key(text, "an administrator key") for text in args.admin]
     time_ms = time.time_ns() // 1_000_000 if args.time_ms is None else args.time_ms
     try:
-        params = (
-            ChainParams()
-            if args.block_interval_ms is None
-            else ChainParams(block_interval_ms=args.block_interval_ms)
-        )
+        chosen: dict[str, int] = {}
+        if args.block_interval_ms is not None:
+            chosen["block_interval_ms"] = args.block_interval_ms
+        if args.max_block_cost is not None:
+            # ChainParams refuses anything outside 1..MAX_BLOCK_COST_LIMIT; a limit below what one
+            # transaction of the chain costs would keep that kind of transaction out for ever, which
+            # only the application knows, so it is not judged here.
+            chosen["max_block_cost"] = args.max_block_cost
+        params = ChainParams(**chosen)
         genesis = Genesis(
             chain_id=args.chain_id,
             genesis_time_ms=time_ms,
@@ -189,6 +193,15 @@ def register(subparsers: Subparsers) -> None:
     )
     init.add_argument(
         "--block-interval-ms", type=int, default=None, metavar="N", help="target time between blocks"
+    )
+    init.add_argument(
+        "--max-block-cost",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the most work the transactions of one block may cost together, in units of about a "
+        f"millisecond of checking (1 to {MAX_BLOCK_COST_LIMIT}; default: not set, and the limit is the "
+        "chain's max_txs_per_block).  It is part of the genesis document and of its hash",
     )
 
     show = add_command(

@@ -16,13 +16,15 @@ package by name and calls its ``register``.  The whole of a group::
     import argparse
 
     from .common import EXIT_OK, CliError, Subparsers, add_command, add_group, add_password_option
-    from .common import emit, load_genesis, load_signing_key, password_from_args
+    from .common import emit, load_genesis, load_key_file, load_signing_key, password_from_args
 
 
     def _show(args: argparse.Namespace) -> int:
         genesis = load_genesis(args.genesis)                       # CliError (exit 1) if it is not one
-        password = password_from_args(args, f"Password for {args.key}")
-        key = load_signing_key(args.key, password, ("node",))      # never print or log key.seed
+        load_key_file(args.key_file, "--key-file")                 # no such file: fails before the prompt
+        password = password_from_args(args, f"Password for {args.key_file}")
+        key = load_signing_key(args.key_file, password, ("node",), option="--key-file")
+        # (never print or log key.seed; naming the option keeps a secret typed after it out of the error)
         if genesis.chain_id != args.chain_id:
             raise CliError("that genesis document is for another chain")   # one line on stderr, exit 1
         emit(args, {"node": key.public_key.hex()}, [f"node: {key.public_key.hex()}"])
@@ -39,7 +41,7 @@ package by name and calls its ``register``.  The whole of a group::
         )
         show.add_argument("--genesis", required=True, metavar="FILE")
         show.add_argument("--chain-id", required=True, metavar="ID")
-        show.add_argument("--key", required=True, metavar="KEYFILE")
+        show.add_argument("--key-file", required=True, metavar="KEYFILE")
         add_password_option(show)                                  # --password-file / --password-env
 
 What every command must keep, and the helper in ``medivote.cli.common`` for it

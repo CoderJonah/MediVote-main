@@ -7,9 +7,10 @@ wants).  Every route is a ``GET`` and answers::
 
 or ``404 not_found`` when the chain has no such election (or ring).  The
 values are exactly what ``medivote.election``'s ``*_json`` functions return
-(docs/TRANSACTIONS.md lists their fields); nothing here computes, verifies or
-changes anything.  ``height`` lets a client pair the answer with the block it
-came from (``/v1/blocks/<height>``) and ask ``/v1/state`` for a proof.
+(docs/TRANSACTIONS.md lists their fields); nothing here verifies or changes
+anything, and only the last route computes.  ``height`` lets a client pair the
+answer with the block it came from (``/v1/blocks/<height>``) and ask
+``/v1/state`` for a proof.
 
 ==============================================  ================================  ===========================
 route                                           query                             ``data``
@@ -23,7 +24,23 @@ route                                           query                           
 ``/v1/elections/<id>/decryption``               ``start`` (0), ``limit`` (100)    ``decryption_json``
 ``/v1/elections/<id>/positions``                ``first`` (0), ``limit`` (512)    ``decryption_positions_json``
 ``/v1/elections/<id>/result``                   none                              ``result_json``
+``/v1/elections/<id>/explanation``              none                              ``Explanation.to_obj()``
 ==============================================  ================================  ===========================
+
+The explanation
+---------------
+``/v1/elections/<id>/explanation`` answers with the plain-language account of
+the count, ``medivote.tally.explain(...).to_obj()``, once the election is
+``tallied``; before that, and for a failed election, it is a 404 (code
+``no_result`` when the election exists, ``not_found`` when it does not).  The
+state stores the result, not the explanation, so this route counts again: from
+the rankings the decryption opened (``encrypted_ranking``) or from the stored
+pairwise matrix (``pairwise``), with the stored tie-break seed, and it answers
+only if that count equals the stored one (otherwise a 500 that says nothing).
+An election that was tallied without a single ballot is explained as a count
+of no ballots.  The answer is the node's word, like every view: a client
+compares its numbers with the result it has a proof for.  A tallied election
+never changes, so the last :data:`EXPLANATION_CACHE` explanations are kept.
 
 Parameters are strict.  ``<id>`` is 64 lower-case hex digits.  A number is
 plain decimal digits without sign, space or leading zero; ``start``, ``first``
@@ -35,8 +52,10 @@ a 400: a misspelt ``limt=5`` must not quietly return the default page.
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
 from typing import Any, Callable, Mapping, Optional, Protocol
 
+from ..codec import canonical_bytes, tagged_hash
 from ..election import (
     ballots_json,
     ceremony_json,
@@ -49,13 +68,18 @@ from ..election import (
     ring_json,
     roll_json,
 )
-from ..errors import ValidationError
+from ..election import queries, schema
+from ..errors import MediVoteError, ValidationError
+from ..protocol.election import MODE_ENCRYPTED_RANKING
+from ..tally import explain, tally
 from .rpc import Handler, Request, RpcError
 
 MAX_INDEX = 10**8 - 1
 MAX_LIMIT = 512
 DEFAULT_LIMIT = 100
 DEFAULT_POSITIONS_LIMIT = 512
+#: How many explanations are kept (a tallied election never changes; each is a few kilobytes).
+EXPLANATION_CACHE = 32
 
 #: Every route this module adds, in the order it adds them: ``(method, pattern)``.
 ELECTION_ROUTES: tuple[tuple[str, str], ...] = (
@@ -68,6 +92,7 @@ ELECTION_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/v1/elections/<id>/decryption"),
     ("GET", "/v1/elections/<id>/positions"),
     ("GET", "/v1/elections/<id>/result"),
+    ("GET", "/v1/elections/<id>/explanation"),
 )
 
 _NUMBER_RE = re.compile(r"0|[1-9][0-9]{0,8}")
@@ -171,6 +196,85 @@ def _result(request: Request) -> Any:
     return _answer(request, result_json(request.state, _election_id(request)))
 
 
+_TAG_EXPLANATION_CACHE = "medivote/node/explanation-cache"
+_explanations: "OrderedDict[bytes, dict[str, Any]]" = OrderedDict()
+
+
+def _opened_rankings(view: Any, election_id: bytes) -> list[tuple[int, ...]]:
+    """The rankings the decryption opened, in ballot order, without the spoiled ballots."""
+    rankings: list[tuple[int, ...]] = []
+    first = 1  # position 0 is the tie-break base
+    while True:
+        page = decryption_positions_json(view, election_id, first, MAX_LIMIT)
+        if page is None:
+            raise ValidationError("the election has no decryption record")
+        for item in page["items"]:
+            opened = item["opened"]
+            if isinstance(opened, list):
+                rankings.append(tuple(opened))
+            elif opened is not False:  # False: a spoiled ballot, which is not counted
+                raise ValidationError("a ballot of a tallied election was not opened")
+        first += MAX_LIMIT
+        if first >= page["positions"]:
+            return rankings
+
+
+def explanation_obj(view: Any, election_id: bytes) -> Optional[dict[str, Any]]:
+    """``Explanation.to_obj()`` for a tallied election, or ``None`` (unknown, not tallied yet, failed).
+
+    Counts again from what the state holds and raises :class:`ValidationError`
+    if that count is not the stored one.  Pure but for the cache.
+    """
+    config, result = queries.get_config(view, election_id), queries.get_result(view, election_id)
+    meta = queries.get_meta(view, election_id)
+    if config is None or meta is None or result is None or meta["status"] != schema.STATUS_TALLIED:
+        return None
+    cache_key = tagged_hash(_TAG_EXPLANATION_CACHE, election_id, canonical_bytes(result))
+    cached = _explanations.get(cache_key)
+    if cached is not None:
+        _explanations.move_to_end(cache_key)
+        return cached
+    n, rule, stored = config.n_candidates, config.tally_rule, result["tally"]
+    ranked = config.ballot_mode == MODE_ENCRYPTED_RANKING
+    if stored is None:  # tallied without a ballot: nothing was decrypted and there is no seed
+        if result["ballots"] != 0:
+            raise ValidationError("a stored result has ballots but no count")
+        outcome = (
+            tally(rule, n, rankings=[], allow_unseeded=True)
+            if ranked
+            else tally(rule, n, pairwise=result["pairwise"], allow_unseeded=True)
+        )
+    else:
+        seed = bytes.fromhex(result["tie_seed"])
+        if ranked:
+            outcome = tally(rule, n, rankings=_opened_rankings(view, election_id), tie_seed=seed)
+        else:
+            outcome = tally(rule, n, pairwise=result["pairwise"], tie_seed=seed)
+        if outcome.to_obj() != stored:
+            raise ValidationError("the count made for the explanation is not the stored one")
+    if [list(row) for row in outcome.pairwise] != result["pairwise"] or outcome.winner != result["winner"]:
+        raise ValidationError("the count made for the explanation is not the stored one")
+    obj = explain(outcome, config.candidates).to_obj()
+    _explanations[cache_key] = obj
+    while len(_explanations) > EXPLANATION_CACHE:
+        _explanations.popitem(last=False)
+    return obj
+
+
+def _explanation(request: Request) -> Any:
+    _only(request.query, ())
+    election_id = _election_id(request)
+    if result_json(request.state, election_id) is None:
+        raise RpcError(404, "not_found", "the chain has no such election")
+    try:
+        data = explanation_obj(request.state, election_id)
+    except MediVoteError as exc:  # the stored result cannot be explained: say nothing about why
+        raise RuntimeError("the stored result cannot be explained") from exc
+    if data is None:
+        raise RpcError(404, "no_result", "the election has no result (yet)")
+    return {"data": data, "height": request.height}
+
+
 _HANDLERS: tuple[Handler, ...] = (
     _elections,
     _election,
@@ -181,6 +285,7 @@ _HANDLERS: tuple[Handler, ...] = (
     _decryption,
     _positions,
     _result,
+    _explanation,
 )
 
 

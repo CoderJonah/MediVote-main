@@ -832,35 +832,126 @@ ends at its own `closes_at_ms`, which the definition may put far ahead.
 
 ## 11. Cost
 
-Measured on the shared build machine with the pure-Python curve arithmetic
-(about 1.2 ms per scalar multiplication); read them as orders of magnitude.
+Every election transaction declares what it costs its block
+(`ChainApp.register(..., cost=)`, `handlers.election_tx_cost`).  A block whose
+transactions cost more than `params.block_cost_limit` together is invalid, a
+proposer leaves out what does not fit, and `check_tx` refuses a transaction
+that costs more than a whole block.  One unit is about one millisecond of
+checking on one idle core of the build machine, with every cache cold (the
+pure-Python curve: 0.43 ms per scalar multiplication, 0.09 ms to decode a
+point, 1.2 ms per ring member).  The cost is computed from the payload's
+lengths and from the election's definition in the *committed* state only; it
+verifies nothing and is the same on every node.
 
-| Step | Cost |
+`n` trustees, threshold `t`, `c` candidates; `base = 2 + n//3 + c//16`
+(reading and decoding the definition).
+
+| Type | Units |
 |---|---|
-| `ballot_cast`, `encrypted_ranking`, ring of 256 | 0.45 s (18 KB); a 383-member ring about 0.65 s |
-| `ballot_cast`, `pairwise`, 10 candidates | 0.45 s (54 KB) |
-| `ballot_cast` refused by a cheap check (status, ring, used key image) | 0.1 ms |
-| `roll_add`, 200 entries | 0.3 s |
-| `roll_seal` | 0.1 ms per key to decode it: about 2.5 s for 20,000 keys, once per election |
-| `dkg_precommit` | a state write |
-| `dkg_ready`, `ring_seed_share` below the threshold | one hash to the curve and one proof (four scalar multiplications): a few ms, estimated, not measured |
-| `ring_seed_share` that makes the seed | the `threshold` proofs again, then decoding and assigning the roll: about as `roll_seal` did before (not measured) |
-| `decrypt_share` below the threshold | 0.7 ms per position: 0.35 s for 512 |
-| `decrypt_share` that reaches the threshold | adds, per position, one `threshold`-term multiplication and (ranked) opening one ballot, and one more verification of each batch that decides one of its positions: about 1 s for 512 positions at threshold 2 plus that, an estimated 10 s at threshold 32 (not measured again this round) |
-| Hook, ordinary block | a few state reads per unfinished election (at most 64) |
-| Hook, the block that tallies | the count itself, plus in `pairwise` mode at most 45 small discrete logarithms; 0.15 s for 60 ranked ballots including the block's own transaction |
+| `election_create` | `3 + n//3 + c//16`, from the payload |
+| `dkg_precommit` | `base` |
+| `dkg_commit` | `base + 2 + max(coefficients sent, t)//4 + n + n*t//8` (the last one computes every key) |
+| `dkg_shares` | `base + 2 + boxes sent//4 + n` |
+| `dkg_complaint` | `base + 5 + n` |
+| `dkg_ready` | `base + 3 + n//8` |
+| `roll_add` | `base + 1 + entries + entries//4` |
+| `roll_seal` | `base + 2 + count//100` (`count` from the payload) |
+| `ring_seed_share` | `base + 4 + n//8 + 2*t + keys//80`; `keys` is the sealed roll's count, or 20,000 while the committed state has no sealed roll |
+| `ballot_cast`, ranked | `base + 5 + m + m//2` for a ring signature with `m` responses |
+| `ballot_cast`, pairwise | `base + 2 + m + m//2 + pairs + 3*(pairs + triples)`, pairs and triples of the election's `c` candidates |
+| `decrypt_share` | `base + 3 + 2*t + ceil(points * (5 + 4*t + (12 if ranked else 1)) / 10)` |
 
-**Worst case of one block.**  The handlers bound the work per transaction,
-not per block.  A block full of valid ballots costs (number of ballots) x
-(the figures above), and the number is bounded only by the genesis
-parameters: with the defaults (4 MiB, 2000 transactions) that is about 230
-ballots for 256-member rings, roughly 100 s of verification, far above the
-2 s block interval.  A chain that expects such elections should lower
-`max_block_bytes` or `max_txs_per_block`, or have its proposer stop filling
-a block by time.  The other worst case left in is the `decrypt_share` that
-brings 512 positions to a high threshold at once (the 10 s above); trustees
-can keep it small by sending smaller batches, but the chain does not make
-them.
+A payload that names no election costs 1.  A `ballot_cast` or
+`decrypt_share` for an election the committed state does not have costs 1
+(it is refused at its first check).  Any other type for such an election is
+charged as the largest election there can be (32 trustees, 64 candidates):
+its ceremony may follow `election_create` in the same block.
+
+Measured (tests/unit/test_review_election.py prints the table with `-s`): no
+transaction took more than 1 ms per unit in the review's runs (the largest
+ballots, a 256-member ring, came closest: 0.97); the test fails above 3 ms per
+unit, and a block filled to its limit with ballots must execute on a second
+node, caches cold, inside 3 ms per unit of the limit: six CPU seconds for the
+default limit of 2000.
+
+**What the numbers mean for a chain.**
+
+* The default limit (2000 units, when `max_block_cost` is not set) holds 5
+  ballots with 256-member rings (2 with the largest ring there can be, 511
+  members), about 140 with 4-member rings, 7 `roll_add` of 200 entries.  A chain that wants more per block sets `max_block_cost`
+  and accepts the block time that goes with it.
+* A `decrypt_share` of 512 ranked positions costs `512 * (17 + 4t) / 10`
+  units: 1,280 at threshold 2, over 2,000 from threshold 6 on.  Under the
+  default limit such a transaction is refused; the trustee sends smaller
+  batches (`20000 // (17 + 4t)` positions fit a whole block) or the chain
+  raises `max_block_cost`.
+* `roll_seal` and the ring assignment no longer decode the roll: both work on
+  the stored 33-byte encodings (`schema.roll_encodings`, `roll_digest_of`,
+  `rings_of`; a test compares them with `protocol.roll` for every tail
+  shape).  20,000 keys: about 0.1 s for the seal and 0.2 s for the rings,
+  where each took 2 s.
+
+**Not covered by any cost.**
+
+* *Other trustees' batches.*  The `decrypt_share` that brings a position to
+  the threshold combines with `decryption.combine_batches`, which verifies
+  again every stored batch that decides one of its positions.  The formula
+  above pays for `t - 1` earlier batches cut like this one.  A trustee who
+  cut its part into many small batches makes the completing transaction of
+  another trustee verify one proof per position and trustee (about 2 ms
+  each), and a one-position batch after `t - 1` batches of 512 verifies
+  those in full (0.1 s each, 0.15 s with decoding).  Measured at threshold 2
+  with 512 positions: a one-position `decrypt_share` after another
+  trustee's 512-position batch took 214 ms for its 13 units, so a default
+  block of such transactions takes about 30 s to check, and an estimated 30
+  times that at threshold 32.  The remedy is to verify a batch once, when it is accepted,
+  and combine the stored points; it changes what three tests of round 4 pin
+  down and is left to a decision (strict xfail
+  `test_a_decryption_part_is_verified_once_however_others_cut_theirs`).
+* *The end-of-block hook.*  The count runs in the block that completes the
+  decryption and is not charged to anything: 15 ms for 20,000 ballots of 4
+  candidates, 0.17 s for 2,000 ballots of 64, 1.9 s for 20,000 ballots of 64
+  (`condorcet_irv`).  So is the state root (0.14 s after 20,000 new keys).
+* *Whoever sends a ballot.*  `ballot_cast` is unsigned.  A well-formed
+  ballot that does not verify costs the node that checks it what a good one
+  costs (0.4 s for a 256-member ring) and its sender nothing; only the
+  node's own limits per peer bound that.
+* *Caches.*  The figures assume cold caches; a node that has seen the
+  transaction in its pool is faster, never slower.
+
+## 11a. What the design does not provide
+
+* **Ranked mode is not receipt-free.**  Every ranked ballot is opened one by
+  one and published with its key image.  A voter can show how they voted (a
+  rare complete ranking is a signature in itself), and a coercer can ask for
+  one.  Partial openings are public while decryption runs.  Pairwise mode
+  publishes totals only.
+* **A trustee can abort after seeing the others.**  The commitment hashes
+  stop a trustee from *choosing* its polynomial after seeing the others; they
+  do not stop it from staying silent.  The last trustee to reveal knows the
+  election key before anyone else and can let the ceremony fail instead.
+  The same holds for the ring seed when every remaining trustee is needed.
+* **`threshold` trustees can compute the ring seed and the tie-break seed
+  early**, and any ballot, and any partial tally in pairwise mode.  Fewer
+  cannot (the seed is the joint secret times a base fixed by the sealed
+  roll; no part reveals it, the registrar cannot grind it after the seal, and
+  the order and choice of the parts do not change it).
+* **The ceremony does not recover from a faulty trustee.**  One upheld
+  complaint, one complaint against a good share, or one silent trustee ends
+  the election (`failed`); it must be created again without that trustee.
+  The failure record counts what is missing; the ceremony view shows who
+  published what, so a silent trustee is visible, and a complaint names the
+  party at fault.
+* **The registrar decides who votes.**  Nothing on the chain shows that a
+  roll key belongs to an eligible person, or that the registrar did not add
+  keys of its own.  One signing key may hold several roles.
+* **A trustee can make the result absent, never wrong**, and only together
+  with enough others to leave fewer than `threshold`: an election that is
+  not decrypted by its deadline fails and shows no result.
+* **Derived statuses are answers for a time.**  `status_at` (and every view
+  that takes `time_ms`) says `open`, `closed` or `failed` for the time it is
+  given.  The node passes the time of the last committed block, which makes
+  the answer final; a caller that passes its own clock gets a forecast.
 
 ## 12. Differences from the architecture document
 
@@ -892,3 +983,18 @@ For code that reads or writes elections and was written before round 4
   `decryption_deadline`; `not_ready` has one more field, `ring_seed`.
 * Builders `txs.dkg_commit` and `txs.dkg_ready` take one more argument
   (9.3).  Views only gained fields (9.1).
+
+## 14. What changed in round 5
+
+Nothing on the wire, in the state or in the views.  Additions only:
+
+* Every type is registered with a cost (section 11): `handlers.election_tx_cost(view, tx)`,
+  `handlers.PAIRWISE_PROOF_COST`.  A chain with the default limit now refuses
+  blocks and transactions it used to accept (too many ballots in one block, a
+  512-position `decrypt_share` from threshold 6 on).
+* `schema.roll_encodings`, `schema.roll_digest_of`, `schema.rings_of`: the roll
+  digest and the rings from the stored encodings, equal to `protocol.roll`.
+* `ballot_cast` compares the ring signature's length with the stored ring
+  before decoding the ring (an unsigned transaction could make a node decode
+  511 points for nothing).
+* `roll_json` computes the digest of an unsealed roll without decoding it.

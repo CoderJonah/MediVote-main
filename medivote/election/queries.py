@@ -37,7 +37,6 @@ from ..protocol.decryption import DecryptionBatch
 from ..protocol.dkg import DkgComplaint, DkgShares
 from ..protocol.election import MODE_ENCRYPTED_RANKING, ElectionConfig
 from ..protocol.pairwise import PairwiseBallot
-from ..protocol.roll import roll_digest
 from . import schema
 from .schema import (
     INDEX_ALL,
@@ -591,7 +590,9 @@ def roll_json(view: StateView, election_id: bytes, *, include_keys: bool = True)
     keys: list[str] = [value for _, value in view.iter_prefix(schema.k_roll_prefix(election_id))]
     digest = meta.get("roll_digest") if sealed else None
     if digest is None:
-        digest = roll_digest([point_from_hex(value) for value in keys]).hex()
+        # From the stored encodings: decoding a roll of 20,000 keys for every request
+        # would cost a node seconds each time.
+        digest = schema.roll_digest_of(bytes.fromhex(value) for value in keys).hex()
     sizes = list(ring_sizes(view, election_id))
     rings: list[list[str]] = []
     if include_keys:

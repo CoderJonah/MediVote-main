@@ -324,6 +324,28 @@ def test_run_refuses_a_missing_or_loose_directory_a_wrong_password_and_a_bad_web
     assert prompts.asked == []
 
 
+def test_run_names_the_key_file_that_a_wrong_password_did_not_open(capsys, site, tmp_path, prompts):
+    """As every command that opens a key file does: "wrong password or corrupted key file" alone
+    does not say where in DATA_DIR that file is."""
+    site.init(capsys)
+    key_path = DataDir(str(site.data)).key_path
+    before = tree(site.data)
+    wrong = password_file(tmp_path, OTHER_PASSWORD, "wrong.txt")
+    named = f"key file {key_path!r}: wrong password"
+    out, err = fails(capsys, "node", "run", site.data, "--password-file", wrong, code=1, match=named)
+    no_secret_in(out + err, PASSWORD, OTHER_PASSWORD, site.validator.seed)
+    prompts.will_answer(OTHER_PASSWORD)  # and the same when the password was typed at the prompt
+    out, err = fails(capsys, "node", "run", site.data, code=1, match=named)
+    no_secret_in(out + err, PASSWORD, OTHER_PASSWORD, site.validator.seed)
+    assert prompts.asked == [f"Password for the node key in {site.data}: "]
+    assert tree(site.data) == before and stored(site, ran=False) == 0  # nothing was started, written or locked
+    # A key file that is damaged is named too, and no password is of any use on it.
+    pathlib.Path(key_path).write_text("{}")
+    os.chmod(key_path, 0o600)
+    out, err = fails(capsys, "node", "run", site.data, "--password-file", site.pw, code=1, match=f"key file {key_path!r}: ")
+    assert "wrong password" not in err
+
+
 # -- run: in this process ------------------------------------------------------------------------------
 
 
@@ -620,7 +642,9 @@ def test_status_says_so_when_nothing_answers_or_what_answers_is_not_a_node(capsy
         url = f"http://127.0.0.1:{port}"
         try:
             code, out, err = await cli(capsys, "node", "status", "--url", url, "--json")
-            assert code == 0 and json.loads(out) == {**good, "genesis_matches": None, "url": url}
+            assert code == 0 and json.loads(out) == {
+                **good, "signing_blocked": None, "genesis_matches": None, "url": url,
+            }
             for reply in replies[1:]:
                 code, out, err = await cli(capsys, "node", "status", "--url", url)
                 assert code == 1 and out == "", reply[:60]

@@ -96,6 +96,9 @@ class Node:
                 snapshot_dir=self.layout.snapshots_dir,
                 snapshot_every=limits.snapshot_every,
                 snapshots_kept=limits.snapshots_kept,
+                # Validating what clients and peers submit happens on the loop consensus runs on:
+                # at most one block's worth of it between two blocks, unless the operator says otherwise.
+                check_budget=limits.tx_check_budget or self.genesis.params.block_cost_limit,
             )
             self._timers: dict[Timeout, asyncio.TimerHandle] = {}
             self._failure: Optional[BaseException] = None

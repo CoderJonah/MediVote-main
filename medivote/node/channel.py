@@ -85,6 +85,7 @@ from ..codec import canonical_bytes, tagged_hash, to_hex
 from ..crypto import sigs
 from ..crypto.sigs import SigningKey
 from ..errors import MediVoteError
+from .aio import within
 
 MAGIC = b"MVN1"
 VERSION = 1
@@ -349,7 +350,7 @@ class Channel:
             self._dead = "closed"
         try:
             self._writer.close()
-            await asyncio.wait_for(self._writer.wait_closed(), CLOSE_TIMEOUT_S)
+            await within(CLOSE_TIMEOUT_S, self._writer.wait_closed())
         except asyncio.CancelledError:
             _abort_stream(self._writer)
             raise
@@ -475,7 +476,8 @@ async def open_channel(
     if not MIN_FRAME_LIMIT <= max_frame_bytes <= MAX_FRAME_LIMIT:
         raise HandshakeError("max_frame_bytes out of range")
     try:
-        return await asyncio.wait_for(
+        return await within(
+            timeout_s,
             _handshake(
                 reader,
                 writer,
@@ -487,7 +489,6 @@ async def open_channel(
                 expected=expected,
                 max_frame_bytes=max_frame_bytes,
             ),
-            timeout_s,
         )
     except BaseException as exc:
         _abort_stream(writer)

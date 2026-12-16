@@ -21,11 +21,15 @@ import warnings
 import pytest
 
 import medivote.cli as cli_package
+from medivote.chain.consensus.signguard import RestoreMarker, write_restore_marker
 from medivote.cli import build_parser, main
 from medivote.cli import common
 from medivote.crypto import keystore
+from medivote.node.layout import open_data_dir
 
+from .test_cli_audit import RANKED, Site as AuditSite, played, secrets_of
 from .test_cli_backup import KEY_PASSWORD, Site, site, split  # noqa: F401  (fixture)
+from .test_cli_election import VOTES, Site as ElectionSite
 from .test_cli_genesis_store import ADMIN, KEY_A
 from .test_cli_main import (  # noqa: F401  (fixtures)
     OTHER_PASSWORD,
@@ -39,7 +43,7 @@ from .test_cli_main import (  # noqa: F401  (fixtures)
     prompts,
     run,
 )
-from .test_cli_node import Process, Site as NodeSite, fetch, free_port, until
+from .test_cli_node import Process, Site as NodeSite, fetch, free_port, stored, until
 
 main_module = sys.modules["medivote.cli.main"]
 
@@ -52,6 +56,10 @@ COMMANDS = {
     ("backup", "create"), ("backup", "list"), ("backup", "verify"), ("backup", "restore"),
     ("tally", "run"), ("tally", "rules"),
     ("node", "init"), ("node", "run"), ("node", "status"),
+    ("election", "create"), ("election", "status"), ("election", "trustee-step"), ("election", "registration"),
+    ("election", "roll-add"), ("election", "roll-seal"), ("election", "vote"), ("election", "verify-vote"),
+    ("election", "decrypt"), ("election", "result"),
+    ("audit", "export"), ("audit", "verify"),
 }  # fmt: skip
 
 
@@ -174,12 +182,24 @@ def test_the_example_group_in_the_documentation_works_as_written(tmp_path, capsy
     monkeypatch.setitem(sys.modules, "medivote.cli.cmd_example", None)
     monkeypatch.delitem(sys.modules, "medivote.cli.cmd_example")
     assert "cmd_example" in main_module.command_modules()
-    argv = ["example", "show", "--genesis", site.genesis_file, "--key", site.signer_file, "--password-file", site.pw]
+    argv = ["example", "show", "--genesis", site.genesis_file, "--key-file", site.signer_file, "--password-file", site.pw]
     assert json_object(ok(capsys, *argv, "--chain-id", site.net.genesis.chain_id, "--json")) == {"node": site.signer}
     assert ok(capsys, *argv, "--chain-id", site.net.genesis.chain_id) == f"node: {site.signer}\n"
     fails(capsys, *argv, "--chain-id", "some-other-chain", code=1, match="another chain")
     text = ok(capsys, "example", "show", "--help")
     assert "Writes: the block store" in text and "--password-env VAR" in text and "\n  node: the node's public key" in text
+    # The example keeps the rules it is the example of.  None of its options reads as if a secret were
+    # typed after it (test_cli_main.py refuses these names in every real command) ...
+    flags = set(options(commands()[("example", "show")]))
+    assert "--key-file" in flags
+    assert not flags & {"--password", "--passphrase", "--key", "--backup-key", "--share", "--secret", "--seed-hex"}
+    # ... and what is typed where the key file's name belongs is not repeated, by the error or by a prompt
+    # (this test answers no prompt: one would fail it).
+    typed = "hunter2-typed-in-the-wrong-place"
+    wrong = ["example", "show", "--genesis", site.genesis_file, "--chain-id", site.net.genesis.chain_id, "--key-file", typed]
+    for more in ([], ["--password-file", site.pw]):
+        out, err = fails(capsys, *wrong, *more, code=1, match="key file named by --key-file")
+        assert typed not in out + err
 
 
 def test_a_group_module_without_a_register_function_is_named(tmp_path, capsys, monkeypatch):
@@ -216,9 +236,11 @@ def test_every_password_option_is_a_file_or_a_named_variable_and_its_help_says_s
             else:
                 assert flag[: -len("-env")] + "-file" in flags
                 assert "environment variable named VAR" in text and "tests and automation only" in text
-    # Seventeen passwords, two options each: four in keys, eleven in backup, two in node (init and run).
+    # Twenty-nine passwords, two options each: four in keys, eleven in backup, two in node (init and run)
+    # and twelve in election (one in each of the six commands that open one key file; three in each of
+    # trustee-step and decrypt: the signing key, the transport key and the state file).  None in audit.
     # The next test says which command asks for which.
-    assert seen == 34
+    assert seen == 58
 
 
 def test_the_count_of_password_options_is_what_the_commands_need():
@@ -236,6 +258,15 @@ def test_the_count_of_password_options_is_what_the_commands_need():
         ("backup", "restore"): ["--key-password", "--signer-password"],
         ("node", "init"): ["--password"],  # of --key-file, or of the new node key
         ("node", "run"): ["--password"],  # of the node key in DATA_DIR
+        ("election", "create"): ["--password"],  # of the administrator's key file
+        ("election", "registration"): ["--password"],  # of the voter's key file
+        ("election", "roll-add"): ["--password"],  # of the registrar's key file
+        ("election", "roll-seal"): ["--password"],
+        ("election", "vote"): ["--password"],  # of the voter's key file
+        ("election", "verify-vote"): ["--password"],
+        # A trustee has two key files and its state file for the election, each under its own password.
+        ("election", "trustee-step"): ["--password", "--state-password", "--transport-password"],
+        ("election", "decrypt"): ["--password", "--state-password", "--transport-password"],
     }
     found = {}
     for key, parser in commands().items():
@@ -243,8 +274,10 @@ def test_the_count_of_password_options_is_what_the_commands_need():
         if stems:
             found[key] = stems
     assert {key: found.get(key) for key in expected} == expected
-    assert found == expected  # and no other command takes a password (node status asks a node; it opens no key)
-    assert sum(len(stems) for stems in expected.values()) == 17
+    # And no other command takes a password: node status asks a node and opens no key; election status
+    # and result read the chain; audit export and verify read public data only.
+    assert found == expected
+    assert sum(len(stems) for stems in expected.values()) == 29
 
 
 def test_the_top_level_help_says_where_passwords_come_from(capsys):
@@ -313,6 +346,12 @@ def test_a_wrong_password_names_the_key_file_and_not_the_password(site, capsys, 
     assert code == 1 and str(site.signer_file) in err and str(site.keyfile) not in err
     no_secret_in(out + err, PASSWORD, OTHER_PASSWORD, KEY_PASSWORD)
     assert site.stored(site.dests[0]) == []
+    # A key file the command line does not name (the node's own, inside DATA_DIR): the error says where it is.
+    node = NodeSite(tmp_path, chain_id="wrong-password")
+    ok(capsys, *node.init_args())
+    out, err = fails(capsys, "node", "run", node.data, "--password-file", wrong, code=1, match="wrong password")
+    assert f"key file {str(node.data / 'keys' / 'validator.json')!r}" in err
+    no_secret_in(out + err, PASSWORD, OTHER_PASSWORD, node.validator.seed)
     out, err = fails(capsys, "keys", "show", tmp_path / "missing.json", code=1, match="could not read key file")
     assert "named by FILE" in err
 
@@ -352,6 +391,23 @@ def test_a_secret_typed_where_a_file_name_belongs_is_not_repeated(site, capsys, 
         out, err = fails(capsys, *command, "--key-file", key_hex, code=1, match="key file named by --key-file")
         assert key_hex not in out + err
     assert not (tmp_path / "node-data").exists()  # and "node init" made nothing
+    # election: every option that names a key file, in the commands that get to it without a node and
+    # without an election definition or a roll entry (test_cli_election.py does the same for create
+    # and roll-add, on its running node).  The address is never dialled on the way to these errors.
+    election = ["--election", "ab" * 32]
+    at = ["--node", "http://127.0.0.1:1", "--genesis", site.genesis_file, *election]
+    state = ["--state-file", tmp_path / "state.json"]
+    for command, option in (
+        (["election", "registration", *election, "--out", tmp_path / "entry.json"], "--voter-key-file"),
+        (["election", "roll-seal", *at], "--key-file"),
+        (["election", "vote", *at, "Ada"], "--voter-key-file"),
+        (["election", "verify-vote", *at], "--voter-key-file"),
+        (["election", "trustee-step", *at, *state, "--transport-key-file", site.signer_file], "--key-file"),
+        (["election", "decrypt", *at, *state, "--key-file", site.signer_file], "--transport-key-file"),
+    ):
+        out, err = fails(capsys, *command, option, key_hex, code=1, match=f"key file named by {option}")
+        assert key_hex not in out + err, command
+    assert not (tmp_path / "entry.json").exists() and not (tmp_path / "state.json").exists()
     out, err = fails(capsys, "keys", "show", typed, code=1, match="key file named by FILE")
     assert typed not in out + err
     code, out, err = run(capsys, "backup", "create", site.data, "--to", *site.dests, *site.key_args, "--signer", typed)
@@ -388,12 +444,14 @@ def test_json_output_has_exactly_the_documented_keys_for_every_command(site, cap
     documented = {key: parser.get_default("json_keys") for key, parser in commands().items()}
     seen = {}
 
-    def check(group, name, code, out, expect=0):
-        assert code == expect, (group, name, code, out)
-        obj = json_object(out)
+    def record(group, name, obj):
         assert tuple(sorted(obj)) == documented[(group, name)], (group, name, sorted(obj))
         seen.setdefault((group, name), []).append(obj)
         return obj
+
+    def check(group, name, code, out, expect=0):
+        assert code == expect, (group, name, code, out)
+        return record(group, name, json_object(out))
 
     def cli(group, name, *argv, expect=0):
         code, out, err = run(capsys, group, name, *argv, "--json")
@@ -411,6 +469,14 @@ def test_json_output_has_exactly_the_documented_keys_for_every_command(site, cap
     init = cli("genesis", "init", "--chain-id", "json-chain", "--validator", KEY_A + ":5", "--admin", ADMIN, "--out", genesis, "--time-ms", "1")
     again = cli("genesis", "show", genesis)
     assert {**again, "file": str(genesis)} == init and init["total_power"] == 5
+    # --max-block-cost adds a number inside "params" (it is part of the document and of its hash), not a key.
+    limited = cli(
+        "genesis", "init", "--chain-id", "json-chain", "--validator", KEY_A + ":5", "--admin", ADMIN,
+        "--out", tmp_path / "json-limited.json", "--time-ms", "1", "--max-block-cost", "5000",
+    )
+    assert "max_block_cost" not in init["params"] and limited["params"] == {**init["params"], "max_block_cost": 5000}
+    assert limited["genesis_hash"] != init["genesis_hash"]
+    assert cli("genesis", "show", tmp_path / "json-limited.json")["params"] == limited["params"]
 
     verified = cli("store", "verify", site.store, "--genesis", site.genesis_file)
     assert verified["verified"] is True and verified["height"] == 4
@@ -489,10 +555,65 @@ def test_json_output_has_exactly_the_documented_keys_for_every_command(site, cap
     assert "Traceback" not in node_err, node_err
     assert started["rpc"] == asked["url"] and started["node_key"] == made["node_key"] and started["chain_id"] == "json-node"
     assert started["height"] == 0 and started["validator"] is True and started["web_dir"] is None
+    assert asked["signing_blocked"] is None and by_url["signing_blocked"] is None
+    # The same node after a restore from a backup, before anyone has said how far it had signed: its
+    # validator follows without signing.  The node's own answer has one field more only then; "node status"
+    # prints the keys it always prints, with the reason where null was, and its exit status stays 0.
+    height = stored(node)
+    write_restore_marker(open_data_dir(node.data).root, RestoreMarker(restored_height=height))
+    process = Process(node, "--json")
+    try:
+        until(lambda: fetch(port, "GET", "/v1/status")[0] == 200, what="the restored node to answer")
+        assert "signing_blocked" in json.loads(fetch(port, "GET", "/v1/status")[2])
+        blocked = cli("node", "status", node.data)
+        assert "restored from a backup" in blocked["signing_blocked"] and blocked["genesis_matches"] is True
+        assert blocked["height"] == height
+        code, restored_err = process.stop(signal.SIGTERM)
+    finally:
+        process.proc.kill()
+    assert check("node", "run", code, "".join(line + "\n" for line in process.seen))["height"] == height
+    assert "Traceback" not in restored_err, restored_err
+
+    # election: one node in this process and one whole election through the ten commands, the way
+    # test_cli_election.py runs it.  Every object a command printed on the way (a transaction sent, nothing
+    # to send, waiting for someone else, done) is held to the keys the command documents.
+    (tmp_path / "election").mkdir()
+    election = ElectionSite(tmp_path / "election")
+    try:
+        election.run()
+        assert set(election.seen) == {name for group, name in documented if group == "election"}
+        for name, objects in election.seen.items():
+            for obj in objects:  # Site.do compared each with its one stable form when it was printed
+                record("election", name, obj)
+        status = cli("election", "status", *election.at())
+        assert status["status"] == "tallied" and status["ballots"] == 3 and status["failure"] is None
+        assert cli("election", "result", *election.at())["winner"] == election.result["winner"] == "Cy"
+        # A check that fails prints the same object, and exit status 1: no ballot of this key, another ranking.
+        absent = cli("election", "verify-vote", *election.voter(3), expect=1)
+        assert absent["on_chain"] is False and absent["tx_id"] is None and absent["matches"] is None
+        differs = cli("election", "verify-vote", *election.voter(1), "--expect", *VOTES[0], expect=1)
+        assert differs["on_chain"] is True and differs["matches"] is False
+        assert election.net.failures() == {}
+    finally:
+        election.net.close()
+
+    # audit: the transcript of a finished election out of a block store, and the re-check of that file.
+    (tmp_path / "audit").mkdir()
+    audit = AuditSite(tmp_path / "audit", played(RANKED)[0])
+    exported = cli(*audit.export_args())
+    assert exported["out"] == audit.transcript and exported["election_id"] == audit.election and exported["finished"] is True
+    audited = cli("audit", "verify", audit.transcript, "--genesis", audit.genesis)
+    assert audited["verdict"] == "verified" and audited["outcome"] == "tallied" and audited["election_id"] == audit.election
+    # An audit that fails prints the same object, and exit status 1 (here: another chain's genesis document).
+    refused = cli("audit", "verify", audit.transcript, "--genesis", genesis, expect=1)
+    assert refused["verdict"] == "failed" and [row for row in refused["checks"] if not row["passed"] and not row["skipped"]]
 
     assert set(seen) == set(documented) >= COMMANDS  # every command that exists was exercised
-    printed = json.dumps(list(seen.values())) + node_err
-    no_secret_in(printed, PASSWORD, OTHER_PASSWORD, KEY_PASSWORD, *site.secrets(), node.validator.seed, other.validator.seed)
+    printed = json.dumps(list(seen.values())) + node_err + restored_err + "".join(election.text)
+    no_secret_in(
+        printed, PASSWORD, OTHER_PASSWORD, KEY_PASSWORD, *site.secrets(), node.validator.seed, other.validator.seed,
+        *election.secrets, *secrets_of(audit.world),
+    )
 
 
 def test_json_is_the_same_bytes_every_time(site, capsys, tmp_path):
@@ -517,6 +638,18 @@ def failing(tmp_path):
     missing = tmp_path / "no-such-directory"
     trusted = ["--trusted-signer", KEY_A]
     key = ["--key-file", missing / "key.json", "--key-password-file", pw]
+    # election: no node is asked on the way to these failures (nothing listens at the address, and without
+    # a genesis document there is nothing an answer could be checked against).  test_cli_election.py has
+    # a failing invocation of each command against a running node and a finished election.
+    node = ["--node", "http://127.0.0.1:1", "--genesis", missing / "genesis.json"]
+    election = ["--election", "ab" * 32]
+    at = [*node, *election]
+    signer = ["--key-file", missing / "signer.json", "--password-file", pw]
+    voter = ["--voter-key-file", missing / "voter.json", "--password-file", pw]
+    trustee = [
+        *at, *signer, "--transport-key-file", missing / "transport.json", "--transport-password-file", pw,
+        "--state-file", missing / "state.json", "--state-password-file", pw,
+    ]
     return {
         ("keys", "new"): (["--kind", "node", "--out", missing / "k.json", "--password-file", pw], 1),
         ("keys", "show"): ([missing / "k.json"], 1),
@@ -537,6 +670,18 @@ def failing(tmp_path):
         ("node", "init"): ([tmp_path / "data", "--genesis", missing / "genesis.json", "--password-file", pw], 1),
         ("node", "run"): ([missing, "--password-file", pw], 1),
         ("node", "status"): ([missing], 1),
+        ("election", "create"): ([*node, "--config", missing / "election.json", *signer], 1),
+        ("election", "status"): (at, 1),
+        ("election", "trustee-step"): (trustee, 1),
+        ("election", "registration"): ([*election, *voter, "--out", tmp_path / "entry.json"], 1),
+        ("election", "roll-add"): ([*at, *signer, missing / "entry.json"], 1),
+        ("election", "roll-seal"): ([*at, *signer], 1),
+        ("election", "vote"): ([*at, *voter, "Ada", "Bo"], 1),
+        ("election", "verify-vote"): ([*at, *voter], 1),
+        ("election", "decrypt"): (trustee, 1),
+        ("election", "result"): (at, 1),
+        ("audit", "export"): (["--store", missing, "--genesis", missing / "genesis.json", *election, "--out", tmp_path / "t.json"], 1),
+        ("audit", "verify"): ([missing / "transcript.json", "--genesis", missing / "genesis.json"], 1),
     }
 
 

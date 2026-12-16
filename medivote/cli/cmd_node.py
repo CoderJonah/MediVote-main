@@ -47,6 +47,7 @@ from .common import (
     add_command,
     add_group,
     add_password_option,
+    decrypt_key_file,
     emit,
     load_genesis,
     load_key_file,
@@ -61,6 +62,7 @@ from .common import (
 DEFAULT_P2P_PORT = 26656
 DEFAULT_RPC_PORT = 26657
 MAX_STATUS_BYTES = 64 * 1024
+MAX_BLOCKED_CHARS = 512  # of the sentence a node gives for not signing (the node cuts it there)
 #: Kinds of ``medivote keys new`` key file that can become a node's key.
 NODE_KEY_KINDS: tuple[str, ...] = ("validator", "node")
 
@@ -97,6 +99,9 @@ _STATUS_JSON = {
     "genesis_hash": "the hash of the node's genesis document, hex",
     "genesis_matches": "true or false: whether that is the genesis document in DATA_DIR; null with --url",
     "height": "the node's committed height",
+    "signing_blocked": "null, or one sentence: why the node's validator follows the chain without signing "
+    "(restored from a backup, a lost or old sign guard, a failed consensus log); null as well for a node "
+    "that is no validator and for a node too old to say",
     "time_ms": "the time of its last committed block, Unix milliseconds",
     "tip_hash": "the hash of its last committed block, hex",
     "url": "the URL that was asked",
@@ -282,14 +287,35 @@ def _run(args: argparse.Namespace) -> int:
     from ..node.rpc import is_loopback_host
 
     root = os.path.abspath(args.data_dir)
-    config = open_data_dir(root).load_config()
+    layout = open_data_dir(root)
+    config = layout.load_config()
     if not is_loopback_host(config.rpc_host) and not args.rpc_not_loopback:
         raise CliError(
             f"rpc.host in the configuration is {safe_text(config.rpc_host)!r}, which is not loopback; the HTTP "
             "API has no TLS and no authentication, so this needs --rpc-not-loopback (and a reverse proxy)"
         )
     web_dir = _web_dir(args.web_dir)
+    # Said before the password is asked for, and every time: what the configuration opens up.
+    if not is_loopback_host(config.rpc_host):
+        warn(
+            f"the HTTP API listens on {safe_text(config.rpc_host)}, which other machines can reach; it has no "
+            "TLS and no authentication, and anybody who reaches it can read the chain and submit transactions"
+        )
+        if config.rpc_allowed_hosts is None:
+            warn(
+                "rpc.allowed_hosts is not set, so the API answers under any Host name (no protection against "
+                "DNS rebinding); list the names the reverse proxy forwards"
+            )
+    if config.rpc_cors_origin == "*":
+        warn('rpc.cors_origin is "*": every web site a user of this API visits can read it and post to it')
+    if config.rpc_allowed_hosts == ("*",):
+        warn('rpc.allowed_hosts is ["*"]: the Host check that stops DNS rebinding is switched off')
     password = password_from_args(args, f"Password for the node key in {root}")
+    # The node opens its key itself (medivote.node.layout), and what it says about a wrong password or a
+    # damaged file names no file.  The key is opened here first, with the helpers every other command
+    # uses, so that the error says which file did not open; nothing is started or locked before that.
+    # (One more key derivation at every start; what it decrypts is not kept.)
+    decrypt_key_file(layout.key_path, load_key_file(layout.key_path), password)
     return asyncio.run(_serve(args, root, password, web_dir))
 
 
@@ -359,9 +385,14 @@ def _fetch_status(url: str, timeout: int) -> dict[str, Any]:
         raise not_a_node from None
     hashes = ("genesis_hash", "tip_hash", "validators_hash")
     numbers = ("height", "time_ms")
+    if isinstance(obj, dict):
+        # A node leaves the field out while its validator may sign (and an older node always does).
+        blocked = obj.setdefault("signing_blocked", None)
+        if blocked is not None and not (isinstance(blocked, str) and 1 <= len(blocked) <= MAX_BLOCKED_CHARS):
+            raise not_a_node
     if (
         not isinstance(obj, dict)
-        or set(obj) != {"chain_id", *hashes, *numbers}
+        or set(obj) != {"chain_id", "signing_blocked", *hashes, *numbers}
         or not isinstance(obj["chain_id"], str)
         or not 1 <= len(obj["chain_id"]) <= 128
         or not all(isinstance(obj[name], str) and _HASH_RE.fullmatch(obj[name]) for name in hashes)
@@ -393,9 +424,13 @@ def _status(args: argparse.Namespace) -> int:
         f"genesis hash: {answer['genesis_hash']}",
         f"validators hash: {answer['validators_hash']}",
     ]
+    blocked = answer["signing_blocked"]
+    lines.append("signing: " + ("not blocked" if blocked is None else f"BLOCKED: {safe_text(blocked)}"))
     if matches is not None:
         lines.append("genesis: " + ("the one in the data directory" if matches else "NOT the one in the data directory"))
     emit(args, obj, lines)
+    if blocked is not None:
+        warn("this validator follows the chain but does not sign: " + safe_text(blocked))
     if matches is False:
         warn("the node at that address is on another chain than the data directory")
         return EXIT_FAILED
@@ -483,8 +518,10 @@ def register(subparsers: Subparsers) -> None:
         "Ask a running node over HTTP (GET /v1/status) which chain it is on, its committed height "
         "and the hash of its last block.  The address comes from DATA_DIR/config.json or from --url.  "
         "With DATA_DIR the answer is also compared with the genesis document there; the exit status "
-        "is 1 if the node is on another chain.  The answer is what the node says: nothing here "
-        "verifies a block.",
+        "is 1 if the node is on another chain.  If the node's validator follows the chain without "
+        "signing (after a restore from a backup, with a lost sign guard, with a failed consensus "
+        "log), the answer says so and why, with a warning; the exit status stays 0.  The answer is "
+        "what the node says: nothing here verifies a block.",
         writes="nothing.",
         refuses="an address that does not answer, or answers with anything but a node's status; a "
         "configuration whose rpc.port is 0 (give --url then); a URL with a path, a query or a user name.",

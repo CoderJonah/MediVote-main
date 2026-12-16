@@ -97,6 +97,7 @@ from ..chain.tx import Tx
 from ..codec import MAX_SAFE_INT, canonical_bytes, canonical_loads, tagged_hash
 from ..crypto.sigs import SigningKey
 from ..errors import ChainError, MediVoteError, ValidationError
+from .aio import stop_tasks, within
 from .channel import Channel, ChannelError, HandshakeError, open_channel
 from .config import NodeConfig, PeerConfig
 
@@ -308,13 +309,11 @@ class P2P:
         for peer in list(self._peers.values()):
             self._drop(peer, "stopping")
             tasks.extend(peer.tasks)
-        for task in tasks:
-            task.cancel()
-        current = asyncio.current_task()
-        await asyncio.gather(*(t for t in tasks if t is not current), return_exceptions=True)
+        # Cancels each, and again if one does not end; bounded, so a stop always returns.
+        await stop_tasks(tasks, what="task of the peer-to-peer layer")
         if server is not None:
             try:
-                await asyncio.wait_for(server.wait_closed(), 1.0)
+                await within(1.0, server.wait_closed())
             except (asyncio.TimeoutError, OSError):
                 pass
 
@@ -394,7 +393,7 @@ class P2P:
     async def _dial(self, target: PeerConfig) -> bool:
         timeout = self._config.timeouts.handshake_ms / 1000
         try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(target.host, target.port), timeout)
+            reader, writer = await within(timeout, asyncio.open_connection(target.host, target.port))
         except (OSError, asyncio.TimeoutError, ValueError):  # ValueError: a host name that cannot be encoded
             return False
         try:
@@ -522,10 +521,10 @@ class P2P:
     async def _write_loop(self, peer: _Peer) -> None:
         timeout = self._config.timeouts.block_request_ms / 1000
         try:
-            while True:
+            while not peer.closed:  # a dropped peer's loop ends even if a cancellation went missing
                 frame = await peer.queue.get()
                 peer.queued_bytes -= len(frame)
-                await asyncio.wait_for(peer.channel.send(frame), timeout)
+                await within(timeout, peer.channel.send(frame))
         except ChannelError as exc:
             self._drop(peer, f"send failed: {exc}")
         except asyncio.TimeoutError:
@@ -539,8 +538,8 @@ class P2P:
     async def _read_loop(self, peer: _Peer) -> None:
         idle = IDLE_STATUS_INTERVALS * self._config.timeouts.status_interval_ms / 1000
         try:
-            while True:
-                frame = await asyncio.wait_for(peer.channel.recv(), idle)
+            while not peer.closed:
+                frame = await within(idle, peer.channel.recv())
                 self._on_frame(peer, frame)
                 # Frames that arrived together are read without a pause.  Give the writers a turn
                 # after each one, or a burst from one peer overflows the queues of the others.
@@ -736,7 +735,7 @@ class P2P:
                 peer.pending = (want, future)
                 self._send(peer, encode_block_request(want))
                 try:
-                    answer = await asyncio.wait_for(future, timeout)
+                    answer = await within(timeout, future)
                 except asyncio.TimeoutError:
                     answer = None
                 finally:

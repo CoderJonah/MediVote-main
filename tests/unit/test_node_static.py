@@ -303,3 +303,177 @@ def test_the_real_voting_page_is_served_whole(tmp_path):
             assert status == 200 and got["chain_id"] == chain.chain_id
 
     run(scenario())
+
+
+# -- the page as a whole: what it loads, where from, and what the policy lets it do ------------------------
+
+IMPORT_RE = re.compile(r"""(?m)^(?:import|export)\b[^'";]*?\bfrom\s*['"]([^'"]+)['"]|^import\s*['"]([^'"]+)['"]""")
+ID = r"[a-z][a-z0-9-]*"
+
+
+def without_comments(html):
+    return re.sub(r"<!--.*?-->", "", html, flags=re.S)
+
+
+def modules_loaded_by(page):
+    """Every module the page loads: its ``<script>`` and everything that imports from it, as paths under web/.
+
+    Each specifier is resolved the way a browser resolves it, against the address of the importing file.
+    """
+    html = without_comments((WEB / page).read_text(encoding="utf-8"))
+    scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.S)
+    assert scripts and all(body == "" for _, body in scripts)  # no inline code
+    waiting = []
+    for attributes, _ in scripts:
+        assert re.fullmatch(r'\s+type="module"\s+src="[^"]+"', attributes), attributes
+        waiting.append((page, re.search(r'src="([^"]+)"', attributes).group(1)))
+    found = {}
+    while waiting:
+        importer, specifier = waiting.pop()
+        # Relative to the importing file, never a bare name, an absolute path or another origin.
+        assert importer == page or re.fullmatch(r"\.\.?/[A-Za-z0-9_./-]+\.mjs", specifier), (importer, specifier)
+        assert "//" not in specifier and ":" not in specifier, (importer, specifier)
+        target = (WEB / importer).parent.joinpath(specifier).resolve()
+        assert target.is_relative_to(WEB) and target.is_file(), (importer, specifier)
+        name = target.relative_to(WEB).as_posix()
+        if name in found:
+            continue
+        source = target.read_text(encoding="utf-8")
+        found[name] = source
+        specifiers = [a or b for a, b in IMPORT_RE.findall(source)]
+        # The expression above sees every import there is: one per ``import`` statement, and none is dynamic.
+        assert len(re.findall(r"(?m)^import\b", source)) == sum(1 for m in IMPORT_RE.finditer(source) if m.group(0).startswith("import")), name
+        assert not re.search(r"\bimport\s*\(|\bimportScripts\b|\brequire\s*\(", source), name
+        waiting.extend((name, specifier) for specifier in specifiers)
+    return found
+
+
+def test_every_module_the_page_imports_exists_and_is_served_as_javascript():
+    modules = modules_loaded_by("index.html")
+    assert {"app.mjs", "ui/dom.mjs", "ui/ranking.mjs", "ui/result.mjs", "ui/session.mjs"} <= set(modules)
+    assert {"js/medivote/api.mjs", "js/medivote/keyfile.mjs", "js/medivote/tallyview.mjs"} <= set(modules)
+    assert not any(name.startswith("tests/") for name in modules)  # the page runs no test code
+    files = StaticFiles(str(WEB))
+    for name, source in modules.items():
+        file = files.lookup("/" + name)
+        assert file is not None, name  # a module the node would answer 404 for stops the whole page
+        assert file.data == source.encode("utf-8"), name
+        # A browser refuses a module script that is not served as JavaScript (and nosniff forbids guessing).
+        assert file.content_type == "text/javascript; charset=utf-8", name
+    # Nothing under ui/ is left over: every file there is part of the page.
+    assert {p.relative_to(WEB).as_posix() for p in (WEB / "ui").iterdir()} <= set(modules)
+    html = files.lookup("/")
+    assert html is not None and html.content_type == "text/html; charset=utf-8"
+    assert html.data == (WEB / "index.html").read_bytes()
+    (sheet,) = re.findall(r'<link rel="stylesheet" href="([^"]+)">', without_comments(html.data.decode("utf-8")))
+    css = files.lookup("/" + sheet)
+    assert css is not None and css.content_type == "text/css; charset=utf-8"
+
+
+def test_every_element_the_page_script_asks_for_is_in_the_page():
+    html = without_comments((WEB / "index.html").read_text(encoding="utf-8"))
+    ids = re.findall(r'\sid="([^"]*)"', html)
+    assert len(ids) == len(set(ids)) and all(re.fullmatch(ID, value) for value in ids)  # an id names one element
+    app = (WEB / "app.mjs").read_text(encoding="utf-8")
+    asked = set(re.findall(rf"\$\('({ID})'\)", app))
+    assert len(asked) > 40
+    assert asked <= set(ids), sorted(asked - set(ids))
+    # The only lookups that are not a literal: the list of buttons, and the ranking's own buttons (which
+    # the script creates itself, so they are not in the file).
+    other = [line.strip() for line in app.splitlines() if re.search(r"\$\((?!')", line)]
+    assert other == [
+        "for (const id of buttons) $(id).disabled = true;",
+        "for (const id of buttons) $(id).disabled = false;",
+        "const target = wanted.map((id) => $(id)).find((node) => node && !node.disabled);",
+    ]
+    (buttons,) = re.findall(r"const buttons = \[([^\]]*)\];", app)
+    listed = re.findall(rf"'({ID})'", buttons)
+    assert len(listed) == 7 and set(listed) <= set(ids)
+    assert re.search(r"const \$ = \(id\) => doc\.getElementById\(id\);", app)
+    for name, source in modules_loaded_by("index.html").items():
+        # No other way to find an element: nothing is looked up by a selector or a tag built from data.
+        assert not re.search(r"querySelector|getElementsBy|\.forms\b|\.all\b", source), name
+        assert name == "app.mjs" or "getElementById" not in source, name
+    # Inside the page, everything that points at an id points at one that exists.
+    for attribute in ("for", "aria-labelledby", "aria-describedby", "aria-controls"):
+        for value in re.findall(rf'\s{attribute}="([^"]*)"', html):
+            assert set(value.split()) <= set(ids), (attribute, value)
+    assert all(target[1:] in ids for target in re.findall(r'\shref="(#[^"]*)"', html))
+
+
+def test_the_policy_allows_exactly_what_the_page_does():
+    html = without_comments((WEB / "index.html").read_text(encoding="utf-8"))
+    modules = modules_loaded_by("index.html")
+    css = (WEB / "style.css").read_text(encoding="utf-8")
+    (meta,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)
+    for policy in (directives(meta), directives(STATIC_CSP)):
+        allowed = {name: values for name, values in policy.items() if values != ["'none'"]}
+        # Three things are allowed, each from this origin only ...
+        assert allowed == {"script-src": ["'self'"], "style-src": ["'self'"], "connect-src": ["'self'"]}
+        assert policy["default-src"] == ["'none'"]  # ... and whatever is not named is refused.
+    # ... and the page does each of them: a module script, a style sheet, and requests to the node it came from.
+    assert re.findall(r"<script\b[^>]*>", html) == ['<script type="module" src="app.mjs">']
+    assert re.findall(r"<link\b[^>]*>", html) == ['<link rel="stylesheet" href="style.css">']
+    # One place sends requests, to one origin; the page hands the browser's fetch to it and calls it nowhere else.
+    calls = {name: re.findall(r"[\w.#]*\bfetch\s*\([^)]*\)", source) for name, source in modules.items()}
+    assert {name: found for name, found in calls.items() if found} == {
+        "app.mjs": ["globalThis.fetch(...args)"],
+        "js/medivote/api.mjs": ["this.#fetch(this.origin + path, init)"],
+    }
+
+    # What the policy refuses, the page does not try (a refused load is a broken page, not a safe one).
+    assert not re.search(r"<(img|picture|svg|video|audio|source|track|iframe|frame|object|embed|form|base|style|canvas)\b", html, flags=re.I)
+    assert not re.search(r'rel="(?!stylesheet")', html)  # no icon, manifest, preload or prefetch
+    assert not re.search(r"\sstyle\s*=|\son[a-z]+\s*=|javascript:", html, flags=re.I)  # no inline style or handler
+    assert not re.search(r"url\(|@import|@font-face|image-set\(", css, flags=re.I)  # no image or font from the sheet
+    refused = (
+        r"new\s+(Shared)?Worker\b", r"serviceWorker", r"\bWebSocket\b", r"\bEventSource\b", r"\bXMLHttpRequest\b", r"sendBeacon",
+        r"\bnew\s+Image\b", r"\bFontFace\b", r"\beval\s*\(", r"new\s+Function\b", r"setTimeout\(\s*['\"`]", r"setInterval\(\s*['\"`]",
+        r"\.style\b", r"\.cssText\b", r"setAttribute\(\s*'(style|on[a-z]+|src|srcdoc|action|formaction)'", r"createElement\(\s*'(script|style|link|iframe|img|form|base)'",
+        r"window\.open\b", r"\.submit\(\)",
+    )  # fmt: skip
+    for name, source in modules.items():
+        for pattern in refused:
+            assert not re.search(pattern, source), (name, pattern)
+    # One thing the page does that no directive names: the key file is handed to the voter as a download
+    # from a blob: address, made and revoked in one place.  Nothing is loaded from it.
+    blobs = sorted(name for name, source in modules.items() if "createObjectURL" in source)
+    assert blobs == ["app.mjs"] and modules["app.mjs"].count("createObjectURL") == 1 and "revokeObjectURL" in modules["app.mjs"]
+    # No address of any other machine is in anything the browser loads, outside comments and two example texts.
+    examples = re.compile(r"https://node\.example(:8443)?|https://node\.\.\.|'https:'|'http:'|https:// or http://")
+    for name, text in [("index.html", html), ("style.css", css), *modules.items()]:
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        code = re.sub(r"(?m)(^|\s)//.*$", "", code)
+        assert not re.search(r"(?:https?:|wss?:|ftp:)?//[A-Za-z0-9\[]", examples.sub("", code)), name
+
+
+def test_the_page_code_has_nowhere_to_keep_a_secret_and_one_way_to_send_anything():
+    """The voter's secret key lives in one private field of the session.  Nothing the page loads names a
+    place that outlives the page (storage, cookies, the address bar, the console), so it cannot end up there."""
+    modules = modules_loaded_by("index.html")
+    nowhere = (
+        r"localStorage", r"sessionStorage", r"indexedDB", r"\bcaches\b", r"\bcookie", r"cookieStore", r"\bconsole\b",
+        r"\bhistory\b", r"pushState", r"replaceState", r"location\.(assign|replace|reload|href|hash|search)\b",
+        r"URLSearchParams", r"searchParams", r"\bnavigator\b", r"postMessage", r"BroadcastChannel", r"sendBeacon", r"window\.name",
+        r"document\.title", r"\bopener\b", r"showSaveFilePicker", r"\bNotification\b",
+    )  # fmt: skip
+    for name, source in modules.items():
+        code = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        code = re.sub(r"(?m)(^|\s)//.*$", "", code)
+        for pattern in nowhere:
+            assert not re.search(pattern, code), (name, pattern)
+        # The address of the page is read once, for its origin, and never written.
+        places = re.findall(r".*\blocation\b.*", code)
+        if name == "app.mjs":
+            assert [line.strip() for line in places] == ["origin: /^https?:$/.test(globalThis.location?.protocol ?? '') ? globalThis.location.origin : '',"]
+        else:
+            assert places == [], name
+    session = modules["ui/session.mjs"]
+    # The key is held in a private field (no other module can read it), set in two places, cleared in one.
+    assert re.findall(r"this\.#voter = [^;]+;", session) == ["this.#voter = VoterKey.generate();", "this.#voter = voter;", "this.#voter = null;"]
+    assert "#voter = null;" in session and not re.search(r"\bvoter\b[^;\n]*\b(stringify|toJSON)\b", session)
+    # ... and the page clears it when the ballot has been sent (the run against a node watches it happen).
+    app = modules["app.mjs"]
+    cast = app[app.index("$('cast-button')") :]
+    assert "session.forgetKey();" in app[app.index("await session.cast(") :], "the key is dropped after casting"
+    assert cast.count("session.forgetKey();") >= 1

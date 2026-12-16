@@ -93,6 +93,9 @@ The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 
 from __future__ import annotations
 
+import collections
+import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -110,6 +113,7 @@ MAX_ELECTION_ID_BYTES = 128
 _TAG_CONTEXT = "medivote/decryption/context"
 _TAG_STATEMENT = "medivote/decryption/statement"
 _TAG_PROOF = "medivote/decryption/proof"
+_TAG_VERIFIED = "medivote/decryption/verified-claim"  # local memory only, never on the chain
 _CHALLENGE_RHO = "decryption/batch-coefficient"
 
 
@@ -292,18 +296,87 @@ def verify_batch(
     if batch.first_position + len(bases) - 1 > MAX_POSITION:
         return False
     seed = _statement(context, verification_key, bases, batch.points)
+    claim = _claim(seed, batch.proof)
+    if _remembered(claim):
+        return True
+    if not _check_proof(context, seed, verification_key, bases, batch.points, batch.proof):
+        return False
+    _remember(claim)
+    return True
+
+
+def _check_proof(
+    context: bytes,
+    seed: bytes,
+    verification_key: Point,
+    bases: Sequence[Point],
+    points: Sequence[Point],
+    proof: SigmaProof,
+) -> bool:
+    """The expensive part of :func:`verify_batch`: two multi-scalar multiplications and the proof."""
     coefficients = [_coefficient(seed, k) for k in range(len(bases))]
     combined_base = multi_mul(zip(coefficients, bases))
-    combined_point = multi_mul(zip(coefficients, batch.points))
+    combined_point = multi_mul(zip(coefficients, points))
     # dleq_verify refuses the identity, so a degenerate combination fails.
     return dleq_verify(
         G,
         verification_key,
         combined_base,
         combined_point,
-        batch.proof,
+        proof,
         _proof_context(context, seed),
     )
+
+
+# -- remembering what has been verified ----------------------------------------------------------
+#
+# A chain verifies a batch when it accepts it and again every time the batch helps to decide a
+# position (``combine_batches`` combines nothing on trust).  Without a memory, a trustee who cuts
+# its own batches small makes every node repeat the proof of another trustee's large batch once
+# per small batch.  The proof is a pure function of the claim, so a claim that verified once is
+# remembered by its digest: the statement digest covers the election, the trustee, the offset, the
+# key, every base and every point, and the claim adds the proof.  Only successes are remembered,
+# the memory is bounded, and forgetting costs time, never correctness.
+
+VERIFIED_MEMORY = 16384  # claims remembered; each is one 32-byte digest
+
+_verified: "collections.OrderedDict[bytes, None]" = collections.OrderedDict()
+_verified_lock = threading.Lock()
+
+
+def _claim(seed: bytes, proof: SigmaProof) -> bytes:
+    return tagged_hash(_TAG_VERIFIED, seed, proof.c.to_bytes(32, "big"), proof.s.to_bytes(32, "big"))
+
+
+def _remembered(claim: bytes) -> bool:
+    with _verified_lock:
+        if claim not in _verified:
+            return False
+        _verified.move_to_end(claim)  # a claim in use is the last to be forgotten
+        return True
+
+
+def _remember(claim: bytes) -> None:
+    with _verified_lock:
+        _verified[claim] = None
+        _verified.move_to_end(claim)
+        while len(_verified) > VERIFIED_MEMORY:
+            _verified.popitem(last=False)
+
+
+def forget_verified() -> None:
+    """Empty the memory of verified batches (for tests and measurements; never needed for safety)."""
+    with _verified_lock:
+        _verified.clear()
+
+
+def _after_fork_in_child() -> None:
+    global _verified_lock
+    _verified_lock = threading.Lock()  # the parent's may have been held by a thread that is not here
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def combine(threshold: int, contributions: Mapping[int, Sequence[Point]]) -> list[Point]:

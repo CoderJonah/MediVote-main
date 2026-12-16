@@ -416,9 +416,22 @@ class _Table:
     """
 
     def __enter__(self) -> None:
-        _INSIDE.add(threading.get_ident())  # before the mutex: a finalizer may run in between
-        _LOCKS_MUTEX.acquire()
-        _drop_deferred()
+        ident = threading.get_ident()
+        _INSIDE.add(ident)  # before the mutex: a finalizer may run in between
+        try:
+            _LOCKS_MUTEX.acquire()
+        except BaseException:
+            # Waiting for a lock can be interrupted (Ctrl-C on the main thread).  ``__exit__`` is
+            # not called when ``__enter__`` raises: without this the thread would count as inside
+            # for good, and every guard it closed afterwards would keep its file locked.
+            _INSIDE.discard(ident)
+            raise
+        try:
+            _drop_deferred()
+        except BaseException:
+            _LOCKS_MUTEX.release()  # never leave the section's mutex held behind an exception
+            _INSIDE.discard(ident)
+            raise
 
     def __exit__(self, *exc_info: object) -> None:
         try:
@@ -430,6 +443,11 @@ class _Table:
 
 def _drop(lock: _Lock) -> None:
     """Give up one reference to ``lock``; the last one closes the file.  Inside the section only."""
+    if lock.refs <= 0:
+        # Released once too often.  The descriptor is closed already and its number may by now
+        # belong to another file (another guard's lock, a log): closing it again would release
+        # somebody else's lock.
+        return
     lock.refs -= 1
     if lock.refs > 0:
         return
@@ -474,6 +492,7 @@ def _acquire(lock_path: str) -> _Lock:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
     except OSError as exc:
         raise StorageError("the sign guard lock file cannot be opened") from exc
+    kept = False  # whether ``fd`` now belongs to a lock in the table
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -483,7 +502,6 @@ def _acquire(lock_path: str) -> _Lock:
             held = _LOCKS.get(key)
             if held is not None and held.pid == os.getpid():
                 held.refs += 1
-                os.close(fd)
                 return held
             if fcntl is not None:
                 try:
@@ -493,25 +511,31 @@ def _acquire(lock_path: str) -> _Lock:
                         "the sign guard is in use by another process (two signers on one guard file?)"
                     ) from exc
             lock = _Lock(fd, key)
+            # In this order: an interruption between the two lines leaves a lock that nobody can take
+            # until the process ends, never a table entry whose descriptor is closed.
+            kept = True
             _LOCKS[key] = lock
             return lock
-    except StorageError:
-        os.close(fd)
-        raise
     except OSError as exc:
-        os.close(fd)
         raise StorageError("the sign guard lock file cannot be used") from exc
     finally:
+        if not kept:
+            # Refused, shared with a guard that is open already, or interrupted (a wait for the table
+            # can be): this descriptor, and a lock taken through it, are not left behind.
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         _settle()
 
 
 def _release(lock: _Lock) -> None:
-    if threading.get_ident() in _INSIDE:
-        # Reached from a finalizer that ran inside the section on this very thread.
-        _DEFERRED.append(lock)
-        return
-    with _Table():
-        _drop(lock)
+    # Queued first, dropped by a section afterwards.  Reached from a finalizer that runs inside the
+    # section on this very thread, nothing more happens here: that section drops it.  Otherwise
+    # ``_settle`` runs a section now.  Whatever interrupts this thread on the way (a wait for the
+    # mutex can be), the reference is given back exactly once: by this call, or by the next
+    # section that anyone runs.
+    _DEFERRED.append(lock)
     _settle()
 
 
@@ -525,6 +549,9 @@ class SignGuard:
         self._path: Optional[str] = None if path is None else os.fspath(path)
         self._last: Optional[SignRecord] = None
         self._lock: Optional[_Lock] = None
+        # The reference this guard holds on its lock, to be given back exactly once: ``pop`` on a
+        # list either gets it or does not, also when two threads close the guard at one time.
+        self._held: list[_Lock] = []
         self._closed = False
         self._pid = os.getpid()
         self._blocked = False  # a restore marker without a height: sign nothing
@@ -533,6 +560,7 @@ class SignGuard:
         if self._path is not None:
             self._last = self._load(self._path)  # before the lock file: a bad path creates nothing
             self._lock = _acquire(self._path + LOCK_SUFFIX)
+            self._held.append(self._lock)
             try:
                 with self._lock.mutex:
                     self._last = self._load(self._path)
@@ -581,10 +609,13 @@ class SignGuard:
 
     def close(self) -> None:
         """Release the lock.  A closed guard authorizes nothing.  Closing twice is harmless."""
-        lock, self._lock = self._lock, None
         self._closed = True
-        if lock is not None:
-            _release(lock)
+        self._lock = None
+        try:
+            lock = self._held.pop()
+        except (IndexError, AttributeError):  # given back already, or never taken
+            return
+        _release(lock)
 
     def __del__(self) -> None:
         try:

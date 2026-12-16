@@ -51,6 +51,7 @@ import { KEY_FILE_NAME, RECEIPT_FILE_NAME, start } from '../app.mjs';
 import * as rank from '../ui/ranking.mjs';
 import { agreementSentence, condorcetWinner, explainedResult, parseExplanation, summariseResult } from '../ui/result.mjs';
 import { FlowError, VotingSession, decodeReceipt, encodeReceipt, explain, formatTime } from '../ui/session.mjs';
+import { FakeDocument } from './fake_dom.mjs';
 import { u } from './helpers.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -621,7 +622,9 @@ class FakeNode {
       prev_hash: height === 1 ? '11'.repeat(32) : this.blocks[height - 2].hashHex,
       proposer: this.validators[0].publicHex,
       state_root: toHex(merkleRoot(this.#leaves().leaves)),
-      time_ms: 1797465600000 + 2000 * height,
+      // Inside the voting period of the fixture elections (they open at 1000 and close at 2000):
+      // a real chain's blocks are, whenever its node says an election is open.
+      time_ms: this.blockTimeMs ?? 1000 + 2 * height,
       tx_root: toHex(merkleRoot(txs.map((tx) => tx.encode()))),
       validators_hash: toHex(hashObj('medivote/validators', this.validatorsObj)),
     };
@@ -691,7 +694,7 @@ class FakeNode {
         data: {
           config,
           election_id: this.id,
-          status: this.result ? 'tallied' : 'open',
+          status: this.status !== undefined ? this.status : this.result ? 'tallied' : 'open',
           election_key: this.evil === 'other-key' ? otherKey : this.evil === 'no-key' ? null : this.raw.election_key,
           ring_sizes: this.rings.map((ring) => ring.length),
           ballot_count: this.ballots.length,
@@ -708,6 +711,11 @@ class FakeNode {
       // A ring in which every other member is the node's own key would unmask the voter.
       if (this.evil === 'other-ring') keys[keys.length - 1] = Point.fromHex(keys[keys.length - 1]).add(Point.fromHex(keys[0])).toHex();
       return reply(200, { height: this.blocks.length, data: { election_id: this.id, index: Number(match[1]), members: keys } });
+    }
+    if (pathname === `/v1/elections/${this.id}/explanation`) {
+      // medivote/node/routes.py: the explanation once there is a result, the 404 `no_result` before.
+      if (this.explanation === undefined) return reply(404, { error: { code: 'no_result', message: 'the election has no result (yet)' } });
+      return reply(200, { height: this.blocks.length, data: this.explanation });
     }
     if (pathname === `/v1/elections/${this.id}/result`) {
       return reply(200, {
@@ -871,7 +879,7 @@ test('flow: load, rank, review, cast and check a ranked ballot; everything is ve
   assert.equal(report.found, true);
   assert.equal(report.summary, 'verified');
   assert.equal(report.height, 2);
-  assert.equal(report.time, '2026-12-17 00:00:04 UTC');
+  assert.equal(report.time, '1970-01-01 00:00:01 UTC'); // block 2 of the fake chain, at 1004 ms
   assert.ok(report.checks.length >= 4 && report.checks.every((item) => item.ok === true));
 
   // The same key cannot vote twice: the node refuses, and the page says why.
@@ -1179,80 +1187,11 @@ test('page: every control has a label and a type, steps are headed, and state is
   for (const id of asked) assert.ok(dynamic.test(id) || ids.includes(id), `app.mjs uses #${id}`);
 });
 
-// A stand-in for the document: only what app.mjs and ui/dom.mjs call.
-class FakeElement {
-  constructor(tagName, doc) {
-    Object.assign(this, { tagName, doc, children: [], attributes: {}, listeners: {}, ownText: '', value: '', checked: false, disabled: false, files: [] });
-  }
-  set textContent(value) {
-    this.children = [];
-    this.ownText = String(value);
-  }
-  get textContent() {
-    return [this.ownText, ...this.children.map((child) => child.textContent)].filter(Boolean).join(' ');
-  }
-  setAttribute(name, value) {
-    this.attributes[name] = String(value);
-  }
-  append(...nodes) {
-    for (const node of nodes) assert.ok(node instanceof FakeElement, 'only elements are appended, never strings');
-    this.children.push(...nodes);
-  }
-  replaceChildren(...nodes) {
-    this.ownText = '';
-    this.children = [];
-    this.append(...nodes);
-  }
-  addEventListener(type, listener) {
-    (this.listeners[type] ??= []).push(listener);
-  }
-  async fire(type, { evenIfDisabled = false } = {}) {
-    assert.ok(evenIfDisabled || !this.disabled, `${this.attributes.id} is disabled`);
-    for (const listener of this.listeners[type] ?? []) await listener({ target: this });
-  }
-  focus() {
-    this.doc.activeElement = this;
-  }
-  click() {}
-  remove() {}
-  find(id) {
-    if (this.attributes.id === id) return this;
-    for (const child of this.children) {
-      const found = child.find(id);
-      if (found) return found;
-    }
-    return null;
-  }
-}
-
-class FakeDocument {
-  constructor(html) {
-    this.fixed = new Map();
-    for (const [, tag, id] of html.matchAll(/<([a-z0-9]+)\b[^>]*?\sid="([^"]+)"/g)) {
-      const node = new FakeElement(tag, this);
-      node.attributes.id = id;
-      this.fixed.set(id, node);
-    }
-    this.body = new FakeElement('body', this);
-    this.activeElement = null;
-  }
-  createElement(tag) {
-    return new FakeElement(tag, this);
-  }
-  getElementById(id) {
-    if (this.fixed.has(id)) return this.fixed.get(id);
-    for (const node of this.fixed.values()) {
-      const found = node.find(id);
-      if (found) return found;
-    }
-    return null;
-  }
-}
-
 test('page: app.mjs drives the whole flow through a stand-in document', async () => {
   const node = await FakeNode.create('ranked5_truncation');
-  node.result = { ballots: 1, condorcet_winner: 3, details: {}, irv_winner: 3, n_candidates: 5, pairwise: [0, 1, 2, 3, 4].map((i) => [0, 1, 2, 3, 4].map((j) => (i === 3 && j !== 3 ? 1 : 0))), ranking: [3, 0, 1, 2, 4], rule: 'irv', tie_broken: false, winner: 3, winners_agree: true };
-  node.state.set(STATE_KEYS.result(node.id), node.result);
+  // The count comes after the voting, as on a real chain: a tallied election takes no ballot,
+  // and the page builds none for one (VotingSession.votingPhase).
+  const counted = { ballots: 1, condorcet_winner: 3, details: {}, irv_winner: 3, n_candidates: 5, pairwise: [0, 1, 2, 3, 4].map((i) => [0, 1, 2, 3, 4].map((j) => (i === 3 && j !== 3 ? 1 : 0))), ranking: [3, 0, 1, 2, 4], rule: 'irv', tie_broken: false, winner: 3, winners_agree: true };
   await node.addBlock([]);
   const doc = new FakeDocument(HTML_NO_COMMENTS);
   const downloads = [];
@@ -1402,6 +1341,9 @@ test('page: app.mjs drives the whole flow through a stand-in document', async ()
   assert.match($('check-output').textContent, /does not know this transaction/);
 
   // Step 7: the result, with its table.
+  node.result = counted;
+  node.state.set(STATE_KEYS.result(node.id), node.result);
+  await node.addBlock([]);
   await $('result-button').fire('click');
   assert.equal($('error-box').textContent, '');
   assert.ok($('result-output').textContent.includes(`Winner: ${names[3]}.`));
@@ -1709,4 +1651,132 @@ test('api: the result route gives the result with a proof when the chain holds i
   const answer = await lying.result(node.id);
   assert.deepEqual(answer.checks.map((item) => item.ok), [false]);
   assert.match(answer.checks[0].detail, /holds another result/);
+});
+
+test('page: without a file, step 7 shows the node\'s explanation, and only one about the proved result', async () => {
+  const node = await FakeNode.create('ranked4');
+  const names = node.raw.config.candidates;
+  const obj = { ...EXPLANATIONS.get('three_way_borda'), candidates: names };
+  node.result = storedResultOf(obj);
+  node.state.set(STATE_KEYS.result(node.id), node.result);
+  await node.addBlock([]);
+  const doc = new FakeDocument(HTML_NO_COMMENTS);
+  start(doc, { fetch: node.fetch, origin: 'https://node.example', readFile: async (file) => file.bytes, download: () => {} });
+  const $ = (id) => doc.getElementById(id);
+  $('genesis-file').files = [{ bytes: node.genesisBytes }];
+  await $('connect-button').fire('click');
+  $('election-id').value = node.id;
+
+  // The node has no explanation (its 404): the page says so and keeps its own sentence.
+  await $('result-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  assert.match($('explanation-output').textContent, /^No explanation file was chosen, and the node has no explanation of this count\./);
+  assert.equal(node.requests.filter((request) => request.url.endsWith('/explanation')).length, 1, 'the node was asked, once');
+
+  // The node's explanation of this result: shown, and said to be the node's.
+  node.explanation = obj;
+  await $('result-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  const shown = $('explanation-output').children;
+  assert.match(shown[0].textContent, /^This explanation comes from the node\..*compared with the result above and are the same.*not checked by this page/);
+  assert.deepEqual(shown.filter((child) => child.tagName === 'h4').map((child) => child.textContent), obj.sections.map((section) => section.heading));
+  const agreement = obj.sections.find((section) => section.id === 'agreement').paragraphs;
+  assert.deepEqual($('agreement-output').children.map((child) => child.textContent), agreement);
+  assert.ok($('result-output').textContent.includes('Verified: the result is the one recorded on the chain'));
+
+  // A node whose explanation is about other numbers, other candidates, or is no explanation: nothing of it is shown.
+  const lies = [
+    [{ ...obj, facts: { ...obj.facts, winner: (obj.facts.winner + 1) % 4 } }, /^The node's explanation is not shown\. This explanation is not about the result on the chain\. It differs in: the winner/],
+    [{ ...obj, facts: { ...obj.facts, pairwise: obj.facts.pairwise.map((row, i) => row.map((count, j) => (i === j ? 0 : count + 1))) } }, /It differs in: the head-to-head table/],
+    [EXPLANATIONS.get('three_way_borda'), /It differs in: the candidates/],
+    [{ ...obj, sections: [] }, /^The node's explanation is not shown\. This is not an explanation of a count/],
+    [{ html: '<img src=x onerror=alert(1)>' }, /^The node's explanation is not shown\. This is not an explanation of a count/],
+  ];
+  for (const [explanation, pattern] of lies) {
+    node.explanation = explanation;
+    await $('result-button').fire('click');
+    assert.equal($('error-box').textContent, '');
+    assert.match($('explanation-output').textContent, pattern);
+    assert.equal($('explanation-output').children.length, 0);
+    assert.match($('agreement-output').textContent, /^No, they are different people\. /);
+    assert.ok($('result-output').textContent.includes(`Winner: ${names[obj.facts.winner]}.`), 'the result itself stays');
+  }
+  // An answer that is not `{height, data: object}` at all: the result stays, the explanation is said to be missing.
+  for (const explanation of [[1, 2], 'text', null]) {
+    node.explanation = explanation;
+    await $('result-button').fire('click');
+    assert.equal($('error-box').textContent, '');
+    assert.match($('explanation-output').textContent, /^The node's explanation of the count could not be loaded\. The node's answer is malformed/);
+    assert.ok($('result-output').textContent.includes(`Winner: ${names[obj.facts.winner]}.`));
+  }
+  // A file the voter chose wins over the node: the node is not asked.
+  node.explanation = obj;
+  const before = node.requests.length;
+  $('explanation-file').files = [{ bytes: new TextEncoder().encode(JSON.stringify(obj)) }];
+  await $('result-button').fire('click');
+  assert.match($('explanation-output').children[0].textContent, /^This explanation comes from the file you chose\./);
+  assert.equal(node.requests.slice(before).filter((request) => request.url.endsWith('/explanation')).length, 0);
+});
+
+test('flow: no ballot is built or sent outside the voting period, whatever the node says', async () => {
+  const posts = (node) => node.requests.filter((request) => request.method === 'POST').length;
+  const refused = async (node, pattern) => {
+    const session = await sessionFor(node, 0);
+    const summary = await session.loadElection(node.id);
+    assert.equal(summary.canVote, true, 'the key and the rings are there and proved: only the time is wrong');
+    assert.equal(session.votingPhase().open, false);
+    await assert.rejects(session.prepare([0, 1, 2, 3]), (error) => {
+      assert.ok(error instanceof FlowError, `${error?.constructor?.name}: ${error?.message}`);
+      assert.match(error.message, /^Your ballot was not built, and nothing was sent\. /);
+      assert.match(error.message, pattern);
+      return true;
+    });
+    // Nothing was built: there is nothing to cast, and nothing left the page.
+    await assert.rejects(session.cast(), (error) => error instanceof FlowError && error.message === 'Review your ballot first.');
+    await assert.rejects(session.prepare([0, 1, 2, 3], { acceptUnverified: true }), FlowError, 'no option opens the voting period');
+    assert.equal(posts(node), 0);
+  };
+
+  // The node's own word for the status: anything but "open" builds nothing.
+  for (const [status, pattern] of [
+    ['setup', /has not opened yet \(it opens 1970-01-01 00:00:01 UTC\)/],
+    ['ready', /has not opened yet/],
+    ['closed', /Voting in this election is over\./],
+    ['tallied', /Voting in this election is over\./],
+    ['failed', /was abandoned/],
+    [null, /does not say that this election is open for voting \(it reports the status: unknown\)/],
+    ['OPEN', /does not say that this election is open/],
+    [7, /does not say that this election is open/],
+  ]) {
+    const node = await FakeNode.create('ranked4');
+    node.status = status;
+    await refused(node, pattern);
+  }
+
+  // A node that says "open" while the blocks the validators signed say otherwise:
+  // the chain's own clock wins.  (The fixture elections open at 1000 and close at 2000.)
+  for (const [blockTimeMs, pattern] of [
+    [1, /is from before the opening.*has not opened yet/],
+    [999, /is from before the opening/],
+    [2000, /is from after the close.*Voting in this election is over\./],
+    [1797465600000, /is from after the close/],
+  ]) {
+    const node = await FakeNode.create('ranked4');
+    node.blockTimeMs = blockTimeMs;
+    await node.addBlock([]);
+    await refused(node, pattern);
+  }
+
+  // Inside the period, at its very first and very last millisecond, the ballot is built and sent.
+  for (const blockTimeMs of [1000, 1999]) {
+    const node = await FakeNode.create('ranked4');
+    node.blockTimeMs = blockTimeMs;
+    await node.addBlock([]);
+    const session = await sessionFor(node, 0);
+    await session.loadElection(node.id);
+    assert.deepEqual(session.votingPhase(), { open: true, reason: '' });
+    await session.prepare([0, 1, 2, 3]);
+    await session.cast();
+    assert.equal(posts(node), 1);
+  }
 });

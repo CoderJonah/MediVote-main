@@ -31,7 +31,7 @@ function stub(answers) {
 test('routes: the table holds every election route, spelled as the node spells it', () => {
   assert.deepEqual(Object.keys(PATHS), [
     'status', 'block', 'submitTx', 'tx', 'state',
-    'elections', 'election', 'ceremony', 'roll', 'ring', 'ballots', 'decryption', 'positions', 'result',
+    'elections', 'election', 'ceremony', 'roll', 'ring', 'ballots', 'decryption', 'positions', 'result', 'explanation',
   ]);
   assert.equal(PATHS.elections(), '/v1/elections');
   assert.equal(PATHS.election(ID), `/v1/elections/${ID}`);
@@ -42,6 +42,8 @@ test('routes: the table holds every election route, spelled as the node spells i
   assert.equal(PATHS.decryption(ID, 10, 5), `/v1/elections/${ID}/decryption?start=10&limit=5`);
   assert.equal(PATHS.positions(ID, 7, 100), `/v1/elections/${ID}/positions?first=7&limit=100`);
   assert.equal(PATHS.result(ID), `/v1/elections/${ID}/result`);
+  assert.equal(PATHS.explanation(ID), `/v1/elections/${ID}/explanation`);
+  assert.equal(MAX_PAGE, 512, 'the node refuses a larger page (MAX_LIMIT in medivote/node/routes.py)');
   assert.ok(Object.isFrozen(PATHS));
 });
 
@@ -185,4 +187,23 @@ test('routes: a state answer for another key, or a proof without a height, is re
   const refused = await stub({}).client.state('counter/a');
   assert.equal(refused.checks[0].ok, null);
   assert.match(refused.checks[0].detail, /no such route/);
+});
+
+test('routes: the explanation is the node\'s word, and "no result yet" is not an error', async () => {
+  const explanation = { candidates: ['Ada', 'Ben'], facts: { winner: 0 }, sections: [], title: 'How this election was counted', version: 1 };
+  const { client, asked } = stub({ [`/v1/elections/${ID}/explanation`]: { height: 14, data: explanation } });
+  const answer = await client.explanation(ID);
+  assert.deepEqual({ found: answer.found, explanation: answer.explanation, height: answer.height }, { found: true, explanation, height: 14 });
+  assert.equal(answer.checks.length, 1);
+  assert.equal(answer.checks[0].ok, null, 'never "verified": nothing proves an explanation');
+  assert.deepEqual(asked, [{ path: `/v1/elections/${ID}/explanation`, method: 'GET' }]);
+  // The node's 404 (no such election, no result yet, or a node without the route).
+  assert.deepEqual(await stub({}).client.explanation(ID), { found: false });
+  // Anything else is an error: another status, a bare object, a list, an id that is not one.
+  const failing = async (url) => ({ ok: false, status: 500, text: async () => JSON.stringify({ error: { code: 'internal', message: 'internal error' } }) });
+  await assert.rejects(new NodeClient('http://127.0.0.1:1', { fetch: failing }).explanation(ID), (error) => error instanceof ApiError && error.status === 500);
+  await assert.rejects(stub({ [`/v1/elections/${ID}/explanation`]: explanation }).client.explanation(ID), ChainError);
+  await assert.rejects(stub({ [`/v1/elections/${ID}/explanation`]: { height: 1, data: [explanation] } }).client.explanation(ID), ChainError);
+  await assert.rejects(client.explanation('AB'.repeat(32)), ApiError);
+  await assert.rejects(client.explanation(`${ID}/../result`), ApiError);
 });

@@ -434,7 +434,7 @@ def test_a_trustee_covering_a_position_twice_fails_decryption_batches(mode: str)
 def test_the_audit_module_does_not_import_the_chain() -> None:
     package = pathlib.Path(__file__).resolve().parents[2] / "medivote" / "audit"
     files = sorted(package.glob("*.py"))
-    assert len(files) == 3
+    assert [path.name for path in files] == ["__init__.py", "chain_audit.py", "election_audit.py", "transcript.py"]
     for path in files:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             modules: list[str] = []
