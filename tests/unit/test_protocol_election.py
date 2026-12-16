@@ -626,6 +626,20 @@ def test_clean_text_is_defined_by_fixed_code_points():
         | {0x061C, 0x200B, 0x200E, 0x200F, 0x2028, 0x2029, 0x2060, 0xFEFF}
         | set(range(0x202A, 0x202F))
         | set(range(0x2066, 0x206A))
+        # Added by the security review: further invisible, filler and deprecated
+        # formatting characters, and the noncharacters (see test_review_protocol.py).
+        | {0x00AD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0}
+        | set(range(0x180B, 0x1810))
+        | set(range(0x2061, 0x2065))
+        | set(range(0x206A, 0x2070))
+        | set(range(0xFDD0, 0xFDF0))
+        | set(range(0xFFF0, 0xFFFC))
+        | set(range(0x1BCA0, 0x1BCA4))
+        | set(range(0x1D173, 0x1D17B))
+        | set(range(0xE0000, 0xE1000))
+        | {plane * 0x10000 + low for plane in range(17) for low in (0xFFFE, 0xFFFF)}
     )
     assert forbidden == expected
-    assert election._SPACES == {0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000} | set(range(0x2000, 0x200B))
+    assert election._SPACES == (
+        {0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x2800, 0x3000} | set(range(0x2000, 0x200B))
+    )

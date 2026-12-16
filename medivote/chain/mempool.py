@@ -2,22 +2,49 @@
 
 A plain first-in, first-out pool with two limits (number of transactions and
 total encoded bytes).  It does not validate anything: the caller runs
-``check_tx`` first.  Transactions can go stale while they wait (the state
-moves on); a stale one is found when a block is built from it and is then
-removed by the caller.
+``check_tx`` first.
 
-The pool also remembers the ids of the transactions that were recently put
-into blocks (``mark_committed``) and refuses to take those again.  That is
-hygiene, not replay protection: the memory is bounded and a signer can give
-the same content a new id by signing it again.  Handlers make replays
-invalid; this only keeps honest re-submissions out of the pool.
+**What "the same transaction" means here.**  A transaction has two ids (see
+``chain/tx.py``): ``tx_id`` names its bytes, signature included, and
+``content_id`` names what it says and who says it.  The holder of a key can
+sign one content again and get a second ``tx_id``, so everything in this
+module that means "this was already said" is keyed on the **content id**: the
+pool holds one transaction per content, and the memory of what was recently
+put into blocks refuses every signature of a committed content.  The methods
+that take an id accept either one (and, where it says so, the transaction
+itself), so callers that pass ``tx.tx_id`` keep working.  This is still
+hygiene and not replay protection: the memory is bounded, and stopping a
+replay for good is the job of the transaction's handler.
+
+**Stale transactions.**  A transaction can go stale while it waits (the state
+moves on).  Three things keep stale ones from sitting here for ever:
+
+* a proposer that builds a block reports what failed, and the caller removes
+  those;
+* after every block the caller re-validates a bounded number of the pending
+  transactions, least recently checked first (``due_for_recheck`` and
+  ``mark_checked``; ``ChainDriver`` does this), and removes what fails;
+* a transaction that has waited through ``max_age_blocks`` blocks is dropped
+  by ``block_committed`` whatever its state.  It is not remembered as bad and
+  may be submitted again.
+
+**Rejections.**  ``remember_reject`` keeps a bounded memory of transactions
+that were refused, so that refusing them again costs a dictionary lookup
+instead of a signature check and a handler run.  A rejection says something
+about the state it was made against: the caller forgets all of them when a
+block is committed (``block_committed`` does).  The memory is keyed on the
+content id *only for a transaction whose envelope is authentic* (unsigned, or
+signed with a valid signature).  A transaction with a bad signature is
+remembered by its ``tx_id``: its content id is that of the real transaction
+it imitates, and nobody must be able to get somebody else's transaction
+refused by submitting a forgery of it first.
 
 Not thread safe.
 """
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Iterable, Optional, Union
 
 from ..errors import ValidationError
 from .tx import Tx
@@ -25,6 +52,11 @@ from .tx import Tx
 DEFAULT_MAX_TXS = 5000
 DEFAULT_MAX_BYTES = 64 << 20
 DEFAULT_MAX_REMEMBERED = 100_000
+DEFAULT_MAX_REJECTS = 20_000
+DEFAULT_MAX_AGE_BLOCKS = 1000
+MAX_REJECT_REASON_CHARS = 200
+
+TxOrId = Union[bytes, Tx]
 
 
 class MempoolFull(ValidationError):
@@ -38,7 +70,7 @@ def _positive(value: object, name: str) -> int:
 
 
 class Mempool:
-    """Pending transactions, oldest first."""
+    """Pending transactions, oldest first.  See the module docstring."""
 
     def __init__(
         self,
@@ -46,30 +78,74 @@ class Mempool:
         max_txs: int = DEFAULT_MAX_TXS,
         max_bytes: int = DEFAULT_MAX_BYTES,
         max_remembered: int = DEFAULT_MAX_REMEMBERED,
+        max_rejects: int = DEFAULT_MAX_REJECTS,
+        max_age_blocks: Optional[int] = DEFAULT_MAX_AGE_BLOCKS,
     ) -> None:
+        """``max_remembered`` bounds the memory of committed transactions and
+        ``max_rejects`` that of rejected ones.  ``max_age_blocks`` is the number
+        of blocks a transaction may wait before it is dropped; ``None``: for ever."""
         self._max_txs = _positive(max_txs, "max_txs")
         self._max_bytes = _positive(max_bytes, "max_bytes")
         self._max_remembered = _positive(max_remembered, "max_remembered")
-        self._txs: dict[bytes, Tx] = {}  # insertion order is arrival order
+        self._max_rejects = _positive(max_rejects, "max_rejects")
+        self._max_age = None if max_age_blocks is None else _positive(max_age_blocks, "max_age_blocks")
+        self._txs: dict[bytes, Tx] = {}  # content id -> transaction; insertion order is arrival order
+        self._by_tx_id: dict[bytes, bytes] = {}  # tx id -> content id, for what is pending
+        self._arrived: dict[bytes, int] = {}  # content id -> the block count when it was added
+        self._checked: dict[bytes, int] = {}  # content id -> the block count when it was last validated
         self._bytes = 0
-        self._committed: dict[bytes, None] = {}  # an ordered set, oldest first
+        self._blocks = 0  # blocks committed since this pool was made
+        # content id -> tx id (None if unknown), an ordered set, oldest first.  An id given to
+        # mark_committed for a transaction this pool never saw is kept as it is (it may be either kind).
+        self._committed: dict[bytes, Optional[bytes]] = {}
+        self._committed_tx_ids: dict[bytes, bytes] = {}  # tx id -> its key in _committed
+        self._rejects: dict[bytes, str] = {}  # reject key -> reason, oldest first
 
     # -- queries -----------------------------------------------------------------
 
     def __len__(self) -> int:
         return len(self._txs)
 
+    def _pending_key(self, item: object) -> Optional[bytes]:
+        """The content id under which ``item`` (a transaction, or either of its ids) is pending."""
+        if isinstance(item, Tx):
+            return item.content_id if item.content_id in self._txs else None
+        if not isinstance(item, bytes):
+            return None
+        if item in self._txs:
+            return item
+        return self._by_tx_id.get(item)
+
     def __contains__(self, tx_id: object) -> bool:
-        return tx_id in self._txs
+        """True iff a pending transaction has this ``tx_id`` or this ``content_id``.
+
+        Given a ``Tx``: iff a transaction with the same content is pending.
+        """
+        return self._pending_key(tx_id) is not None
+
+    def get(self, tx_id: TxOrId) -> Optional[Tx]:
+        """The pending transaction with this ``tx_id`` or ``content_id``, or ``None``."""
+        key = self._pending_key(tx_id)
+        return None if key is None else self._txs[key]
 
     @property
     def total_bytes(self) -> int:
         """Sum of the encoded sizes of the pending transactions."""
         return self._bytes
 
+    @property
+    def blocks_seen(self) -> int:
+        """How many times ``block_committed`` was called: the clock transactions age by."""
+        return self._blocks
+
     def was_committed(self, tx_id: object) -> bool:
-        """True iff ``tx_id`` is among the recently committed ids this pool remembers."""
-        return tx_id in self._committed
+        """True iff this id (``tx_id`` or ``content_id``) is among the recently committed
+        ones this pool remembers.  Given a ``Tx``: iff its *content* is, whatever its signature."""
+        if isinstance(tx_id, Tx):
+            return tx_id.content_id in self._committed or tx_id.tx_id in self._committed
+        if not isinstance(tx_id, bytes):
+            return False
+        return tx_id in self._committed or tx_id in self._committed_tx_ids
 
     def has_room_for(self, tx: Tx) -> bool:
         return len(self._txs) < self._max_txs and self._bytes + len(tx.encode()) <= self._max_bytes
@@ -79,15 +155,18 @@ class Mempool:
     def add(self, tx: Tx) -> bool:
         """Add a transaction the caller has validated.
 
-        Returns ``False``, changing nothing, if it is already pending, was
-        recently committed, or does not fit.
+        Returns ``False``, changing nothing, if a transaction with the same
+        content is already pending or was recently committed (under any
+        signature), or if it does not fit.
         """
         if not isinstance(tx, Tx):
             raise TypeError("a mempool holds Tx objects")
-        tx_id = tx.tx_id
-        if tx_id in self._txs or tx_id in self._committed or not self.has_room_for(tx):
+        key = tx.content_id
+        if key in self._txs or self.was_committed(tx) or not self.has_room_for(tx):
             return False
-        self._txs[tx_id] = tx
+        self._txs[key] = tx
+        self._by_tx_id[tx.tx_id] = key
+        self._arrived[key] = self._checked[key] = self._blocks
         self._bytes += len(tx.encode())
         return True
 
@@ -112,24 +191,144 @@ class Mempool:
                 room -= size
         return out
 
-    def remove(self, tx_ids: Iterable[bytes]) -> None:
-        """Drop these transactions if they are pending.  Unknown ids are ignored."""
-        for tx_id in tx_ids:
-            tx = self._txs.pop(tx_id, None)
-            if tx is not None:
-                self._bytes -= len(tx.encode())
+    def _drop(self, key: bytes) -> Tx:
+        tx = self._txs.pop(key)
+        self._by_tx_id.pop(tx.tx_id, None)
+        self._arrived.pop(key, None)
+        self._checked.pop(key, None)
+        self._bytes -= len(tx.encode())
+        return tx
 
-    def mark_committed(self, tx_ids: Iterable[bytes]) -> None:
-        """Drop these transactions and refuse them from now on (while they are remembered)."""
-        ids = list(tx_ids)
-        self.remove(ids)
-        for tx_id in ids:
-            self._committed.pop(tx_id, None)  # seen again: it becomes the newest
-            self._committed[tx_id] = None
+    def remove(self, tx_ids: Iterable[TxOrId]) -> None:
+        """Drop these transactions if they are pending.  Unknown ids are ignored.
+
+        Each item is a ``tx_id``, a ``content_id`` or a ``Tx`` (which removes
+        the pending transaction with the same content).
+        """
+        for item in tx_ids:
+            key = self._pending_key(item)
+            if key is not None:
+                self._drop(key)
+
+    def _remember_committed(self, key: bytes, tx_id: Optional[bytes]) -> None:
+        old = self._committed.pop(key, None)  # seen again: it becomes the newest
+        if old is not None:
+            self._committed_tx_ids.pop(old, None)
+        self._committed[key] = tx_id
+        if tx_id is not None:
+            self._committed_tx_ids[tx_id] = key
+
+    def mark_committed(self, tx_ids: Iterable[TxOrId]) -> None:
+        """Drop these transactions and refuse them from now on (while they are remembered).
+
+        Pass the transactions themselves (``block.txs``): then every signature
+        of the same content is refused.  An id is accepted too; if a pending
+        transaction has it, that transaction's content is remembered, and
+        otherwise only the id as given (a pool cannot tell the content of a
+        transaction it never saw from its ``tx_id``).
+        """
+        for item in list(tx_ids):
+            tx_id: Optional[bytes]
+            if isinstance(item, Tx):
+                key, tx_id = item.content_id, item.tx_id
+                if key in self._txs:
+                    self._drop(key)
+            else:
+                pending = self._pending_key(item)
+                if pending is not None:
+                    key, tx_id = pending, self._drop(pending).tx_id
+                elif isinstance(item, bytes):
+                    key, tx_id = item, None
+                else:
+                    continue
+            self._remember_committed(key, tx_id)
         while len(self._committed) > self._max_remembered:
-            del self._committed[next(iter(self._committed))]
+            oldest = next(iter(self._committed))
+            forgotten = self._committed.pop(oldest)
+            if forgotten is not None:
+                self._committed_tx_ids.pop(forgotten, None)
+
+    def block_committed(self, txs: Iterable[TxOrId] = ()) -> list[Tx]:
+        """A block with ``txs`` was committed: everything the pool does once per block.
+
+        ``mark_committed(txs)``, forget every remembered rejection (they were
+        judged against a state that is gone), count the block, and drop the
+        transactions that have now waited ``max_age_blocks`` blocks.  Returns
+        the transactions that were dropped for their age, oldest first.
+        """
+        self.mark_committed(txs)
+        self.forget_rejects()
+        self._blocks += 1
+        evicted: list[Tx] = []
+        if self._max_age is not None:
+            # Arrival order is age order, so the old ones are at the front.
+            while self._txs:
+                key = next(iter(self._txs))
+                if self._blocks - self._arrived[key] < self._max_age:
+                    break
+                evicted.append(self._drop(key))
+        return evicted
 
     def clear(self) -> None:
         """Drop every pending transaction.  The memory of committed ids stays."""
         self._txs.clear()
+        self._by_tx_id.clear()
+        self._arrived.clear()
+        self._checked.clear()
         self._bytes = 0
+
+    # -- re-validation -------------------------------------------------------------
+
+    def due_for_recheck(self, limit: int) -> list[Tx]:
+        """Up to ``limit`` pending transactions that were not validated since the last block.
+
+        Least recently validated first, and among those the oldest first, so
+        that repeated calls (one per block) go round the whole pool however
+        large it is.  Tell the pool about the ones that are still valid with
+        ``mark_checked`` and ``remove`` the others.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError("limit must be an integer")
+        if limit <= 0:
+            return []
+        due = [(checked, key) for key, checked in self._checked.items() if checked < self._blocks]
+        if len(due) > limit:
+            # A stable sort: within one "last checked" the dictionary's arrival order is kept.
+            due.sort(key=lambda entry: entry[0])
+            del due[limit:]
+        return [self._txs[key] for _, key in due]
+
+    def mark_checked(self, tx: TxOrId) -> None:
+        """``tx`` (pending) was found valid against the state after the last block."""
+        key = self._pending_key(tx)
+        if key is not None:
+            self._checked[key] = self._blocks
+
+    # -- rejections ------------------------------------------------------------------
+
+    @staticmethod
+    def _reject_key(tx: Tx) -> bytes:
+        # A forgery shares its content id with the transaction it imitates; see the module docstring.
+        if tx.is_signed and not tx.signature_valid():
+            return tx.tx_id
+        return tx.content_id
+
+    def remember_reject(self, tx: Tx, reason: str = "") -> None:
+        """Remember that ``tx`` was refused (``reason``, shortened, is what ``rejected_reason`` returns)."""
+        if not isinstance(tx, Tx):
+            raise TypeError("a mempool remembers Tx objects")
+        key = self._reject_key(tx)
+        self._rejects.pop(key, None)
+        self._rejects[key] = str(reason)[:MAX_REJECT_REASON_CHARS]
+        while len(self._rejects) > self._max_rejects:
+            del self._rejects[next(iter(self._rejects))]
+
+    def rejected_reason(self, tx: Tx) -> Optional[str]:
+        """Why ``tx`` was refused, if it was since the last block and is still remembered; else ``None``."""
+        if not isinstance(tx, Tx) or not self._rejects:
+            return None
+        return self._rejects.get(self._reject_key(tx))
+
+    def forget_rejects(self) -> None:
+        """Forget every remembered rejection (the state they were judged against has changed)."""
+        self._rejects.clear()

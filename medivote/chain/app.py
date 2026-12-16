@@ -21,10 +21,29 @@ all of them.
   handler.
 
 **A block is valid** when it is the next height, ``block.check_block`` passes
-against the previous block, *every* transaction in it is valid in order, the
-end-of-block hooks succeed and ``header.state_root`` is the root of the state
-after all of that.  ``build_block`` builds such a block from candidates,
-leaving out the ones that fail.
+against the previous block (which includes a time later than the previous
+block's), no two of its transactions have the same ``content_id``, *every*
+transaction in it is valid in order, the end-of-block hooks succeed and
+``header.state_root`` is the root of the state after all of that.
+``build_block`` builds such a block from candidates, leaving out the ones
+that fail.
+
+"The same transaction twice" is judged by ``Tx.content_id``, not ``tx_id``:
+``check_block`` compares ``tx_id``, which covers the signature, so it lets a
+statement and a copy its signer signed again into one block.  Here they are
+one transaction.  (Across blocks only a handler can refuse a replay; see
+"Replays" below.)
+
+**A proposal is valid** (``validate_proposal``, what a validator asks before
+it votes for a block that is not final yet) when the block is valid and also
+
+* its time is not more than ``params.max_clock_drift_ms`` ahead of the
+  validating node's own clock (``now_ms``).  This is a rule for voting only:
+  a block that is already final is accepted whatever the local clock says
+  (``validate_block``, ``apply_block``), or a node with a slow clock could
+  never follow the chain;
+* ``header.proposer`` is one of the validators that led a round of this
+  height up to the round the block is being voted on in (see below).
 
 Handlers and hooks must be deterministic: no clocks, no randomness, nothing
 that depends on the order of a ``set`` or on the machine.  Every honest node
@@ -39,9 +58,29 @@ Executing a block is the expensive part of running a node (ballot proofs), so
 the state a block leads to is remembered until the next block is applied:
 building, validating and then applying the same block executes it once.
 
-``header.proposer`` is whoever built the block, as claimed by the block
-itself; consensus may decide it in a round that validator did not lead.
-Hooks must not treat it as more than a validator's name.
+**What ``header.proposer`` is.**  It names the validator that *built* the
+block: the proposer of the round in which the block was first proposed.  It
+is not always the proposer of the round the block is decided in, because a
+block that gathered a quorum of prevotes in round ``r`` is proposed again,
+unchanged, by the proposers of later rounds (Tendermint's valid value), and
+its hash, which covers the header, must stay the same.  What is enforced:
+
+* always (``check_block``): it is a member of the validator set;
+* when voting on a proposal for round ``R`` (``validate_proposal`` with
+  ``round_=R``): it is the proposer of some round ``0..R`` of this height.
+  In round 0 that is exactly the round's proposer; later it is anyone who
+  could have built a block that is being carried forward.  An honest
+  validator prevotes a block in round ``r`` only under this rule, so a block
+  with a quorum of prevotes from round ``r`` satisfies it in every later
+  round and the rule never stops an honest re-proposal.
+
+What cannot be enforced: that the named validator really built the block
+(a later proposer can name an earlier one; nothing in a block is signed by
+its builder), and anything at all about a block that arrives final, with its
+commit, where the round it was first proposed in is not known.  So
+``header.proposer`` is a claim that more than two thirds of the voting power
+accepted as plausible, no more.  Hooks must not treat it as more than a
+validator's name: do not pay, punish or authorize by it.
 """
 
 from __future__ import annotations
@@ -331,6 +370,13 @@ class ChainApp:
         header = block.header
         self._check_position(header.height, prev_hash)
         check_block(block, genesis=self._genesis, prev_hash=prev_hash, prev_time_ms=self._last_time_ms)
+        contents: dict[bytes, int] = {}
+        for position, tx in enumerate(block.txs):
+            first = contents.setdefault(tx.content_id, position)
+            if first != position:  # check_block compares tx ids: a re-signed copy gets past it
+                raise ChainError(
+                    f"transaction {position} is invalid: it has the same content as transaction {first}"
+                )
         state = self._state.fork()
         for position, tx in enumerate(block.txs):
             try:
@@ -360,8 +406,9 @@ class ChainApp:
         A candidate that is invalid is left out and appended to ``rejected``
         (if a list is given) so that the caller can drop it from its mempool.
         A candidate that is valid but does not fit (``max_block_bytes``,
-        ``max_txs_per_block``), or that is in the list twice, is left out
-        without being reported: it may go into a later block.
+        ``max_txs_per_block``), or whose content (``content_id``) is in the
+        list twice, is left out without being reported: it may go into a
+        later block.
 
         Raises ``ChainError`` if no valid block can be built from the
         arguments (wrong height, a time that is not after the last block, a
@@ -398,7 +445,7 @@ class ChainApp:
                 if rejected is not None and isinstance(candidate, Tx):
                     rejected.append(candidate)
                 continue
-            if tx.tx_id in seen:
+            if tx.content_id in seen:  # the same statement, perhaps signed again
                 continue
             cost = len(tx.encode()) + (1 if chosen else 0)  # and the comma before it
             if cost > room:
@@ -410,7 +457,7 @@ class ChainApp:
                     rejected.append(tx)
                 continue
             chosen.append(tx)
-            seen.add(tx.tx_id)
+            seen.add(tx.content_id)
             room -= cost
         self._run_hooks(state, BlockContext(genesis, height, time_ms, proposer))
         block = assemble(chosen, state.root())
@@ -426,6 +473,41 @@ class ChainApp:
         not changed, and what the caller does to the returned state affects
         nothing else.  It is good until the next block is applied.
         """
+        return self._execute(block, prev_hash).fork()
+
+    def validate_proposal(
+        self, block: Block, *, prev_hash: bytes, now_ms: int, round_: Optional[int] = None
+    ) -> State:
+        """Raise ``ChainError`` unless a validator may vote for ``block`` as the next block.
+
+        Everything ``validate_block`` checks, and the two things that can only
+        be judged while a block is being proposed (module docstring, "A
+        proposal is valid"): the block time is at most
+        ``params.max_clock_drift_ms`` ahead of ``now_ms``, the validating
+        node's clock; and, if ``round_`` is given, ``header.proposer`` led one
+        of the rounds ``0..round_`` of this height.  The cheap checks come
+        first.  Returns what ``validate_block`` returns.
+        """
+        if not isinstance(block, Block):
+            raise ChainError("not a block")
+        if not _is_int(now_ms, 0, MAX_SAFE_INT):
+            raise ChainError("now_ms must be a non-negative integer of milliseconds")
+        if round_ is not None and not _is_int(round_, 0, MAX_SAFE_INT):
+            raise ChainError("the round of a proposal is a non-negative integer")
+        header = block.header
+        self._check_position(header.height, prev_hash)
+        if header.time_ms > now_ms + self._genesis.params.max_clock_drift_ms:
+            raise ChainError("block time is too far ahead of this node's clock")
+        validators = self._genesis.validators
+        if header.proposer not in validators:
+            raise ChainError("block proposer is not a validator")
+        if round_ is not None:
+            # Round robin: after one turn of the set every validator has led a round.
+            turns = min(round_, len(validators) - 1) + 1
+            if all(validators.proposer(header.height, r) != header.proposer for r in range(turns)):
+                raise ChainError(
+                    f"block proposer did not lead a round of height {header.height} up to round {round_}"
+                )
         return self._execute(block, prev_hash).fork()
 
     def apply_block(self, block: Block) -> None:

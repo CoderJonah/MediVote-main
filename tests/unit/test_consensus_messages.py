@@ -455,7 +455,8 @@ def test_guard_file_is_canonical_and_leaves_no_temporary_file(tmp_path):
     guard = SignGuard(path)
     guard.authorize(5, 2, PREVOTE, D1)
     guard.authorize(5, 2, PRECOMMIT, D2)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["guard.json"]
+    # the lock file (added by the review: two processes must not share a guard) stays; no temporary file does
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["guard.json", "guard.json.lock"]
     obj = canonical_loads(path.read_bytes())
     assert obj == {"digest": D2.hex(), "height": 5, "round": 2, "step": PRECOMMIT, "version": 1}
     assert (path.stat().st_mode & 0o077) == 0  # not readable by other users
@@ -506,7 +507,8 @@ def test_guard_refuses_to_authorize_when_the_record_cannot_be_written(tmp_path, 
     # nothing was authorized: memory and disk still hold the old record, no litter
     assert guard.last == SignRecord(5, 0, PREVOTE, D1)
     assert SignGuard(path).last == SignRecord(5, 0, PREVOTE, D1)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["guard.json"]
+    # the lock file (added by the review: two processes must not share a guard) stays; no temporary file does
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["guard.json", "guard.json.lock"]
     assert guard.authorize(5, 0, PRECOMMIT, D2)  # works again once the disk does
 
 

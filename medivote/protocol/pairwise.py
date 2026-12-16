@@ -532,6 +532,8 @@ def add_ballots(config: ElectionConfig, ballots: Iterable[PairwiseBallot]) -> tu
     n = config.n_candidates
     totals = [Ciphertext(INFINITY, INFINITY)] * len(_pairs(n))
     seen: set[Point] = set()
+    if not isinstance(ballots, Iterable) or isinstance(ballots, (str, bytes, bytearray)):
+        raise ValidationError("ballots must be a collection of pairwise ballots")
     for ballot in ballots:
         if not isinstance(ballot, PairwiseBallot) or ballot.election_id != election_id:
             raise ValidationError("not a pairwise ballot of this election")

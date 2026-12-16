@@ -428,8 +428,21 @@ export function scalarFromHex(text, allowZero = false) {
   return value;
 }
 
-/** `length` bytes from the platform CSPRNG (crypto.getRandomValues). */
+/** Most bytes one `randomBytes` call returns (the limit of getRandomValues itself). */
+export const MAX_RANDOM_BYTES = 65536;
+
+/**
+ * `length` bytes from the platform CSPRNG (crypto.getRandomValues).
+ *
+ * `length` must be an integer from 0 to 65536.  Anything else is refused:
+ * `new Uint8Array(x)` would turn `undefined` or a string into an EMPTY array
+ * (no randomness at all, silently), copy an array it was handed, or try to
+ * allocate whatever size an array-like object claims.
+ */
 export function randomBytes(length) {
+  if (!Number.isSafeInteger(length) || length < 0 || length > MAX_RANDOM_BYTES) {
+    throw new CryptoError('random byte count must be an integer from 0 to 65536');
+  }
   const out = new Uint8Array(length);
   globalThis.crypto.getRandomValues(out);
   return out;
@@ -462,6 +475,9 @@ const H2S_EXPAND = utf8('medivote/h2s/expand');
 
 /** Hash to a scalar with negligible bias (512 bits reduced modulo N). */
 export function hashToScalar(tag, ...parts) {
+  // `+` would turn any value into text ("medivote/h2s/1,2,3" for bytes passed
+  // by mistake, "undefined" for a missing tag) and hash that without a word.
+  if (typeof tag !== 'string') throw new CryptoError('hash tag must be a string');
   const seed = taggedHash('medivote/h2s/' + tag, ...parts);
   const wide = sha512(concatBytes(H2S_EXPAND, seed));
   return bytesToBigInt(wide) % N;
@@ -474,6 +490,7 @@ export function hashToScalar(tag, ...parts) {
  * public inputs (election identifiers, domain tags), never secrets.
  */
 export function hashToPoint(tag, ...parts) {
+  if (typeof tag !== 'string') throw new CryptoError('hash tag must be a string');
   const counterBytes = new Uint8Array(4);
   const view = new DataView(counterBytes.buffer);
   for (let counter = 0; ; counter++) {
@@ -493,5 +510,6 @@ export function hashToPoint(tag, ...parts) {
 
 /** `a mod N` in [0, N) for a BigInt; shared by the proof modules. */
 export function modN(a) {
+  if (typeof a !== 'bigint') throw new CryptoError('a scalar is a BigInt');
   return mod(a, N);
 }

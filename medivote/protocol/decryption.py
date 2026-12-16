@@ -32,19 +32,53 @@ different discrete logs except with probability about ``2**-256`` per attempt,
 and then the proof cannot be made.  Verifying costs two multi-scalar
 multiplications of ``m`` terms instead of ``4 * m`` scalar multiplications.
 
-What the caller must do
------------------------
+What the chain must do, in this order
+-------------------------------------
+For a batch delivered in a transaction:
+
+1. The election's key ceremony finished without a verdict, the election has
+   closed, and its list of bases is final: the same bases in the same order
+   for every trustee and every validator, none of them the identity, each one
+   accepted earlier (a box that passed ``kem.verify_box`` under the election
+   key and its own context, or a sum of ciphertexts with valid ballot proofs).
+2. The sender is trustee ``batch.trustee``, and ``1 <= batch.trustee <= n``.
+   The proof says "whoever knows the share behind this verification key made
+   these points for this index"; it does not say who sent them, and
+   :func:`combine` does not know ``n``.
+3. Every position ``batch.first_position .. + len(batch.points) - 1`` exists
+   in the list of bases.  A position may be covered twice by one trustee
+   without harm (a valid proof leaves exactly one possible point per base),
+   but a point is used only from an accepted batch.
+4. :func:`verify_batch` is true, called with the verification key stored for
+   ``batch.trustee`` by ``dkg.ceremony_result`` (looked up from the index
+   inside the batch) and with exactly the bases at the batch's positions.
+5. :func:`combine` is given only points from batches accepted under 1 to 4,
+   for the same positions in the same order from every trustee, with the
+   ceremony's threshold.  It verifies nothing and cannot detect a wrong
+   point, a wrong threshold or an index above ``n``; the order of the checks
+   is therefore: verify every batch, then combine.
+
+What the proof binds
+--------------------
+The coefficients are derived from the election, the trustee index, the first
+position, the verification key, the number of bases, every base and every
+point, in order.  A batch therefore cannot be moved to another election,
+trustee or offset; no point can be changed, swapped with another, reordered
+(with or without its base), dropped or appended; a proof cannot be shared by
+two batches; and two errors cannot be chosen to cancel, because changing any
+point changes every coefficient.  The identity is refused as a base, as a
+point and as a verification key.  Repeated bases, the generator and a batch
+of one are ordinary cases.
+
+What a trustee's own software must do
+-------------------------------------
 * A trustee multiplies whatever it is handed.  Give :func:`make_batch` only
-  bases the chain has accepted (boxes that passed ``kem.verify_box`` under the
-  election key, ciphertexts with valid ballot proofs) and only once the
+  the chain's bases of check 1, read from final blocks, and only once the
   election has closed: a decryption share of anything else is a decryption
-  oracle.
-* Call :func:`verify_batch` with the verification key of ``batch.trustee``
-  (from ``dkg.ceremony_result``), looked up from the index inside the batch
-  and not from whoever delivered it, and with exactly the bases at positions
-  ``batch.first_position ..``.  Accept a batch only from that trustee.
-* :func:`combine` verifies nothing: give it only points from accepted batches,
-  the same positions from every trustee, and the ceremony's threshold.
+  oracle, and a share published before the close opens ballots early.
+* Use the final share of the ceremony the chain accepted.  After a restart,
+  check it against the stored verification key first (see :mod:`.dkg`): a
+  batch made with any other share fails :func:`verify_batch`.
 
 The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 """

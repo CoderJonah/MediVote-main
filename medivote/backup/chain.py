@@ -102,6 +102,8 @@ before it is copied:
 These are rules of thumb and err on both sides.  A raw key under a harmless
 name in a shape not listed above is not recognised, and of a file larger
 than 64 KiB only the first 64 KiB are searched, and only for a PEM block.
+Text is read as UTF-8, or as what its byte order mark says (UTF-8 or UTF-16);
+a key in any other encoding is not recognised.
 A 32-byte file or a lone hex string that is really a public key or a hash
 is refused; exclude it, or keep it in a file with other content.  The
 store's own files (``store.json``, ``LOCK``, ``blocks-NNNNNN.seg``) are not
@@ -115,10 +117,36 @@ if it is in the data directory at all, is restored as old as the backup).
 A validator that starts signing again from a restored directory can sign a
 second, different message for a height it already signed before the loss,
 which is exactly what the sign guard exists to prevent.  Nothing here can
-know what was signed after the backup was taken.  After restoring a
-validator, let it catch up as a non-signing node past the highest height it
-could have signed, or set its sign guard to that height, before it gets its
-key back.  ``min_height`` protects the *chain* from rollback, not the signer.
+know what was signed after the backup was taken, so a restore does not leave
+that to chance:
+
+:func:`restore_node` writes a **restore marker** (``restore-marker.json``,
+see ``medivote.chain.consensus.signguard``) into the root of the restored
+directory, in the same step that puts the directory in place.  Every sign
+guard whose file lies in or below that directory then refuses to sign:
+
+* everything, until the operator has said through which height the validator
+  may have signed before it was lost: pass ``signed_through`` to
+  :func:`restore_node`, or call :func:`allow_signing_after_restore`
+  afterwards and restart the node;
+* after that, everything at that height or below.  The node follows the
+  chain without signing until the chain has passed it, and signs again from
+  the next height on.
+
+What the operator must do: find the height ``T`` the *network* has reached
+(ask the other validators or an explorer, at any time after this validator
+stopped; never take the height of the restored copy), and give
+``signed_through = T + 1``.  A validator signs at a height only after the
+block before it is final, so it cannot have signed above ``T + 1``.  A value
+at or below the height of the restored chain is raised to that height plus
+one, the least that can be right.  Do not delete the marker: it is harmless
+once the chain has passed it.  If the validator's guard directory is *not*
+inside the data directory and was lost too, write the marker into it as well
+(``signguard.write_restore_marker``) before the validator is started; a
+guard file that survived outside the restored directory is current and
+needs nothing.  The marker cannot protect a validator that runs without a
+guard file (``guard_dir=None``), or one whose key is used on a second
+machine.  ``min_height`` protects the *chain* from rollback, not the signer.
 
 What a restore verifies, and what it cannot
 -------------------------------------------
@@ -152,11 +180,17 @@ from pathlib import Path
 from typing import Any, Sequence, Union
 
 from ..chain.block import commit_finalises
+from ..chain.consensus.signguard import (
+    RESTORE_MARKER_FILE,
+    RestoreMarker,
+    read_restore_marker,
+    write_restore_marker,
+)
 from ..chain.genesis import Genesis
 from ..chain.store import BlockStore
-from ..codec import canonical_loads, from_hex
+from ..codec import MAX_SAFE_INT, canonical_loads, from_hex
 from ..crypto import keystore
-from ..errors import BackupError, EncodingError, MediVoteError
+from ..errors import BackupError, EncodingError, MediVoteError, StorageError
 from .archive import (
     _DIR_OPEN,
     _DIR_OPEN_NOFOLLOW,
@@ -249,9 +283,15 @@ class NodeBackupReport(BackupReport):
 
 @dataclass(frozen=True)
 class NodeRestoreReport(RestoreReport):
-    """A :class:`RestoreReport` plus the chain that was verified in the restored directory."""
+    """A :class:`RestoreReport` plus the chain that was verified in the restored directory.
+
+    ``restore_marker`` is the marker that was written into the directory
+    (see "Restoring a validator" in the module documentation): while its
+    ``signed_through`` is ``None`` no sign guard in the directory signs.
+    """
 
     chain: ChainCheck
+    restore_marker: RestoreMarker | None = None
 
 
 # -- the backup key and its custodians ---------------------------------------
@@ -522,18 +562,40 @@ def _names_a_secret(obj: Any, depth: int = 0) -> bool:
     return False
 
 
+_BYTE_ORDER_MARKS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def _decode_marked_text(data: bytes) -> str | None:
+    """The text of a file that starts with a byte order mark (as editors and shells on
+    Windows write them), or ``None``.  Without this a key saved as UTF-16, or as UTF-8
+    with a mark, would not be recognised as hex, base64, a phrase, JSON or PEM."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
 def _raw_key_reason(data: bytes, complete: bool) -> str | None:
     """Why ``data`` (a whole small file, or the start of a large one) looks like an unencrypted private key."""
     if _PEM_PRIVATE_KEY.search(data):
+        return "contains a PEM private key block"
+    marked = _decode_marked_text(data) if complete else None
+    if marked is not None and _PEM_PRIVATE_KEY.search(marked.encode("utf-8", "replace")):
         return "contains a PEM private key block"
     if not complete:
         return None
     if len(data) in _RAW_KEY_SIZES:
         return f"is exactly {len(data)} bytes long, the size of a raw key"
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    if marked is not None:
+        text = marked
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
     if _is_encoded_raw_key(text):
         return "is nothing but the hex or base64 form of 32 or 64 bytes, the size of a raw key"
     if _is_phrase(text):
@@ -817,6 +879,7 @@ def restore_node(
     archive_name: str | None = None,
     min_height: int | None = None,
     store_dir: str = BLOCK_STORE_DIR,
+    signed_through: int | None = None,
 ) -> NodeRestoreReport:
     """Restore a node's data directory and verify its whole chain before it is put in place.
 
@@ -835,7 +898,13 @@ def restore_node(
     ends in :class:`BackupError` with nothing restored.
 
     ``dest_dir`` must be absent or empty.  Read "Restoring a validator" in
-    the module documentation before starting a validator from the result.
+    the module documentation before starting a validator from the result:
+    the restored directory gets a restore marker, and a sign guard in it
+    signs nothing until ``signed_through`` is known.  ``signed_through`` is
+    the highest height the validator may have signed at before it was lost
+    (the height the network has reached, plus one); it is raised to the
+    height of the restored chain plus one if it is lower.  Without it,
+    call :func:`allow_signing_after_restore` later.
     """
     if not isinstance(manager, BackupManager):
         raise BackupError("manager must be a BackupManager")
@@ -843,8 +912,10 @@ def restore_node(
         raise BackupError("genesis must be a Genesis")
     if min_height is not None and (isinstance(min_height, bool) or not isinstance(min_height, int) or min_height < 0):
         raise BackupError("min_height must be a non-negative integer or None")
+    if signed_through is not None and not _is_height(signed_through):
+        raise BackupError("signed_through must be a non-negative integer or None")
     store_rel = _check_store_dir(store_dir)
-    accepted: list[ChainCheck] = []
+    accepted: list[tuple[ChainCheck, RestoreMarker]] = []
 
     def check(tree: Path) -> None:
         result = check_restored_chain(tree, genesis, store_dir=store_rel)
@@ -853,14 +924,98 @@ def restore_node(
                 f"rollback refused: this backup ends at height {result.height}, "
                 f"below the required minimum of {min_height}"
             )
-        accepted.append(result)
+        # Written while the tree is still in the staging area, so that the directory
+        # never exists at its destination without its marker.
+        marker = _mark_restored(os.fspath(tree), result.height, signed_through)
+        accepted.append((result, marker))
 
     report = manager.restore(dest_dir, archive_name=archive_name, post_restore_check=check)
+    chain, marker = accepted[-1]
     return NodeRestoreReport(
         report.object_name,
         report.destination,
         report.info,
         report.dest_dir,
         report.failures,
-        chain=accepted[-1],
+        chain=chain,
+        restore_marker=marker,
     )
+
+
+# -- the restore marker --------------------------------------------------------
+
+
+def _is_height(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_SAFE_INT
+
+
+def _marker_for(restored_height: int, signed_through: int | None, earlier: RestoreMarker | None) -> RestoreMarker:
+    """The marker for a chain of ``restored_height``: never lower than what can be right,
+    and never lower than a height an earlier marker in the same directory already forbids."""
+    floor = signed_through
+    if floor is not None:
+        floor = max(floor, restored_height + 1)
+        if earlier is not None and earlier.signed_through is not None:
+            floor = max(floor, earlier.signed_through)
+    return RestoreMarker(restored_height=restored_height, signed_through=floor)
+
+
+def _mark_restored(tree: str, restored_height: int, signed_through: int | None) -> RestoreMarker:
+    path = os.path.join(tree, RESTORE_MARKER_FILE)
+    try:
+        earlier: RestoreMarker | None = None
+        if os.path.lexists(path):
+            if not _is_regular(path):
+                raise BackupError(f"{RESTORE_MARKER_FILE} in the backup is not a regular file")
+            try:  # the backup was itself made from a restored directory
+                earlier = read_restore_marker(tree)
+            except StorageError:
+                earlier = None  # unreadable: the new marker replaces it
+        marker = _marker_for(restored_height, signed_through, earlier)
+        write_restore_marker(tree, marker)
+    except (StorageError, OSError) as exc:
+        raise BackupError(f"the restore marker could not be written: {exc}") from exc
+    return marker
+
+
+def restore_marker(data_dir: PathArg) -> RestoreMarker | None:
+    """The restore marker in ``data_dir``, or ``None`` if the directory was not restored from a backup.
+
+    Raises :class:`BackupError` if there is a marker that cannot be read.
+    """
+    try:
+        return read_restore_marker(data_dir)
+    except StorageError as exc:
+        raise BackupError(str(exc)) from exc
+
+
+def allow_signing_after_restore(data_dir: PathArg, signed_through: int) -> RestoreMarker:
+    """Tell the sign guards in a restored directory from which height they may sign again.
+
+    ``signed_through`` is the highest height the validator may have signed at
+    before it was lost: the height the **network** has reached (at any time
+    after the validator stopped), plus one.  Guards in ``data_dir`` then
+    refuse every height up to and including it, and work as usual above it.
+    Restart the node afterwards: guards read the marker when they are opened.
+
+    The value cannot be below the height of the restored chain plus one, and
+    a directory without a restore marker is refused (there is nothing to
+    allow).  Returns the marker as written.  Raises :class:`BackupError`.
+    """
+    if not _is_height(signed_through):
+        raise BackupError("signed_through must be a non-negative integer")
+    current = restore_marker(data_dir)
+    if current is None:
+        raise BackupError(f"there is no {RESTORE_MARKER_FILE} in {os.fspath(data_dir)!r}: it was not restored")
+    if signed_through <= current.restored_height:
+        raise BackupError(
+            f"signed_through must be above the height of the restored chain ({current.restored_height}): "
+            "the validator was already working on the next height when the backup was made.  "
+            "Use the height the network has reached, plus one"
+        )
+    marker = RestoreMarker(restored_height=current.restored_height, signed_through=signed_through)
+    try:
+        write_restore_marker(data_dir, marker)
+    except StorageError as exc:
+        raise BackupError(str(exc)) from exc
+    return marker

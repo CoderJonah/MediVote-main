@@ -9,6 +9,7 @@ import random
 import stat
 
 import pytest
+from pathlib import Path
 
 from medivote.chain.commit import PRECOMMIT, PREVOTE, SIG_TAG_VOTE, vote_sign_bytes
 from medivote.chain.consensus import wal as wal_module
@@ -1306,7 +1307,11 @@ def test_a_lost_log_with_a_guard_is_the_restart_without_a_log(tmp_path):
     disk.wal_path.unlink()
     with_log = disk.boot()
     assert (with_log.round, with_log.locked_round, with_log.locked_value) == (-1, 0, None)
-    without = bench.core(1, sign_guard=SignGuard(disk.guard_path))
+    # (Review: the comparison validator gets its own copy of the guard file.  Two guards on
+    # one file now act as one guard, so a second core could not sign what the first just did.)
+    twin = tmp_path / "guard-of-the-twin.json"
+    twin.write_bytes(Path(disk.guard_path).read_bytes())
+    without = bench.core(1, sign_guard=SignGuard(twin))
     assert with_log.start() == without.start()
     # (validator 1 proposes in round 1: a new value, which it may not even prevote itself)
     assert lock_state(with_log) == lock_state(without) == (1, PREVOTE, 0, None, -1, None)

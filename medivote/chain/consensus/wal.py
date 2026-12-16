@@ -43,7 +43,8 @@ leave at most the last line unfinished, and nothing after it:
 * A **torn final record** (the bytes after the last newline, which must look
   like the beginning of a line: digest digits, a space, no control characters;
   and may end in zero bytes) is discarded and cut off when the log is opened.  The message that depended on it was never
-  released, because release waits for the ``fsync``.
+  released, because release waits for the ``fsync``.  (A complete record followed by one
+  byte that is not its newline is not torn but damaged, and raises.)
 * **Anything else** that does not verify (a bad digest, JSON that is not
   canonical, an unknown record, a line that is too long, a file that does not
   start with a header) raises :class:`StorageError`.  The log is never
@@ -387,6 +388,24 @@ class WriteAheadLog:
             # canonical JSON escapes control characters, so no line ever contains one
             raise StorageError("the write-ahead log ends in something that is not a torn record")
 
+    @staticmethod
+    def _check_newline_not_damaged(fragment: bytes, previous: bytes) -> None:
+        """Refuse a whole record that is followed by one byte that is not its newline.
+
+        After the last byte of a record only a newline is ever written, so a
+        crash cannot leave that behind: the newline of a record that was on
+        disk (and acted on) has been damaged, and dropping the record as
+        "torn" would silently lose it.  A newline that reads as a zero byte
+        cannot be told from a file that grew before its data arrived and is
+        still treated as torn.
+        """
+        written = fragment.rstrip(b"\x00")
+        payload = written[_DIGEST_HEX + 1 : -1]
+        if len(written) > _DIGEST_HEX + 2 and written[:_DIGEST_HEX] == to_hex(
+            tagged_hash(_TAG, previous, payload)
+        ).encode("ascii"):
+            raise StorageError("the write-ahead log ends in a record whose final newline is damaged")
+
     def _load(self) -> list[WalRecord]:
         assert self._fd is not None
         data = self._read_all(self._fd)
@@ -397,6 +416,7 @@ class WriteAheadLog:
             end = data.find(b"\n", offset)
             if end < 0:
                 self._check_torn(data[offset:])
+                self._check_newline_not_damaged(data[offset:], digest)
                 break
             obj, digest = self._decode_line(data[offset:end], digest)
             if offset == 0:

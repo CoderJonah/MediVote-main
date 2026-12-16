@@ -26,6 +26,25 @@
 //   both decoders.  Negative zero is encoded as `0`.
 // * A Python tuple is an array here; `undefined`, functions, symbols, typed
 //   arrays, Maps, Dates and class instances have no canonical encoding.
+// * Integers are checked after JSON.parse has turned them into doubles.  That
+//   is safe only because the result is re-encoded and compared with the input
+//   bytes: 2**53 + 1 parses as 2**53, which is outside the safe range, and any
+//   literal that rounds fails the comparison.  Nothing is ever rounded.
+//
+// Keys that mean something to JavaScript (reviewed, see
+// web/tests/review_traps.test.mjs):
+//
+// * `canonicalLoads` returns what JSON.parse built.  A key such as
+//   `__proto__`, `constructor` or `toString` is legal (Python accepts it too,
+//   so refusing it here would split the two implementations) and arrives as
+//   an OWN data property; nothing is written to Object.prototype.  Code that
+//   uses a decoded object must therefore test for fields with `hasExactKeys`
+//   or `Object.hasOwn`, never with `in` or a bare `obj[name]` lookup keyed by
+//   untrusted text, and must copy with spread (`{...obj}`), not
+//   `Object.assign({}, obj)`, which would run the `__proto__` setter.
+// * In an object *literal*, `{ "__proto__": x }` sets the prototype instead of
+//   adding a key: such a value encodes as `{}` (or is refused when `x` is an
+//   object).  Build such objects with `Object.defineProperty` or JSON.parse.
 
 import { EncodingError } from './errors.mjs';
 import { bytesEqual, concatBytes, isBytes, isWellFormed, sha256, utf8 } from './hash.mjs';
@@ -45,7 +64,7 @@ export function isPlainObject(value) {
 
 /** True iff `value` is a plain object whose own keys are exactly `keys`. */
 export function hasExactKeys(value, keys) {
-  if (!isPlainObject(value)) return false;
+  if (!Array.isArray(keys) || !isPlainObject(value)) return false;
   if (Object.getOwnPropertySymbols(value).length !== 0) return false;
   const own = Object.keys(value);
   if (own.length !== keys.length) return false;
@@ -137,6 +156,11 @@ export function canonicalBytes(obj) {
 /** Decode canonical JSON, rejecting anything that is not canonical. */
 export function canonicalLoads(data, maxBytes = DEFAULT_MAX_BYTES) {
   if (!isBytes(data)) throw new EncodingError('canonical data must be bytes');
+  // A limit that is not a number would make the comparison below false for
+  // every length (NaN, undefined-like values) and switch the bound off.
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new EncodingError('size limit must be a non-negative integer');
+  }
   if (data.length > maxBytes) throw new EncodingError('encoded value is too large');
   let obj;
   try {
