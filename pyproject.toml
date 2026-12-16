@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "medivote"
+version = "2.0.0.dev0"
+description = "Verifiable, anonymous, ranked-choice voting on a permissioned blockchain"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+medivote = "medivote.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["medivote*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers -p no:cacheprovider"
+markers = [
+    "slow: long-running tests (large rings, many voters); deselect with -m 'not slow'",
+]
