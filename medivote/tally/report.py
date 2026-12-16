@@ -561,6 +561,11 @@ def explain(
         whole = single_peaked.complete_ballots == single_peaked.ballots
         if facts["irv"] is not None and whole and single_peaked.condorcet_winner != facts["condorcet_winner"]:
             raise TallyError("the single-peaked report was made from other ballots than the result")
+        if facts["irv"] is not None and whole and single_peaked.peak_counts:
+            # Every ballot is complete, so the first choices on the line are the first round of the runoff.
+            first_round = facts["irv"]["rounds"][0]["counts"]
+            if [first_round[c] for c in single_peaked.axis] != list(single_peaked.peak_counts):
+                raise TallyError("the single-peaked report was made from other ballots than the result")
         facts["single_peaked"] = single_peaked.to_obj()
     if ties is not None:
         if not isinstance(ties, TieReport) or ties.n_candidates != n:
@@ -603,10 +608,18 @@ def agreement_paragraph(facts: dict[str, Any], names: Sequence[str]) -> str:
     """One paragraph: are the head-to-head winner and the instant-runoff winner the same candidate?
 
     Written from ``facts["agreement"]`` (a
-    :meth:`medivote.tally.analysis.WinnerAgreement.to_obj`), ``facts["rule"]``
-    and ``facts["winner"]`` alone.  Every sentence states something those
-    facts say; tests/unit/test_tally_report.py checks each branch against an
-    independent recount.
+    :meth:`medivote.tally.analysis.WinnerAgreement.to_obj`), ``facts["rule"]``,
+    ``facts["winner"]`` and, for the one sentence about a centre squeeze,
+    ``facts.get("single_peaked")``.  Every sentence states something those
+    facts say; tests/unit/test_review_tally.py and
+    tests/unit/test_tally_report.py check each branch against an independent
+    recount.
+
+    The words "centre squeeze" are a claim about where the candidate stands,
+    so they are asserted only when the facts prove it
+    (:func:`centre_squeeze_line`).  Otherwise the paragraph defines the term
+    and says that it was not shown here (the single-peaked report was
+    supplied and does not prove it) or not checked (no report was supplied).
     """
     found: dict[str, Any] = facts["agreement"]
     status: str = found["status"]
@@ -645,14 +658,59 @@ def agreement_paragraph(facts: dict[str, Any], names: Sequence[str]) -> str:
         return (
             f"No, they are different people. {x} wins every head-to-head contest, but the instant runoff "
             f"eliminated {x} in round {found['squeezed_round']}, with "
-            f"{_some(found['squeezed_votes'], 'vote', 'votes')}, and went on to elect {y}. Yet "
+            f"{_some(found['squeezed_votes'], 'vote', 'votes')}, "
+            f"{'the fewest' if found['squeezed_tie_break'] == 'none' else 'tied for the fewest'} of the "
+            f"{found['squeezed_standing']} candidates still in the race, and went on to elect {y}. Yet "
             f"{_some(found['preferred'], 'ballot prefers', 'ballots prefer')} {x} to {y} and only "
             f"{found['against']} the reverse. This means the counting rule decides this election: a rule that "
             f"elects the head-to-head winner whenever there is one elects {x}, and a plain instant runoff "
-            f"elects {y}. It can happen when a candidate is the first choice of few voters but is preferred "
-            f"to each rival by most of them; it is often called a centre squeeze. {used}"
+            f"elects {y}. An instant runoff looks only at the candidate each ballot currently counts for, so "
+            f"it can eliminate a candidate who would beat each of the others one against one. "
+            f"{_squeeze_sentence(facts, names, champion)} {used}"
         )
     raise TallyError("the explanation's comparison of the two winners is inconsistent")
+
+
+SQUEEZE_DEFINITION = (
+    "When the candidate passed over stands between the others on a line that fits every ballot, this is "
+    "called a centre squeeze"
+)
+
+
+def centre_squeeze_line(facts: dict[str, Any]) -> list[int] | None:
+    """The line that proves a centre squeeze, or ``None`` when the facts do not prove one.
+
+    Proved means all of: the instant runoff passed over the head-to-head
+    winner; a single-peaked report is among the facts and covers every
+    ballot (none truncated); those ballots are single-peaked on its axis;
+    and the head-to-head winner has at least one candidate on each side of
+    it there.  Nothing weaker is called a centre squeeze.
+    """
+    found = facts.get("agreement")
+    report = facts.get("single_peaked")
+    if not isinstance(found, dict) or found.get("status") != AGREEMENT_DIFFERENT or not isinstance(report, dict):
+        return None
+    champion = found.get("condorcet_winner")
+    axis = report.get("axis")
+    if report.get("single_peaked") is not True or not isinstance(axis, list) or champion not in axis:
+        return None
+    if not report.get("ballots") or report.get("complete_ballots") != report.get("ballots"):
+        return None
+    if report.get("ballots") != facts.get("ballots") or not 0 < axis.index(champion) < len(axis) - 1:
+        return None
+    return list(axis)
+
+
+def _squeeze_sentence(facts: dict[str, Any], names: Sequence[str], champion: int) -> str:
+    line = centre_squeeze_line(facts)
+    if line is not None:
+        return (
+            f"Here every ballot fits one line of the candidates, {' - '.join(names[c] for c in line)}, and "
+            f"{names[champion]} stands between other candidates on it: this is what is called a centre squeeze."
+        )
+    if facts.get("single_peaked") is not None:
+        return f"{SQUEEZE_DEFINITION}; the median voter check did not find that here."
+    return f"{SQUEEZE_DEFINITION}; that was not checked for this explanation."
 
 
 def _result_section(facts: dict[str, Any], names: Sequence[str]) -> dict[str, Any]:
@@ -694,11 +752,13 @@ def _result_section(facts: dict[str, Any], names: Sequence[str]) -> dict[str, An
                 f"An exact tie had to be broken, and that may have decided who won. Ties are broken by {_SEED}."
             )
         elif facts["tie_broken"]:
-            paragraphs.append(
-                f"An exact tie further down the order was broken by {_SEED}. It did not affect who won."
-            )
+            # Not "further down the order": under condorcet_irv the tie can be one inside the instant
+            # runoff that leaves the whole order of finish as it is.
+            paragraphs.append(f"An exact tie was broken by {_SEED}. It did not affect who won.")
         else:
-            paragraphs.append("No tie had to be broken under this rule.")
+            # Not "no tie had to be broken": an instant-runoff tie settled by the votes of earlier rounds is a
+            # tie that was broken, only not by the seed.
+            paragraphs.append(f"Nothing under this rule was decided by {_SEED}.")
         paragraphs.append("Order of finish under this rule: " + ", ".join(names[c] for c in facts["ranking"]) + ".")
     return _section("result", "The result", paragraphs)
 
@@ -846,7 +906,8 @@ def _median_section(facts: dict[str, Any], names: Sequence[str], report: SingleP
     paragraphs = [
         "Ballots are single-peaked when the candidates can be placed on one line so that every voter likes "
         "candidates less the further they are from that voter's favourite. The median voter theorem says that "
-        "the first choice of the middle voter along that line then wins every head-to-head contest."
+        "the first choice of the middle voter along that line then wins every head-to-head contest "
+        "(an even number of voters has two middle voters, and this holds when they share a first choice)."
     ]
     if complete == 0:
         paragraphs.append(

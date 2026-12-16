@@ -45,3 +45,43 @@ export function facts(doc, pairs) {
   for (const [term, value] of pairs) list.append(el(doc, 'dt', term), el(doc, 'dd', String(value)));
   return list;
 }
+
+/** A table of strings: `{columns: [...], rows: [[...], ...]}`, the first cell of each row a row header. */
+export function textTable(doc, table, caption = '') {
+  const node = el(doc, 'table');
+  if (caption !== '') node.append(el(doc, 'caption', caption));
+  const head = el(doc, 'tr');
+  head.append(...table.columns.map((column) => el(doc, 'th', column, { scope: 'col' })));
+  const top = el(doc, 'thead');
+  top.append(head);
+  const body = el(doc, 'tbody');
+  body.append(
+    ...table.rows.map((row) => {
+      const line = el(doc, 'tr');
+      line.append(...row.map((cell, k) => (k === 0 ? el(doc, 'th', cell, { scope: 'row' }) : el(doc, 'td', cell))));
+      return line;
+    }),
+  );
+  node.append(top, body);
+  return node;
+}
+
+/**
+ * The sections of an explained result (web/js/medivote/tallyview.mjs), as
+ * elements: a heading, the paragraphs, the table and the notes of each.
+ * Every string goes in as text.
+ */
+export function renderSections(doc, sections, headingTag = 'h4') {
+  const nodes = [];
+  for (const section of sections) {
+    nodes.push(el(doc, headingTag, section.heading));
+    nodes.push(...section.paragraphs.map((text) => el(doc, 'p', text)));
+    if (section.table !== null) nodes.push(textTable(doc, section.table, section.heading));
+    if (section.notes.length > 0) {
+      const notes = el(doc, 'ul');
+      notes.append(...section.notes.map((text) => el(doc, 'li', text)));
+      nodes.push(notes);
+    }
+  }
+  return nodes;
+}

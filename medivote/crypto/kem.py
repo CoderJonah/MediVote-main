@@ -53,10 +53,13 @@ What the caller must provide
   hedged (hashed together with the recipient, context and plaintext), so a
   generator that *repeats* costs only this: sealing exactly the same
   plaintext to the same recipient and context twice gives the same box.  A
-  generator whose output an attacker *knows* is not survivable: the attacker
-  recomputes the scalar for each plaintext it wants to test, and opens the
-  box once it guesses right.  Low-entropy plaintexts such as rankings have
-  no defence against that.
+  generator whose output an attacker *knows* is not survivable without a
+  secret: the attacker recomputes the scalar for each plaintext it wants to
+  test, and opens the box once it guesses right.  Low-entropy plaintexts
+  such as rankings have no defence against that, so a sealer that holds a
+  secret (a voter) passes it as ``hedge`` to :func:`seal`: the scalar is
+  then a hash of the hedge as well, and knowing the generator's output is
+  no longer enough to recompute it.
 * AES-GCM is not key committing: a dishonest sealer can build a ciphertext
   that authenticates under more than one key.  That is harmless here because
   the key is a function of the box and its one true shared point, so anyone
@@ -77,7 +80,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..codec import from_hex, tagged_hash, to_hex
 from ..errors import CryptoError, EncodingError, InvalidProof
-from .group import N, Point, base_mul, random_scalar
+from .group import N, Point, base_mul, hash_to_scalar, random_scalar
 from .sigma import SigmaProof, derive_nonce, schnorr_prove, schnorr_verify
 
 MAX_PLAINTEXT_BYTES = 65536
@@ -91,6 +94,12 @@ _TAG_AAD = "medivote/kem/aad"
 _TAG_POK = "medivote/kem/pok"
 _HKDF_INFO = b"medivote/kem/key"
 _EPHEMERAL = "kem/ephemeral"
+_EPHEMERAL_HEDGED = "kem/ephemeral/hedged"
+_TAG_HEDGE = "kem/hedge"
+
+#: Fewest and most bytes of hedge material :func:`seal` accepts.
+MIN_HEDGE_BYTES = 32
+MAX_HEDGE_BYTES = 1024
 
 # A fixed nonce is safe here because every AES key is used to encrypt exactly
 # once: the key is derived from the shared point of a fresh ephemeral scalar
@@ -196,8 +205,19 @@ class SealedBox:
         )
 
 
-def seal(recipient: Point, plaintext: bytes, context: bytes) -> SealedBox:
-    """Encrypt ``plaintext`` to ``recipient`` and prove knowledge of the ephemeral secret."""
+def seal(
+    recipient: Point, plaintext: bytes, context: bytes, *, hedge: bytes | None = None
+) -> SealedBox:
+    """Encrypt ``plaintext`` to ``recipient`` and prove knowledge of the ephemeral secret.
+
+    ``hedge`` is optional secret material of the sealer, 32 to 1024 bytes
+    (for a ballot: a hash of the voter's key and the ballot's context).  With
+    it the ephemeral scalar is a hash of the hedge, 32 fresh random bytes, the
+    recipient, the context and the plaintext, so a random number generator
+    whose output is stuck or known to an attacker no longer lets anyone
+    recompute the scalar by guessing the plaintext.  The box has the same
+    format either way, and nobody can tell which way it was made.
+    """
     if not _is_point(recipient):
         raise CryptoError("recipient key must be a group element other than infinity")
     if not _is_bytes(plaintext) or len(plaintext) > MAX_PLAINTEXT_BYTES:
@@ -205,11 +225,26 @@ def seal(recipient: Point, plaintext: bytes, context: bytes) -> SealedBox:
     if not _is_bytes(context):
         raise CryptoError("context must be bytes")
     plaintext, context = bytes(plaintext), bytes(context)
-    # Hedged ephemeral scalar: fresh randomness hashed together with the
-    # recipient, context and plaintext.  With a healthy RNG it is uniform; if
-    # the RNG ever repeats, two different messages still get different keys,
-    # which is what the fixed AES-GCM nonce relies on.
-    r = derive_nonce(random_scalar(), _EPHEMERAL, recipient.to_bytes(), context, plaintext)
+    if hedge is None:
+        # Hedged ephemeral scalar: fresh randomness hashed together with the
+        # recipient, context and plaintext.  With a healthy RNG it is uniform;
+        # if the RNG ever repeats, two different messages still get different
+        # keys, which is what the fixed AES-GCM nonce relies on.
+        r = derive_nonce(random_scalar(), _EPHEMERAL, recipient.to_bytes(), context, plaintext)
+    else:
+        if not _is_bytes(hedge) or not MIN_HEDGE_BYTES <= len(hedge) <= MAX_HEDGE_BYTES:
+            raise CryptoError(
+                f"hedge material must be {MIN_HEDGE_BYTES} to {MAX_HEDGE_BYTES} bytes"
+            )
+        # The same, with a secret of the sealer in place of the bare draw: the
+        # fresh bytes come from derive_nonce itself.
+        r = derive_nonce(
+            hash_to_scalar(_TAG_HEDGE, bytes(hedge)),
+            _EPHEMERAL_HEDGED,
+            recipient.to_bytes(),
+            context,
+            plaintext,
+        )
     ephemeral = base_mul(r)
     shared = recipient * r
     key = _derive_key(shared, ephemeral, recipient, context)

@@ -16,6 +16,8 @@ from medivote.crypto import shamir
 from medivote.crypto.group import N, base_mul
 from medivote.crypto.sigs import SigningKey
 from medivote.election import install, queries, txs
+from medivote.errors import ValidationError
+from medivote.protocol import beacon
 from medivote.protocol.decryption import make_batch
 from medivote.protocol.dkg import TrusteeSession
 from medivote.protocol.election import ElectionConfig, TrusteeInfo
@@ -159,16 +161,37 @@ class World:
         ]
         return self.sessions
 
-    def tx_commit(self, i, signer=None, commitment=None):
+    def tx_precommit(self, i, signer=None, commitment_hash=None):
+        return txs.dkg_precommit(
+            self.chain, self.eid, commitment_hash or self.sessions[i - 1].commit_hash, signer or self.trustee_keys[i - 1]
+        )
+
+    def tx_commit(self, i, signer=None, commitment=None, salt=None):
         return txs.dkg_commit(
-            self.chain, self.eid, commitment or self.sessions[i - 1].commitment, signer or self.trustee_keys[i - 1]
+            self.chain,
+            self.eid,
+            commitment or self.sessions[i - 1].commitment,
+            salt or self.sessions[i - 1].commit_salt,
+            signer or self.trustee_keys[i - 1],
         )
 
     def tx_shares(self, i, signer=None, shares=None):
         return txs.dkg_shares(self.chain, self.eid, shares or self.sessions[i - 1].shares(), signer or self.trustee_keys[i - 1])
 
-    def tx_ready(self, i, signer=None):
-        return txs.dkg_ready(self.chain, self.eid, signer or self.trustee_keys[i - 1])
+    def ready_proof(self, i):
+        """Trustee ``i``'s proof of its share.
+
+        A session that has no final share yet (it has not received the
+        ceremony) gets a well-formed proof that cannot verify, so that tests
+        can build a ``dkg_ready`` that is refused before, or because of, its proof.
+        """
+        try:
+            return self.sessions[i - 1].ready_proof()
+        except ValidationError:
+            return beacon.ready_proof(self.eid, i, scalar(f"no-share-{i}"))
+
+    def tx_ready(self, i, signer=None, proof=None):
+        return txs.dkg_ready(self.chain, self.eid, proof or self.ready_proof(i), signer or self.trustee_keys[i - 1])
 
     def tx_roll_add(self, voters=None, signer=None):
         chosen = self.voters if voters is None else voters
@@ -183,6 +206,13 @@ class World:
             len(roll) if count is None else count,
             signer or self.registrar,
         )
+
+    def tx_seed_share(self, i, signer=None, partial=None):
+        """Trustee ``i``'s part of the ring seed, for the digest the roll was sealed with."""
+        if partial is None:
+            digest = bytes.fromhex(self.meta()["roll_digest"])
+            partial = self.sessions[i - 1].ring_seed_share(digest)
+        return txs.ring_seed_share(self.chain, self.eid, partial, signer or self.trustee_keys[i - 1])
 
     def ballot(self, voter, ranking):
         key_ = queries.get_election_key(self.state, self.eid)
@@ -204,10 +234,18 @@ class World:
         self.block([self.tx_create()])
         return self
 
+    def precommit(self):
+        """Every trustee's commitment hash, in one block (sessions are made if there are none)."""
+        if not self.sessions:
+            self.make_sessions()
+        self.block([self.tx_precommit(i) for i in range(1, len(self.config.trustees) + 1)])
+        return self
+
     def run_dkg(self):
-        """Commitments, shares and every trustee's ``dkg_ready``, one block each."""
+        """Hashes, commitments, shares and every trustee's ``dkg_ready`` with its proof, one block each."""
         n = len(self.config.trustees)
         self.make_sessions()
+        self.precommit()
         self.block([self.tx_commit(i) for i in range(1, n + 1)])
         self.block([self.tx_shares(i) for i in range(1, n + 1)])
         self.receive_all()
@@ -219,10 +257,26 @@ class World:
         transcript = queries.get_dkg_transcript(self.state, self.eid)
         return [session.receive(transcript.commitments, transcript.shares) for session in self.sessions]
 
-    def run_roll(self):
+    def run_roll(self, seed=True):
+        """The roll, its seal and (after a complete ceremony) the ring seed, so that the rings exist."""
         self.block([self.tx_roll_add()])
         self.block([self.tx_roll_seal()])
+        if seed and self.meta()["dkg_complete"]:
+            self.run_seed()
         return self
+
+    def run_seed(self, trustees=None):
+        """One block with the ring seed parts of ``trustees`` (by default the first ``threshold``)."""
+        chosen = range(1, self.config.threshold + 1) if trustees is None else trustees
+        self.block([self.tx_seed_share(i) for i in chosen])
+        return self
+
+    def expected_ring_seed(self, trustees=None):
+        """The ring seed computed from the joint secret.  Tests only."""
+        chosen = tuple(range(1, self.config.threshold + 1)) if trustees is None else tuple(trustees)
+        digest = bytes.fromhex(self.meta()["roll_digest"])
+        shared = beacon.ring_seed_base(self.eid, digest) * self.joint_secret(chosen)
+        return beacon.ring_seed_from(self.eid, shared)
 
     def setup(self):
         return self.create().run_dkg().run_roll()
@@ -240,6 +294,12 @@ class World:
 
     def close(self):
         self.block(time_ms=self.config.closes_at_ms)
+        return self
+
+    def advance(self, blocks):
+        """``blocks`` empty blocks (for the deadlines, which are counted in blocks)."""
+        for _ in range(blocks):
+            self.block()
         return self
 
     def decrypt(self, trustees=(1, 2)):

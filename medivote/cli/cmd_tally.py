@@ -32,8 +32,23 @@ offline, use the seed of the election you are re-counting, or
 ``--allow-unseeded`` to accept the fixed public order, which favours no one
 in particular but is known in advance.
 
-JSON output is ``{"candidates": [names], "result": TallyResult.to_obj()}``;
-inside ``result`` candidates are indices counted from 0.
+Analysis and the plain-words report
+-----------------------------------
+``tally run --analyze`` adds, below the summary, what the count means: the
+winner under every rule and whether they agree, the Condorcet loser and the
+Smith set, whether instant runoff passed over the head-to-head winner and in
+which round, whether the complete ballots are single-peaked on one line of
+the candidates (an exact test) and whether the median voter's first choice
+won, the closest contests, and the tie-break order.  ``tally run --report``
+prints instead the explanation a voter can read, section by section
+(``medivote.tally.explain``).  docs/TALLY_RULES.md, section 8, describes
+both.  (They are options of ``tally run`` and not commands of their own
+because the command line's contract test lists the commands that exist.)
+
+JSON output is ``{"analysis", "candidates", "explanation", "result"}``:
+``candidates`` the names, ``result`` a ``TallyResult.to_obj()`` in which
+candidates are indices counted from 0, ``analysis`` and ``explanation``
+``null`` unless ``--analyze`` or ``--report`` asked for them.
 """
 
 from __future__ import annotations
@@ -43,8 +58,26 @@ from typing import Any
 
 from ..codec import from_hex
 from ..errors import EncodingError, TallyError
-from ..tally import MAX_CANDIDATES, MIN_CANDIDATES, RULES, TallyResult, rule_needs_rankings, tally
-from ..tally.rules import DEFAULT_RULE
+from ..tally import (
+    DEFAULT_RULE,
+    MAX_CANDIDATES,
+    MIN_CANDIDATES,
+    RULES,
+    MarginSummary,
+    RuleComparison,
+    SinglePeakedReport,
+    TallyResult,
+    TieReport,
+    WinnerAgreement,
+    compare_rules,
+    explain,
+    result_margins,
+    rule_needs_rankings,
+    single_peaked_report,
+    tally,
+    tie_report,
+    winner_agreement,
+)
 from .common import (
     EXIT_OK,
     CliError,
@@ -175,6 +208,80 @@ def _lines(names: list[str], result: TallyResult, seeded: bool) -> list[str]:
     return lines
 
 
+def _peaked_lines(names: list[str], peaked: SinglePeakedReport) -> list[str]:
+    """The single-peaked check and the median voter, one fact per line."""
+    line = " - ".join(_name(names, c) for c in peaked.axis)
+    checked = f"{peaked.complete_ballots} of {peaked.ballots} ballots rank every candidate and were checked"
+    if peaked.complete_ballots == 0:
+        return [f"single-peaked: not checked (no ballot ranks every candidate; {peaked.ballots} supplied)"]
+    if not peaked.single_peaked:
+        how = "every line was tried" if peaked.best_axis_is_optimal else "limited search: a better line may exist"
+        return [
+            f"single-peaked: no ({peaked.verdict}): no line of the candidates fits every complete ballot; {checked}",
+            f"best line found: {line} fits {peaked.fitting_ballots} of {peaked.complete_ballots} ({how})",
+        ]
+    lines = [f"single-peaked: yes ({peaked.verdict}), on the line {line}; {checked}"]
+    if peaked.median_peak is not None:
+        lines.append(f"median voter's first choice: {_name(names, peaked.median_peak)}")
+    else:
+        both = " and ".join(_name(names, c) for c in peaked.median_peaks)
+        lines.append(f"median voter's first choice: none (two middle voters who differ: {both})")
+    champion = _name(names, peaked.condorcet_winner)
+    lines.append(
+        "median voter theorem: "
+        + (
+            f"holds (head-to-head winner among the checked ballots: {champion})"
+            if peaked.matches_theorem
+            else f"VIOLATED, which points to a fault in the software (head-to-head winner found: {champion})"
+        )
+    )
+    return lines
+
+
+def _analysis_lines(
+    names: list[str],
+    comparison: RuleComparison,
+    agreement: WinnerAgreement,
+    peaked: SinglePeakedReport,
+    margins: MarginSummary,
+    ties: TieReport,
+) -> list[str]:
+    width = max(len(rule) for rule in RULES)
+    lines = ["analysis:", "winner under each rule (* the seed may have decided it):"]
+    for entry in comparison.rules:
+        mark = " *" if entry.winner_tie_broken else ""
+        lines.append(f"  {entry.rule:<{width}}  {_name(names, entry.winner)}{mark}")
+    lines.append("rules agree: " + ("yes" if comparison.rules_agree else "NO: the choice of rule decides this election"))
+    lines.append(f"condorcet loser: {_name(names, comparison.condorcet_loser)}")
+    lines.append("smith set: " + ", ".join(_name(names, c) for c in comparison.smith_set))
+    if agreement.status == "different":
+        lines.append(
+            f"instant runoff passed over the head-to-head winner: yes, {_name(names, agreement.condorcet_winner)} "
+            f"was eliminated in round {agreement.squeezed_round} with {agreement.squeezed_votes} votes of "
+            f"{agreement.squeezed_standing} candidates still standing; {agreement.preferred} ballots prefer "
+            f"{_name(names, agreement.condorcet_winner)} to {_name(names, agreement.irv_winner)}, "
+            f"{agreement.against} the reverse"
+        )
+    else:
+        lines.append(f"instant runoff passed over the head-to-head winner: no ({agreement.status.replace('_', ' ')})")
+    lines += _peaked_lines(names, peaked)
+    close = []
+    for pair in margins.closest_contests:
+        verb = "ties" if pair.margin == 0 else "beats"
+        close.append(f"{_name(names, pair.leader)} {verb} {_name(names, pair.trailer)} {pair.leader_votes}-{pair.trailer_votes}")
+    lines.append("closest contests: " + ("; ".join(close) if close else "(none)"))
+    gone = margins.closest_elimination
+    if gone is not None:
+        lines.append(
+            f"closest elimination: round {gone.round}, {_name(names, gone.eliminated)} ({gone.eliminated_votes}) "
+            f"went out, {_name(names, gone.survivor)} ({gone.survivor_votes}) stayed"
+        )
+    lines.append("tie-break order (earlier is favoured): " + ", ".join(_name(names, c) for c in ties.order))
+    decided = [entry.rule for entry in ties.rules if entry.tie_broken]
+    lines.append("tie-break order decided something under: " + (", ".join(decided) if decided else "no rule"))
+    return lines
+
+
 def _run(args: argparse.Namespace) -> int:
     names = parse_candidates(args.candidates)
     if args.seed is None and not args.allow_unseeded:
@@ -194,8 +301,34 @@ def _run(args: argparse.Namespace) -> int:
         )
     except TallyError as exc:
         raise CliError(f"the ballots could not be counted: {exc}") from exc
-    obj: dict[str, Any] = {"candidates": names, "result": result.to_obj()}
-    emit(args, obj, _lines(names, result, bool(seed)))
+    obj: dict[str, Any] = {"analysis": None, "candidates": names, "explanation": None, "result": result.to_obj()}
+    lines = _lines(names, result, bool(seed))
+    if args.analyze or args.report:
+        allow = bool(args.allow_unseeded)
+        try:
+            comparison = compare_rules(len(names), rankings=ballots, tie_seed=seed, allow_unseeded=allow)
+            peaked = single_peaked_report(len(names), ballots)
+            ties = tie_report(len(names), rankings=ballots, tie_seed=seed, allow_unseeded=allow)
+            margins = result_margins(result)
+            agreement = winner_agreement(result)
+            if args.report:
+                explanation = explain(result, names, comparison=comparison, single_peaked=peaked, ties=ties)
+        except TallyError as exc:
+            what = "the report could not be written" if args.report else "the ballots could not be analysed"
+            raise CliError(f"{what}: {exc}") from exc
+        if args.report:
+            obj["explanation"] = explanation.to_obj()
+            lines = explanation.to_text().splitlines()
+        else:
+            obj["analysis"] = {
+                "agreement": agreement.to_obj(),
+                "comparison": comparison.to_obj(),
+                "margins": margins.to_obj(),
+                "single_peaked": peaked.to_obj(),
+                "ties": ties.to_obj(),
+            }
+            lines += _analysis_lines(names, comparison, agreement, peaked, margins, ties)
+    emit(args, obj, lines)
     return EXIT_OK
 
 
@@ -235,15 +368,31 @@ def register(subparsers: Subparsers) -> None:
         "Condorcet winner if there is one, the instant-runoff winner, and whether the two differ.  "
         "The file is UTF-8 text with one ballot per line, most preferred first, candidates separated "
         "by '>' and written as a name from --candidates or as a number from 1; '#' starts a comment "
-        "and empty lines are skipped.  Run it once per rule to see how the rule changes the outcome.",
+        "and empty lines are skipped.  Run it once per rule to see how the rule changes the outcome, "
+        "or once with --analyze, which counts the same ballots under every rule and adds: whether the "
+        "rules agree, the Condorcet loser and the Smith set, whether instant runoff passed over the "
+        "head-to-head winner, whether the ballots that rank every candidate are single-peaked on one "
+        "line of the candidates (an exact test for any number of candidates; ballots that leave a "
+        "candidate out are set aside for it) and whether the median voter's first choice wins every "
+        "head-to-head contest as the median voter theorem says, the closest contests, and the "
+        "tie-break order.  With --report the output is instead the explanation written for voters: "
+        "the result, every head-to-head contest, the instant runoff round by round, what another rule "
+        "would have done, the median voter check and the ties.",
         writes="nothing.",
         refuses="to count without a tie-break seed unless --allow-unseeded is given (an empty --seed "
         "is refused too, and the two options exclude each other); a ballots file with any line it "
         "cannot read (an unknown candidate, a candidate ranked twice, nothing between two '>'): the "
         "whole count fails with the line's number and no ballot is dropped silently; candidate names "
-        "that are numbers or contain '>' or '#'.",
+        "that are numbers or contain '>' or '#'; --analyze together with --report; with --report, "
+        "candidate names longer than 80 characters or with characters that cannot be printed.",
         json_keys={
+            "analysis": "null unless --analyze was given; then {agreement, comparison, margins, single_peaked, "
+            "ties}, each the to_obj() of the medivote.tally function of that name (winner_agreement, "
+            "compare_rules, result_margins, single_peaked_report, tie_report)",
             "candidates": "the names from --candidates, in order",
+            "explanation": "null unless --report was given; then medivote.tally.explain(...).to_obj(): "
+            "{candidates, facts, rule_labels, sections, title, version}, which medivote.tally.render_text "
+            "and web/js/medivote/tallyview.mjs turn into the text",
             "result": "the tally module's TallyResult.to_obj(): ballots, condorcet_winner, details, "
             "irv_winner, n_candidates, pairwise, ranking, rule, tie_broken, winner, winners_agree; "
             "candidates are indices into 'candidates' counted from 0, null where there is none",
@@ -260,6 +409,17 @@ def register(subparsers: Subparsers) -> None:
         "--allow-unseeded",
         action="store_true",
         help="count without a seed: ties are broken in a fixed order anyone can know in advance",
+    )
+    more = run.add_mutually_exclusive_group()
+    more.add_argument(
+        "--analyze",
+        action="store_true",
+        help="also count under every other rule and print the analysis (rules, median voter check, margins, ties)",
+    )
+    more.add_argument(
+        "--report",
+        action="store_true",
+        help="print the plain-words explanation of the count instead of the summary",
     )
 
     add_command(

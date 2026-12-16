@@ -236,6 +236,8 @@ def test_verify_a_chain_built_on_a_genesis_document_the_command_line_wrote(capsy
         "chain_id": CHAIN,
         "genesis_hash": net.genesis.hash().hex(),
         "height": 5,
+        "height_mark": 5,
+        "incomplete_tail_bytes": 0,
         "recovered_bytes": 0,
         "tip_hash": chain[-1][0].hash().hex(),
         "verified": True,
@@ -298,28 +300,36 @@ def test_verify_fails_for_the_wrong_genesis_and_for_lost_blocks(capsys, tmp_path
     fails(capsys, "store", "verify", store, "--genesis", genesis_file, match="lost committed blocks")
 
 
-def test_verify_refuses_a_store_that_is_open_in_another_process(capsys, tmp_path):
+def test_verify_reads_a_store_that_is_open_in_another_process_without_locking_it(capsys, tmp_path):
+    """Round 4: the commands open the store read-only.  (Before, a store open elsewhere was refused.)"""
     net, genesis_file = cli_net(capsys, tmp_path)
     store = tmp_path / "blocks"
-    with BlockStore(store, net.genesis):
-        fails(capsys, "store", "verify", store, "--genesis", genesis_file, match="already open elsewhere")
-    assert run(capsys, "store", "verify", store, "--genesis", genesis_file)[0] == 0
+    with BlockStore(store, net.genesis) as node:
+        assert run(capsys, "store", "verify", store, "--genesis", genesis_file)[0] == 0
+        node.append(*net.chain(1)[0])  # and the node goes on writing
+    assert ok_json(capsys, "store", "verify", store, "--genesis", genesis_file)["height"] == 1
 
 
-def test_verify_says_so_when_opening_the_store_repaired_something(capsys, tmp_path):
+def test_verify_reports_an_incomplete_tail_and_a_missing_mark_and_repairs_neither(capsys, tmp_path):
+    """Round 4: reported, not repaired.  (Before, opening truncated the tail and wrote the mark.)"""
     net, genesis_file = cli_net(capsys, tmp_path)
     chain = net.chain(3)
     store = tmp_path / "blocks"
     fill(store, net, chain)
     with open(store / SEGMENT, "ab") as handle:
         handle.write((store / SEGMENT).read_bytes()[:20])  # the start of a record that was never finished
+    whole = (store / SEGMENT).read_bytes()
     code, out, err = run(capsys, "store", "verify", store, "--genesis", genesis_file)
     assert code == 0 and field(out, "height") == "3"
-    assert "warning: removed 20 bytes of an incomplete final record" in err
-    assert ok_json(capsys, "store", "verify", store, "--genesis", genesis_file)["recovered_bytes"] == 0
+    assert "warning: " in err and "ends in 20 bytes of an incomplete final record" in err and "left as they are" in err
+    obj = ok_json(capsys, "store", "verify", store, "--genesis", genesis_file)  # still there the second time
+    assert obj["incomplete_tail_bytes"] == 20 and obj["recovered_bytes"] == 0 and obj["height_mark"] == 3
+    assert (store / SEGMENT).read_bytes() == whole
     os.unlink(store / "HIGHWATER")
     code, out, err = run(capsys, "store", "verify", store, "--genesis", genesis_file)
-    assert code == 0 and "had no height mark" in err
+    assert code == 0 and "has no height mark" in err and "none was written" in err
+    assert not (store / "HIGHWATER").exists()
+    assert ok_json(capsys, "store", "show", store, "--genesis", genesis_file)["height_mark"] is None
 
 
 # -- store show --------------------------------------------------------------

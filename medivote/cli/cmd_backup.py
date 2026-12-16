@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
@@ -156,6 +157,19 @@ def _key_new(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _warn_if_others_can_write(directory: str) -> None:
+    """Warn if other users could exchange the files in ``directory`` (it is used all the same)."""
+    try:
+        info = os.stat(directory)
+    except OSError:
+        return
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        warn(
+            f"{directory!r} can be written by other users (mode {stat.S_IMODE(info.st_mode):04o}): "
+            "they could exchange a share file for another; use a directory only you can write to"
+        )
+
+
 def _key_split(args: argparse.Namespace) -> int:
     directory: str = args.out_dir
     count: int = args.shares
@@ -171,8 +185,10 @@ def _key_split(args: argparse.Namespace) -> int:
     if _recover(shares[:threshold]) != key or _recover(shares[-threshold:]) != key:  # pragma: no cover
         raise CliError("internal error: the new shares do not rebuild the key; nothing was written")
     written: list[str] = []
+    complete = False
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
+        _warn_if_others_can_write(directory)
         for path, share in zip(paths, shares):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
             written.append(path)
@@ -184,13 +200,18 @@ def _key_split(args: argparse.Namespace) -> int:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        complete = True
     except OSError as exc:
-        for path in written:  # all or nothing: a partial set of shares helps nobody
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
         raise CliError(f"could not write the share files: {exc.strerror or exc}") from None
+    finally:
+        # All or nothing, whatever stopped it (an interrupt included): a partial set of shares
+        # helps nobody, and shares nobody knows about must not stay behind on a disk.
+        if not complete:
+            for path in written:  # only names this command created itself, exclusively
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
     emit(
         args,
         {"files": paths, "key_id": backup_key_id(key), "shares": count, "threshold": threshold},
@@ -322,7 +343,16 @@ def _add_manager_options(parser: argparse.ArgumentParser, *, signer_required: bo
 
 
 def _utc(created_ms: int) -> str:
-    return datetime.fromtimestamp(created_ms // 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """``created_ms`` as UTC text.  Total: a time no calendar has must not abort a listing.
+
+    The number comes from an archive header or an object name; one backup
+    with an absurd time would otherwise turn ``backup list`` into an
+    internal error and hide every other backup.
+    """
+    try:
+        return datetime.fromtimestamp(created_ms // 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, ValueError, OSError):
+        return f"(no such time: {created_ms} ms)"
 
 
 def _where(name: str, shown: dict[str, str]) -> str:
@@ -403,9 +433,28 @@ def _record_obj(record: BackupRecord, shown: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _unlistable(directories: Sequence[str]) -> list[CopyStatus]:
+    """The destinations that cannot be listed, each as a failed copy without a name.
+
+    ``BackupManager.list_backups`` leaves such a destination out without a
+    word (unless all of them fail), so a listing would silently lack every
+    backup that only that destination holds.
+    """
+    problems: list[CopyStatus] = []
+    for position, directory in enumerate(directories, start=1):
+        name = f"dest{position}"
+        try:
+            LocalDirectoryDestination(name, directory).list()
+        except Exception as exc:  # whatever it is, the destination was not listed
+            reason = " ".join(str(exc).split()) or type(exc).__name__
+            problems.append(CopyStatus(name, "", False, f"could not list: {reason}", None))
+    return problems
+
+
 def _list(args: argparse.Namespace) -> int:
     manager, shown, _ = _manager(args, args.sources, signer_required=False)
     records = manager.list_backups()
+    problems = _unlistable(args.sources)
     lines: list[str] = []
     for record in records:
         info = record.info
@@ -419,8 +468,20 @@ def _list(args: argparse.Namespace) -> int:
                 f"bytes {info.total_bytes}{label}"
             )
         lines += [_copy_line(copy, shown) for copy in record.copies]
+    lines += [_copy_line(copy, shown) for copy in problems]
     lines.append(f"backups: {len(records)}")
-    emit(args, {"backups": [_record_obj(record, shown) for record in records]}, lines)
+    emit(
+        args,
+        {
+            "backups": [_record_obj(record, shown) for record in records],
+            "unlisted": [_copy_obj(copy, shown) for copy in problems],
+        },
+        lines,
+    )
+    if problems:
+        raise CliError(
+            f"{len(problems)} of {len(shown)} destinations could not be listed: the list is incomplete"
+        )
     return EXIT_OK
 
 
@@ -618,10 +679,13 @@ def register(subparsers: Subparsers) -> None:
         "it decrypts and carries a trusted signature.  A copy that fails is listed as FAILED and the "
         "exit status stays 0: use 'backup verify' for a check that fails loudly.",
         writes="nothing at the destinations; " + _TEMPORARY,
-        refuses=_READ_REFUSES + " (such a copy is listed as failed, never as a backup).",
+        refuses=_READ_REFUSES + " (such a copy is listed as failed, never as a backup); to pass off an "
+        "incomplete list as the whole: a destination that cannot be listed is named and the exit status is 1.",
         json_keys={
             "backups": f"a list, newest first, of {{backup, bytes, copies: [{_COPY}], created, files, label, "
             "signer, verified}}; bytes, files, label and signer are null when no copy verifies",
+            "unlisted": f"the destinations that could not be listed, each {_COPY} with an empty object_name "
+            "(exit status 1 unless empty)",
         },
     )
     verify = add_command(

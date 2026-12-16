@@ -285,3 +285,68 @@ def test_signed_transactions_are_identified_with_their_signature():
     assert pool.add(first) and pool.add(other_signer)
     assert first.tx_id != other_signer.tx_id
     assert pool.take(10, 1 << 20) == [first, other_signer]
+
+
+# -- take with a work budget ---------------------------------------------------------
+
+
+def cost_by_padding(transaction):
+    """A transaction with a padded counter name is an expensive one."""
+    return 40 if "x" in transaction.payload["counter"] else 1
+
+
+def test_take_passes_over_what_would_go_over_the_work_budget():
+    pool = Mempool()
+    heavy = [tx(n, pad=3) for n in range(1, 5)]
+    cheap = [tx(n) for n in range(5, 8)]
+    for t in heavy + cheap:
+        pool.add(t)
+    # two heavy ones fit (80), the next two are passed over, the cheap ones behind them are not
+    assert pool.take(100, 1 << 20, max_cost=100, cost=cost_by_padding) == heavy[:2] + cheap
+    assert pool.take(100, 1 << 20, max_cost=80, cost=cost_by_padding) == heavy[:2]  # exactly the budget
+    assert pool.take(100, 1 << 20, max_cost=79, cost=cost_by_padding) == heavy[:1] + cheap
+    assert pool.take(100, 1 << 20, max_cost=0, cost=cost_by_padding) == []
+    assert pool.take(3, 1 << 20, max_cost=100, cost=cost_by_padding) == heavy[:2] + cheap[:1]
+    assert pool.take(100, 1 << 20) == heavy + cheap  # without a budget: as before
+    assert len(pool) == 7
+
+
+def test_take_hands_on_a_transaction_whose_cost_is_not_known():
+    """The block builder refuses and reports it, which is how it leaves the pool."""
+    pool = Mempool()
+    odd, fine = tx(1, pad=2), tx(2)
+    pool.add(odd)
+    pool.add(fine)
+
+    def cost(transaction):
+        if transaction is odd:
+            raise ValidationError("unknown transaction type")
+        return 1
+
+    assert pool.take(100, 1 << 20, max_cost=1, cost=cost) == [odd, fine]
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"max_cost": 5}, {"cost": cost_by_padding}, {"max_cost": True, "cost": cost_by_padding},
+               {"max_cost": 1.5, "cost": cost_by_padding}]
+)
+def test_take_wants_a_work_budget_and_a_cost_together(kwargs):
+    pool = Mempool()
+    pool.add(tx(1))
+    with pytest.raises(TypeError):
+        pool.take(10, 1 << 20, **kwargs)
+
+
+def test_due_for_recheck_is_least_recently_checked_first_also_below_the_limit():
+    """A caller that stops early must not be handed the same transactions first every time."""
+    pool = Mempool()
+    txs = [tx(n) for n in range(1, 5)]
+    for t in txs:
+        pool.add(t)
+    pool.block_committed()
+    assert pool.due_for_recheck(10) == txs
+    pool.mark_checked(txs[0])
+    pool.mark_checked(txs[2])
+    pool.block_committed()
+    assert pool.due_for_recheck(10) == [txs[1], txs[3], txs[0], txs[2]]
+    assert pool.due_for_recheck(3) == [txs[1], txs[3], txs[0]]

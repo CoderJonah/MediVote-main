@@ -49,7 +49,7 @@ import { RollEntry, assignRings, verifyPossession } from '../js/medivote/roll.mj
 import { Tx, unsignedTx } from '../js/medivote/tx.mjs';
 import { KEY_FILE_NAME, RECEIPT_FILE_NAME, start } from '../app.mjs';
 import * as rank from '../ui/ranking.mjs';
-import { condorcetWinner, summariseResult } from '../ui/result.mjs';
+import { agreementSentence, condorcetWinner, explainedResult, parseExplanation, summariseResult } from '../ui/result.mjs';
 import { FlowError, VotingSession, decodeReceipt, encodeReceipt, explain, formatTime } from '../ui/session.mjs';
 import { u } from './helpers.mjs';
 
@@ -311,6 +311,18 @@ test('api: errors of the node are reported as text, whatever it sends', async ()
   assert.equal((await answer(200, fine)).height, 1);
 });
 
+/**
+ * A block answer as the node sends it (medivote/node/rpc.py): the hex of the
+ * canonical bytes of the block and of its commit.  The fakes below build and
+ * change answers as objects and pass them through here last.
+ */
+function wireBlock(body) {
+  const out = { ...body };
+  if (body.block !== undefined && typeof body.block !== 'string') out.block = toHex(canonicalBytes(body.block));
+  if (body.commit !== undefined && body.commit !== null && typeof body.commit !== 'string') out.commit = toHex(canonicalBytes(body.commit));
+  return out;
+}
+
 /** A fetch that serves the chain made by Python, optionally changed by `mutate(path, body)`. */
 function pythonChain(mutate = (path, body) => body) {
   const byId = new Map(C.tx_proofs.map((item) => [item.tx_id, item]));
@@ -326,10 +338,11 @@ function pythonChain(mutate = (path, body) => body) {
       const item = byId.get(match[1]);
       body = { height: 1, index: item.index, tx: item.tx, proof: item.proof };
     } else if (pathname === '/v1/state' && proofs.has(searchParams.get('key'))) {
-      body = { height: 1, proof: proofs.get(searchParams.get('key')) };
+      body = { height: 1, key: searchParams.get('key'), proof: proofs.get(searchParams.get('key')), state_root: C.blocks[0].block.header.state_root, value: null };
     }
     if (body === null) return reply(404, { error: { code: 'not_found', message: 'not found' } });
-    return reply(200, mutate(pathname, clone(body)));
+    const changed = mutate(pathname, clone(body));
+    return reply(200, pathname.startsWith('/v1/blocks/') ? wireBlock(changed) : changed);
   };
 }
 
@@ -649,7 +662,7 @@ class FakeNode {
     if ((match = /^\/v1\/blocks\/(\d+)$/.exec(pathname))) {
       const block = this.blocks[Number(match[1]) - 1];
       if (!block) return notFound;
-      return reply(200, { block: { header: block.header, last_commit: null, txs: block.txs.map((tx) => tx.toObj()) }, commit: block.commit });
+      return reply(200, wireBlock({ block: { header: block.header, last_commit: null, txs: block.txs.map((tx) => tx.toObj()) }, commit: block.commit }));
     }
     if ((match = /^\/v1\/txs\/([0-9a-f]{64})$/.exec(pathname))) {
       const where = this.txs.get(match[1]);
@@ -661,21 +674,31 @@ class FakeNode {
       return reply(200, { height: where.height, index: where.index, tx: block.txs[where.index].toHex(), proof });
     }
     if (pathname === '/v1/state') {
-      const proof = this.evil === 'no-state' ? null : this.stateProof(searchParams.get('key'));
-      if (proof === null) return notFound;
-      return reply(200, { height: this.blocks.length, proof });
+      if (this.evil === 'no-state') return notFound; // a node that refuses to prove anything
+      const key = searchParams.get('key');
+      // What medivote/node/rpc.py answers; `proof` and `value` are null for a key the state does not have.
+      const proof = this.stateProof(key);
+      const value = this.state.has(key) ? this.state.get(key) : null;
+      return reply(200, { height: this.blocks.length, key, proof, state_root: this.blocks[this.blocks.length - 1].header.state_root, value });
     }
     if (pathname === `/v1/elections/${this.id}`) {
       let config = this.raw.config;
       if (this.evil === 'other-definition') config = { ...config, candidates: [...config.candidates].reverse() };
       const otherKey = Point.fromHex(this.raw.election_key).add(Point.fromHex(this.raw.roll[0])).toHex();
+      // The view of medivote/election/queries.py `summary`, in the envelope every election route uses.
       return reply(200, {
-        config,
-        status: this.result ? 'tallied' : 'open',
-        election_key: this.evil === 'other-key' ? otherKey : this.evil === 'no-key' ? null : this.raw.election_key,
-        ring_sizes: this.rings.map((ring) => ring.length),
-        ballot_count: this.ballots.length,
-        result: this.result,
+        height: this.blocks.length,
+        data: {
+          config,
+          election_id: this.id,
+          status: this.result ? 'tallied' : 'open',
+          election_key: this.evil === 'other-key' ? otherKey : this.evil === 'no-key' ? null : this.raw.election_key,
+          ring_sizes: this.rings.map((ring) => ring.length),
+          ballot_count: this.ballots.length,
+          roll_count: this.raw.roll.length,
+          roll_sealed: true,
+          result: this.result,
+        },
       });
     }
     if ((match = new RegExp(`^/v1/elections/${this.id}/rings/(\\d+)$`).exec(pathname))) {
@@ -684,7 +707,13 @@ class FakeNode {
       const keys = ring.map((key) => key.toHex());
       // A ring in which every other member is the node's own key would unmask the voter.
       if (this.evil === 'other-ring') keys[keys.length - 1] = Point.fromHex(keys[keys.length - 1]).add(Point.fromHex(keys[0])).toHex();
-      return reply(200, { keys });
+      return reply(200, { height: this.blocks.length, data: { election_id: this.id, index: Number(match[1]), members: keys } });
+    }
+    if (pathname === `/v1/elections/${this.id}/result`) {
+      return reply(200, {
+        height: this.blocks.length,
+        data: { closed_height: null, election_id: this.id, failure: null, finished_height: null, result: this.result, status: this.result ? 'tallied' : 'open' },
+      });
     }
     return notFound;
   };
@@ -731,7 +760,8 @@ test('api: malformed answers about an election are errors, not data', async () =
       fetch: async (url, init) => {
         const response = await node.fetch(url, init);
         const body = JSON.parse(await response.text());
-        return reply(response.status, new URL(url).pathname.startsWith('/v1/elections/') ? mutate(body) : body);
+        const isView = new URL(url).pathname.startsWith('/v1/elections/') && body.data !== undefined;
+        return reply(response.status, isView ? { ...body, data: mutate(body.data) } : body);
       },
     });
   const good = withAnswer((body) => body);
@@ -767,14 +797,14 @@ test('api: malformed answers about an election are errors, not data', async () =
   assert.equal(loose.result, null);
 
   for (const keys of ['x', [], [node.raw.roll[0]], Array(1025).fill(node.raw.roll[0])]) {
-    await chainError(withAnswer((body) => ({ ...body, keys })).ring(node.id, 0), 'the node sent a malformed ring');
+    await chainError(withAnswer((body) => ({ ...body, members: keys })).ring(node.id, 0), 'the node sent a malformed ring');
   }
   await chainError(good.ring(node.id, 0, sizes[0] + 1), 'the ring has another size than the node announced');
   for (const key of badPoints) {
-    await chainError(withAnswer((body) => ({ ...body, keys: [key, ...body.keys.slice(1)] })).ring(node.id, 0), 'the node sent a malformed ring key');
+    await chainError(withAnswer((body) => ({ ...body, members: [key, ...body.members.slice(1)] })).ring(node.id, 0), 'the node sent a malformed ring key');
   }
   // A ring with the right number of keys, one of them swapped: decoded, and then caught by the state proof.
-  const swapped = await withAnswer((body) => ({ ...body, keys: [body.keys[1], body.keys[0], ...body.keys.slice(2)] })).ring(node.id, 0);
+  const swapped = await withAnswer((body) => ({ ...body, members: [body.members[1], body.members[0], ...body.members.slice(2)] })).ring(node.id, 0);
   assert.equal(swapped.checks[0].ok, false);
   await chainError(good.rings(node.id, [sizes[0], sizes[1] + 1]), 'the ring has another size than the node announced');
 
@@ -988,12 +1018,22 @@ test('flow: a node that lies about the election is refused before anything is ca
 });
 
 test('flow: what cannot be verified is said, and a false or missing inclusion is not called verified', async () => {
-  // A node without state proofs: voting works, and the review lists what was taken on trust.
+  // A node without state proofs: the election key and the rings are its word alone, so no ballot
+  // is built (that node could read the ranking with a key of its own, or name the voter with a ring
+  // of its own).  Only a caller that says so in so many words gets one, with what was taken on trust.
   const node = await FakeNode.create('ranked4', 'no-state');
   const session = await sessionFor(node, 1);
   const summary = await session.loadElection(node.id);
   assert.deepEqual(summary.checks.map((item) => item.ok), [true, true, null, null, null]);
-  const preview = await session.prepare([3, 2, 1, 0]);
+  await assert.rejects(
+    session.prepare([3, 2, 1, 0]),
+    (error) => error instanceof FlowError && /^Your ballot was not built, and nothing was sent\. This page could not verify: the election key .*; all 2 rings /.test(error.message),
+  );
+  await assert.rejects(session.prepare([3, 2, 1, 0], { acceptUnverified: 'yes' }), FlowError);
+  await assert.rejects(session.cast(), (error) => error instanceof FlowError && /Review your ballot first/.test(error.message));
+  assert.equal(node.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(node.ballots.length, 0);
+  const preview = await session.prepare([3, 2, 1, 0], { acceptUnverified: true });
   assert.equal(preview.unverified.length, 2);
   assert.ok(preview.unverified.every((item) => item.ok === null));
   const receipt = await session.cast();
@@ -1332,6 +1372,12 @@ test('page: app.mjs drives the whole flow through a stand-in document', async ()
   assert.equal(node.ballots.length, 1);
   assert.match($('cast-status').textContent, /cannot be changed now/);
   assert.equal($('cast-button').disabled, true);
+  // The key does not stay in the page once the ballot is sent.
+  assert.equal(session.hasKey, false);
+  assert.equal($('registration-line').value, '');
+  assert.match($('key-output').textContent, /your key was removed from this page/);
+  await $('review-button').fire('click');
+  assert.match($('error-box').textContent, /Load or create your key first/);
   const ballot = node.ballots[0];
   const opened = await kem.openBox(scalarFromHex(node.raw.election_secret), ballot.box, ballotContext(node.config.electionId, ballot.keyImage));
   assert.deepEqual(decodeRanking(opened, node.config), [4, 2]);
@@ -1405,4 +1451,262 @@ test('page: a pairwise election through the page; an incomplete ranking is not r
   // No result yet: the page says so instead of showing an empty table.
   await $('result-button').fire('click');
   assert.match($('result-output').textContent, /no result yet/i);
+});
+
+// -- step 7 with an explanation of the count (web/js/medivote/tallyview.mjs) ------------------
+
+// Explanations made by Python: the vectors of tallyview.test.mjs, which
+// tests/unit/test_tally_report.py writes and keeps current.
+const EXPLANATIONS = (() => {
+  const source = readFileSync(join(here, 'tallyview.test.mjs'), 'utf8');
+  const begin = source.indexOf('const VECTORS = [');
+  const end = source.indexOf('// END GENERATED VECTORS');
+  assert.ok(begin > 0 && end > begin, 'the generated vectors of tallyview.test.mjs');
+  const text = source.slice(begin + 'const VECTORS = '.length, end).trim().replace(/;$/, '').replace(/,\s*\]$/, ']');
+  return new Map(JSON.parse(text).map((vector) => [vector.name, vector.obj]));
+})();
+
+/** The stored result (docs/TRANSACTIONS.md, "The result") that an explanation's facts describe. */
+function storedResultOf(obj) {
+  const f = obj.facts;
+  const tally = { ballots: f.ballots, condorcet_winner: f.condorcet_winner, details: {}, irv_winner: f.irv_winner, n_candidates: f.n_candidates, pairwise: f.pairwise, ranking: f.ranking, rule: f.rule, tie_broken: f.tie_broken, winner: f.winner, winners_agree: f.condorcet_winner === f.irv_winner };
+  return {
+    ballots: f.ballots, condorcet_winner: f.condorcet_winner, counted: f.ballots, irv_winner: f.irv_winner, mode: 'encrypted_ranking', note: null,
+    pairwise: f.pairwise, rule: f.rule, spoiled: 0, tally, tie_seed: '00'.repeat(32), winner: f.winner,
+    winners_differ: f.condorcet_winner !== null && f.irv_winner !== null && f.condorcet_winner !== f.irv_winner,
+  };
+}
+
+test('result: an explanation is laid out only when it is about the result on the chain', () => {
+  assert.ok(EXPLANATIONS.size >= 10);
+  for (const [name, obj] of EXPLANATIONS) {
+    const result = storedResultOf(obj);
+    const explained = explainedResult(obj, result, obj.candidates);
+    assert.equal(explained.ok, true, `${name}: ${explained.problem}`);
+    assert.equal(explained.title, obj.title);
+    assert.deepEqual(explained.sections.map((section) => section.id), obj.sections.map((section) => section.id));
+    // The paragraph on whether the two winners agree is the one Python wrote.
+    const section = obj.sections.find((entry) => entry.id === 'agreement');
+    assert.ok(section, `${name} has the agreement section`);
+    assert.deepEqual(explained.agreement, section.paragraphs);
+    assert.ok(explained.agreement.length >= 1);
+    // The older, flat shape of a result (no `tally` inside) is compared as far as it goes.
+    assert.equal(explainedResult(obj, result.tally, obj.candidates).ok, true, name);
+  }
+
+  const obj = EXPLANATIONS.get('centre_squeeze');
+  const result = storedResultOf(obj);
+  const refused = (explanation, against = result, names = obj.candidates) => {
+    const answer = explainedResult(explanation, against, names);
+    assert.equal(answer.ok, false);
+    assert.equal(answer.sections, undefined);
+    return answer.problem;
+  };
+  const withFacts = (changes) => ({ ...obj, facts: { ...obj.facts, ...changes } });
+  // Other numbers than the chain's: each is named.
+  assert.match(refused(obj, { ...result, pairwise: [[0, 342, 342], [512, 0, 555], [512, 299, 0]] }), /the head-to-head table/);
+  assert.match(refused(obj, { ...result, winner: 2 }), /the winner/);
+  assert.match(refused(obj, { ...result, irv_winner: 1 }), /the instant-runoff winner/);
+  assert.match(refused(obj, { ...result, condorcet_winner: null }), /the head-to-head winner/);
+  assert.match(refused(obj, { ...result, rule: 'irv' }), /the counting rule/);
+  assert.match(refused(obj, { ...result, tally: { ...result.tally, ballots: 853 } }), /the number of ballots counted/);
+  assert.match(refused(obj, { ...result, tally: { ...result.tally, ranking: [2, 1, 0] } }), /the order of finish/);
+  assert.match(refused(obj, { ...result, tally: { ...result.tally, tie_broken: true } }), /whether a tie was broken/);
+  assert.match(refused(withFacts({ winner: 2 })), /the winner/);
+  // Other candidates, or the same ones in another order.
+  assert.match(refused(obj, result, ['Elle', 'Key', 'Don']), /the candidates/);
+  assert.match(refused(obj, result, ['Elle', 'Don', 'Kay']), /the candidates/);
+  // A paragraph of the wrong kind for these two winners ("the same person" when they differ).
+  assert.match(refused(withFacts({ agreement: { ...obj.facts.agreement, status: 'same' } })), /whether the two winners are the same candidate/);
+  const same = EXPLANATIONS.get('ranked_pairs_plain');
+  if (same.facts.condorcet_winner !== null && same.facts.condorcet_winner === same.facts.irv_winner) {
+    const lying = { ...same, facts: { ...same.facts, agreement: { ...same.facts.agreement, status: 'different' } } };
+    assert.equal(explainedResult(lying, storedResultOf(same), same.candidates).ok, false);
+  }
+  // Not an explanation at all, and no result to compare with.
+  for (const bad of [null, [], 'text', {}, { ...obj, version: 2 }, { ...obj, extra: 1 }, { ...obj, title: 'a\nb' }]) {
+    assert.match(refused(bad), /not an explanation of a count/);
+  }
+  for (const none of [null, 'x', 7, [], {}, { winner: 1 }]) assert.match(refused(obj, none), /no result on the chain/);
+  assert.equal(explainedResult(obj, undefined, obj.candidates).ok, false);
+
+  // The file's text.
+  assert.deepEqual(parseExplanation(JSON.stringify(obj)), { ok: true, obj });
+  assert.equal(parseExplanation('{not json').ok, false);
+  assert.equal(parseExplanation(' '.repeat(1024 * 1024 + 1)).ok, false);
+  assert.equal(parseExplanation(7).ok, false);
+});
+
+test('result: the page says in plain words whether the two winners agree', () => {
+  const names = ['Ada', 'Grace', 'Linus'];
+  const squeeze = { ballots: 100, condorcet_winner: 1, irv_winner: 0, pairwise: [[0, 45, 55], [55, 0, 60], [45, 40, 0]], rule: 'condorcet_irv', winner: 1 };
+  assert.equal(
+    agreementSentence(summariseResult(squeeze, names)),
+    'No, they are different people. Grace wins every head-to-head contest, but an instant runoff elects Ada. The counting rule decides this election.',
+  );
+  assert.equal(
+    agreementSentence(summariseResult({ ...squeeze, irv_winner: 1 }, names)),
+    'Yes, they are the same person. Grace wins every head-to-head contest, and an instant runoff elects Grace too.',
+  );
+  const cycle = { ...squeeze, condorcet_winner: null, irv_winner: 2, pairwise: [[0, 6, 3], [3, 0, 6], [6, 3, 0]], winner: 2 };
+  assert.equal(agreementSentence(summariseResult(cycle, names)), 'There is nobody to compare: no candidate wins every head-to-head contest. An instant runoff elects Linus.');
+  assert.match(agreementSentence(summariseResult({ ...squeeze, irv_winner: null }, names)), /^This cannot be said for this election: there is no instant-runoff count\./);
+  // The head-to-head winner is the one the table gives, not the one the node names.
+  assert.match(agreementSentence(summariseResult({ ...squeeze, condorcet_winner: 0 }, names)), /^No, they are different people\. Grace wins/);
+  // A tie broken is read from the stored result's tally as well.
+  assert.equal(summariseResult({ ...squeeze, tally: { tie_broken: true } }, names).tieBroken, true);
+  assert.equal(summariseResult({ ...squeeze, tally: { tie_broken: false } }, names).tieBroken, false);
+  assert.equal(summariseResult({ ...squeeze, tally: null }, names).tieBroken, false);
+});
+
+test('page: step 7 shows the explanation of the count through tallyview, and only one about this result', async () => {
+  const node = await FakeNode.create('ranked4');
+  const names = node.raw.config.candidates;
+  // An explanation Python made for four candidates, carried over to this election's names:
+  // its numbers are this election's result, its sentences still talk of Ada and Ben.
+  const obj = { ...EXPLANATIONS.get('three_way_borda'), candidates: names };
+  node.result = storedResultOf(obj);
+  node.state.set(STATE_KEYS.result(node.id), node.result);
+  await node.addBlock([]);
+  const doc = new FakeDocument(HTML_NO_COMMENTS);
+  start(doc, { fetch: node.fetch, origin: 'https://node.example', readFile: async (file) => file.bytes, download: () => {} });
+  const $ = (id) => doc.getElementById(id);
+  const fileOf = (value) => [{ bytes: new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)) }];
+  $('genesis-file').files = [{ bytes: node.genesisBytes }];
+  await $('connect-button').fire('click');
+  $('election-id').value = node.id;
+
+  // Without a file: the result, and the page's own sentence from the result's numbers.
+  await $('result-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  assert.ok($('result-output').textContent.includes(`Winner: ${names[obj.facts.winner]}.`));
+  assert.ok($('result-output').textContent.includes('Verified: the result is the one recorded on the chain'));
+  assert.equal(
+    $('agreement-output').textContent,
+    `No, they are different people. ${names[obj.facts.condorcet_winner]} wins every head-to-head contest, but an instant runoff elects ${names[obj.facts.irv_winner]}. The counting rule decides this election.`,
+  );
+  assert.match($('explanation-output').textContent, /^No explanation file was chosen/);
+
+  // With the explanation: the paragraph Python wrote, and every section as elements of text.
+  $('explanation-file').files = fileOf(obj);
+  await $('result-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  const agreement = obj.sections.find((section) => section.id === 'agreement').paragraphs;
+  assert.deepEqual($('agreement-output').children.map((child) => [child.tagName, child.textContent]), agreement.map((text) => ['p', text]));
+  assert.match(agreement[0], /^No, they are different people\./);
+  const shown = $('explanation-output').children;
+  assert.match(shown[0].textContent, /comes from the file you chose.*not checked by this page/);
+  assert.deepEqual(shown.filter((child) => child.tagName === 'h4').map((child) => child.textContent), obj.sections.map((section) => section.heading));
+  const tables = shown.filter((child) => child.tagName === 'table');
+  assert.equal(tables.length, obj.sections.filter((section) => section.table !== null).length);
+  // The head-to-head table is rebuilt from the numbers, with this election's names.
+  assert.equal(tables[0].children[0].tagName, 'caption');
+  assert.deepEqual(tables[0].children[1].children[0].children.map((cell) => cell.textContent), ['Contest', 'Votes', 'Result']);
+  assert.equal(tables[0].children[2].children[0].children[0].textContent, `${names[0]} v ${names[1]}`);
+  assert.equal(tables[0].children[2].children[0].children[0].attributes.scope, 'row');
+  for (const section of obj.sections) {
+    for (const text of [...section.paragraphs, ...section.notes]) assert.ok($('explanation-output').textContent.includes(text));
+  }
+
+  // An explanation with other numbers, or of other candidates, or that is no explanation: not shown at all.
+  const others = [
+    [{ ...obj, facts: { ...obj.facts, winner: (obj.facts.winner + 1) % 4 } }, /is not shown\. This explanation is not about the result on the chain\. It differs in: the winner/],
+    [EXPLANATIONS.get('three_way_borda'), /It differs in: the candidates/],
+    [EXPLANATIONS.get('centre_squeeze'), /It differs in: the candidates/],
+    [{ ...obj, sections: [] }, /is not shown\. This is not an explanation of a count/],
+    ['<img src=x onerror=alert(1)>', /is not shown\. The explanation file is not JSON\./],
+  ];
+  for (const [file, pattern] of others) {
+    $('explanation-file').files = fileOf(file);
+    await $('result-button').fire('click');
+    assert.equal($('error-box').textContent, '');
+    assert.match($('explanation-output').textContent, pattern);
+    assert.equal($('explanation-output').children.length, 0);
+    // The page's own sentence stays; the file's paragraph is not put in its place.
+    assert.match($('agreement-output').textContent, /^No, they are different people\. /);
+    assert.equal($('agreement-output').children.length, 0);
+  }
+});
+
+// -- what a reviewer's reading of the page changed ------------------------------------------
+
+test('flow: a node of a chain with another genesis file is refused when connecting', async () => {
+  const node = await FakeNode.create('ranked4');
+  const mine = toHex(Genesis.decode(node.genesisBytes).hash);
+  const saying = (extra) => async (url, init) => {
+    const response = await node.fetch(url, init);
+    if (new URL(url).pathname !== '/v1/status') return response;
+    return reply(200, { ...JSON.parse(await response.text()), ...extra });
+  };
+  for (const [extra, refused] of [
+    [{ genesis_hash: mine }, false],
+    [{}, false], // an older node that does not say
+    [{ genesis_hash: 'ab'.repeat(32) }, true],
+    [{ genesis_hash: mine.toUpperCase() }, true],
+    [{ genesis_hash: mine + '00' }, true],
+  ]) {
+    const session = new VotingSession({ fetch: saying(extra) });
+    session.loadGenesis(node.genesisBytes);
+    if (refused) {
+      await assert.rejects(session.connect('https://node.example'), (error) => error instanceof FlowError && /another genesis file/.test(error.message), JSON.stringify(extra));
+      assert.equal(session.client, null);
+    } else {
+      assert.equal((await session.connect('https://node.example')).chainId, 'vectors-chain');
+    }
+  }
+});
+
+test('page: with a node that proves nothing, the page builds no ballot and enables no cast button', async () => {
+  const node = await FakeNode.create('ranked4', 'no-state');
+  const doc = new FakeDocument(HTML_NO_COMMENTS);
+  start(doc, { fetch: node.fetch, origin: 'https://node.example', readFile: async (file) => file.bytes, download: () => {} });
+  const $ = (id) => doc.getElementById(id);
+  $('genesis-file').files = [{ bytes: node.genesisBytes }];
+  await $('connect-button').fire('click');
+  $('election-id').value = node.id;
+  await $('election-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  assert.ok($('election-checks').children.some((line) => line.textContent.startsWith('Not verified: the election key')));
+  $('key-file').files = [{ bytes: await new VoterKey(scalarFromHex(node.raw.voter_secrets[1])).encrypt(PASSWORD, SMALL) }];
+  $('key-password').value = PASSWORD;
+  await $('key-load-button').fire('click');
+  assert.equal($('error-box').textContent, '');
+  assert.equal($('key-password').value, '');
+  for (const candidate of [3, 2, 1, 0]) await $(`add-${candidate}`).fire('click');
+  await $('review-button').fire('click');
+  assert.match($('error-box').textContent, /^Your ballot was not built, and nothing was sent\. This page could not verify: the election key /);
+  assert.equal($('review-output').textContent, '');
+  assert.equal($('confirm-final').disabled, true);
+  assert.equal($('cast-button').disabled, true);
+  await $('cast-button').fire('click', { evenIfDisabled: true });
+  assert.equal(node.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(node.ballots.length, 0);
+});
+
+test('api: the result route gives the result with a proof when the chain holds it, and says so when it differs', async () => {
+  const node = await FakeNode.create('ranked4');
+  const client = new NodeClient('https://node.example', { genesis: Genesis.decode(node.genesisBytes), fetch: node.fetch });
+  // No result yet.
+  assert.deepEqual(await client.result(node.id), { status: 'open', failure: null, result: null, height: node.blocks.length, checks: [] });
+  node.result = storedResultOf(EXPLANATIONS.get('three_way_borda'));
+  node.state.set(STATE_KEYS.result(node.id), node.result);
+  await node.addBlock([]);
+  const proved = await client.result(node.id);
+  assert.equal(proved.status, 'tallied');
+  assert.deepEqual(proved.result, node.result);
+  assert.deepEqual(proved.checks.map((item) => item.ok), [true]);
+  assert.match(proved.checks[0].what, /^the result is the one recorded on the chain/);
+  // The route says another winner than the state holds: the check fails, it is not "unverified".
+  const lying = new NodeClient('https://node.example', {
+    genesis: Genesis.decode(node.genesisBytes),
+    fetch: async (url, init) => {
+      const response = await node.fetch(url, init);
+      if (!new URL(url).pathname.endsWith('/result')) return response;
+      const body = JSON.parse(await response.text());
+      return reply(200, { ...body, data: { ...body.data, result: { ...body.data.result, winner: 2 } } });
+    },
+  });
+  const answer = await lying.result(node.id);
+  assert.deepEqual(answer.checks.map((item) => item.ok), [false]);
+  assert.match(answer.checks[0].detail, /holds another result/);
 });

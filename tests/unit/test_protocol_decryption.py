@@ -755,3 +755,97 @@ def test_batches_split_across_positions_cover_the_same_bases(k23):
     assert not verify_batch(EID, k23.vks[1], BASES[:3], replace(second_half, first_position=0))
     assert not verify_batch(EID, k23.vks[1], BASES[3:], replace(first_half, first_position=3))
     assert not verify_batch(EID, k23.vks[1], BASES[3:], replace(second_half, first_position=0))
+
+
+# -- combine_batches: a window of the list, and some positions only ---------------------------
+
+
+def test_combine_batches_defaults_are_the_whole_list_from_position_zero(k23):
+    batches = [k23.batch(1), k23.batch(3)]
+    expected = [base * k23.secret for base in BASES]
+    assert decryption.combine_batches(EID, 2, [k23.vks[j] for j in k23.indices], BASES, batches) == expected
+    assert (
+        decryption.combine_batches(
+            EID, 2, [k23.vks[j] for j in k23.indices], BASES, batches, first_position=0, positions=None
+        )
+        == expected
+    )
+    with pytest.raises(TypeError):
+        decryption.combine_batches(EID, 2, [k23.vks[j] for j in k23.indices], BASES, batches, 0)  # keyword only
+
+
+def test_combine_batches_on_a_window_checks_each_batch_at_its_own_position(k23):
+    vks = [k23.vks[j] for j in k23.indices]
+    window = BASES[2:5]  # positions 2, 3, 4 of the list
+    batches = [k23.batch(1, window, first=2), k23.batch(2, BASES[2:4], first=2), k23.batch(2, BASES[4:5], first=4)]
+    expected = [base * k23.secret for base in window]
+    assert decryption.combine_batches(EID, 2, vks, window, batches, first_position=2) == expected
+    # the same batches against the same bases at another offset are for other positions
+    for first_position in (0, 1, 3):
+        with pytest.raises(CryptoError):
+            decryption.combine_batches(EID, 2, vks, window, batches, first_position=first_position)
+    # a batch that reaches outside the window cannot be verified, so nothing is combined
+    for outside in (k23.batch(3, BASES[1:3], first=1), k23.batch(3, BASES[4:6], first=4)):
+        with pytest.raises(CryptoError, match="not being tallied"):
+            decryption.combine_batches(EID, 2, vks, window, batches + [outside], first_position=2)
+    # a batch made for the right positions and other bases fails, used or not
+    wrong = k23.batch(3, BASES[:3], first=2)
+    with pytest.raises(CryptoError, match="failed verification"):
+        decryption.combine_batches(EID, 2, vks, window, batches + [wrong], first_position=2)
+    for bad in (-1, MAX_POSITION, True, "2", 2.0, None):
+        with pytest.raises(CryptoError):
+            decryption.combine_batches(EID, 2, vks, window, batches, first_position=bad)
+
+
+def test_combine_batches_for_some_positions_uses_the_first_batches_that_cover_each(k23, monkeypatch):
+    vks = [k23.vks[j] for j in k23.indices]
+    # trustee 3 covers 0..2, trustee 1 covers 2..5, trustee 2 covers 4..5: nobody covers everything
+    batches = [k23.batch(3, BASES[:3], first=0), k23.batch(1, BASES[2:], first=2), k23.batch(2, BASES[4:], first=4)]
+    with pytest.raises(CryptoError, match="cover every position"):
+        decryption.combine_batches(EID, 2, vks, BASES, batches)
+    used = []
+    real = decryption.combine
+
+    def spy(threshold_, shares):
+        used.append(sorted(shares))
+        return real(threshold_, shares)
+
+    monkeypatch.setattr(decryption, "combine", spy)
+    got = decryption.combine_batches(EID, 2, vks, BASES, batches, positions=[5, 2, 4])
+    assert got == [BASES[p] * k23.secret for p in (5, 2, 4)]  # in the order asked for
+    assert sorted(used) == [[1, 2], [1, 3]]  # 4 and 5 from trustees 1 and 2, 2 from 3 and 1
+    monkeypatch.undo()
+    # a position only one trustee covers
+    for positions in ([0], [3], [2, 3], range(6)):
+        with pytest.raises(CryptoError, match="cover a requested position"):
+            decryption.combine_batches(EID, 2, vks, BASES, batches, positions=positions)
+    # the points do not depend on who is used: with all three on position 2, the first two decide
+    more = [k23.batch(2, BASES[2:3], first=2)] + batches
+    assert decryption.combine_batches(EID, 2, vks, BASES, more, positions=[2]) == [BASES[2] * k23.secret]
+    # every batch given is verified, even one that is not needed for what is asked
+    bad = replace(batches[0], points=(batches[0].points[1], batches[0].points[0], batches[0].points[2]))
+    with pytest.raises(CryptoError, match="failed verification"):
+        decryption.combine_batches(EID, 2, vks, BASES, [batches[1], batches[2], bad], positions=[4, 5])
+    for positions in ([], (), [6], [-1], [2, 2], [True], ["2"], [2.0], [None], "2", 2, {2}, b"\x02"):
+        with pytest.raises(CryptoError):
+            decryption.combine_batches(EID, 2, vks, BASES, batches, positions=positions)
+    # inside a window the positions are the election's, not offsets into the window
+    window = BASES[4:]
+    inside = [batches[1].__class__.from_obj(k23.batch(1, window, first=4).to_obj()), batches[2]]
+    assert decryption.combine_batches(EID, 2, vks, window, inside, first_position=4, positions=[5]) == [
+        BASES[5] * k23.secret
+    ]
+    with pytest.raises(CryptoError, match="not among the bases"):
+        decryption.combine_batches(EID, 2, vks, window, inside, first_position=4, positions=[1])
+
+
+def test_combine_batches_for_some_positions_takes_one_point_per_trustee(k23):
+    """A trustee that covers a position twice counts once: two batches of one trustee are
+    not a threshold of two."""
+    vks = [k23.vks[j] for j in k23.indices]
+    twice = [k23.batch(1, BASES[:2], first=0), k23.batch(1, BASES[1:3], first=1)]
+    with pytest.raises(CryptoError, match="cover a requested position"):
+        decryption.combine_batches(EID, 2, vks, BASES, twice, positions=[1])
+    assert decryption.combine_batches(EID, 2, vks, BASES, twice + [k23.batch(2, BASES[1:2], first=1)], positions=[1]) == [
+        BASES[1] * k23.secret
+    ]

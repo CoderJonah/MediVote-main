@@ -46,7 +46,7 @@ Not thread safe.
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 from ..errors import ValidationError
 from .tx import Tx
@@ -174,25 +174,54 @@ class Mempool:
         self._bytes += len(tx.encode())
         return True
 
-    def take(self, max_txs: int, max_bytes: int) -> list[Tx]:
+    def take(
+        self,
+        max_txs: int,
+        max_bytes: int,
+        *,
+        max_cost: Optional[int] = None,
+        cost: Optional[Callable[[Tx], int]] = None,
+    ) -> list[Tx]:
         """Up to ``max_txs`` pending transactions of at most ``max_bytes`` in total, oldest first.
 
         Nothing is removed.  A transaction that would go over ``max_bytes``
         is passed over and smaller, newer ones may still be taken.
+
+        With ``max_cost`` and ``cost`` (the block's work limit and
+        ``ChainApp.tx_cost``) the same holds for work: a transaction that
+        would take the total over ``max_cost`` is passed over, so that many
+        expensive transactions at the head of the queue do not keep the
+        cheap ones behind them out of the block.  A transaction whose cost
+        cannot be worked out (``cost`` raises ``ValidationError``) is taken
+        and counted as free: the block builder will refuse and report it.
         """
         if isinstance(max_txs, bool) or not isinstance(max_txs, int):
             raise TypeError("max_txs must be an integer")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
             raise TypeError("max_bytes must be an integer")
+        if (max_cost is None) != (cost is None):
+            raise TypeError("max_cost and cost go together")
+        if max_cost is not None and (isinstance(max_cost, bool) or not isinstance(max_cost, int)):
+            raise TypeError("max_cost must be an integer")
         out: list[Tx] = []
         room = max_bytes
+        work_left = max_cost
         for tx in self._txs.values():
             if len(out) >= max_txs:
                 break
             size = len(tx.encode())
-            if size <= room:
-                out.append(tx)
-                room -= size
+            if size > room:
+                continue
+            if work_left is not None and cost is not None:
+                try:
+                    work = cost(tx)
+                except ValidationError:
+                    work = 0
+                if work > work_left:
+                    continue
+                work_left -= work
+            out.append(tx)
+            room -= size
         return out
 
     def _drop(self, key: bytes) -> Tx:
@@ -296,10 +325,11 @@ class Mempool:
         if limit <= 0:
             return []
         due = [(checked, key) for key, checked in self._checked.items() if checked < self._blocks]
-        if len(due) > limit:
-            # A stable sort: within one "last checked" the dictionary's arrival order is kept.
-            due.sort(key=lambda entry: entry[0])
-            del due[limit:]
+        # A stable sort: within one "last checked" the dictionary's arrival order is kept.  Always,
+        # not only when there are more than ``limit``: a caller that stops early (the driver does,
+        # when checking has cost enough) must still get round the whole pool.
+        due.sort(key=lambda entry: entry[0])
+        del due[limit:]
         return [self._txs[key] for _, key in due]
 
     def mark_checked(self, tx: TxOrId) -> None:

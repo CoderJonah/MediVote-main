@@ -12,13 +12,20 @@ Everything about one election lives under ``election/<election id hex>/``
 
     E/config                 the ElectionConfig, as its to_obj()
     E/meta                   the small mutable record (see new_meta)
+    E/dkg/hash/<ii>          the hash trustee ii published before its commitment (hex)
     E/dkg/commit/<ii>        trustee ii's DkgCommitment
+    E/dkg/salt/<ii>          the salt trustee ii opened its hash with (hex)
+    E/dkg/keys               {"election_key", "verification_keys"} from the n commitments,
+                             before the trustees have proven their shares
     E/dkg/shares/<ii>        trustee ii's DkgShares
-    E/dkg/ready/<ii>         the height at which trustee ii said "my shares verify"
+    E/dkg/ready/<ii>         the height at which trustee ii proved that it holds its share
+    E/dkg/proof/<ii>         that proof: {"index", "point", "proof"}
     E/dkg/complaint          the complaint that aborted the ceremony, if any
     E/key                    {"election_key", "verification_keys"} once the ceremony is complete
     E/roll/<x hex64>         a roll key (33-byte encoding, hex), stored under its x-coordinate
-    E/rings                  the ring sizes, once the roll is sealed
+    E/seed/share/<ii>        trustee ii's part of the ring seed: {"index", "point", "proof"}
+    E/seed                   {"base", "height", "point", "seed", "used"} once the ring seed exists
+    E/rings                  the ring sizes, once the ring seed exists
     E/ring/<8 digits>        one ring: its keys, hex
     E/ballot/<8 digits>      one accepted ballot, as its to_obj()
     E/ballot_tx/<8 digits>   the tx_id (hex) of the transaction that carried that ballot
@@ -48,30 +55,34 @@ from ..chain.state import StateView
 from ..codec import canonical_bytes, canonical_loads, from_hex, tagged_hash
 from ..crypto.group import Point
 from ..errors import CryptoError, EncodingError, ValidationError
-from ..protocol import decryption
+from ..protocol import beacon, decryption
 from ..protocol.election import ELECTION_ID_BYTES, ElectionConfig
 
 # -- transaction types ---------------------------------------------------------
 
 TX_ELECTION_CREATE = "election_create"
+TX_DKG_PRECOMMIT = "dkg_precommit"
 TX_DKG_COMMIT = "dkg_commit"
 TX_DKG_SHARES = "dkg_shares"
 TX_DKG_COMPLAINT = "dkg_complaint"
 TX_DKG_READY = "dkg_ready"
 TX_ROLL_ADD = "roll_add"
 TX_ROLL_SEAL = "roll_seal"
+TX_RING_SEED_SHARE = "ring_seed_share"
 TX_BALLOT_CAST = "ballot_cast"
 TX_DECRYPT_SHARE = "decrypt_share"
 
 #: Every election transaction type that carries a signature.
 SIGNED_TX_TYPES: tuple[str, ...] = (
     TX_ELECTION_CREATE,
+    TX_DKG_PRECOMMIT,
     TX_DKG_COMMIT,
     TX_DKG_SHARES,
     TX_DKG_COMPLAINT,
     TX_DKG_READY,
     TX_ROLL_ADD,
     TX_ROLL_SEAL,
+    TX_RING_SEED_SHARE,
     TX_DECRYPT_SHARE,
 )
 #: Every election transaction type that must not be signed.
@@ -80,9 +91,9 @@ TX_TYPES: tuple[str, ...] = SIGNED_TX_TYPES + UNSIGNED_TX_TYPES
 
 # -- statuses ----------------------------------------------------------------------
 
-#: Stored: created, ceremony and roll in progress (or done), not yet closed.
+#: Stored: created, ceremony, roll and ring seed in progress (or done), not yet closed.
 STATUS_SETUP = "setup"
-#: Derived from time: ceremony complete and roll sealed, not yet open.
+#: Derived from time: ceremony complete, roll sealed and rings assigned, not yet open.
 STATUS_READY = "ready"
 #: Derived from time: ballots are accepted.
 STATUS_OPEN = "open"
@@ -108,6 +119,21 @@ CHUNK = decryption.MAX_BATCH
 #: Length of the reason text stored with a failed election.
 MAX_REASON_CHARS = 200
 
+# -- deadlines, in blocks ------------------------------------------------------------
+#
+# No election holds one of the MAX_ACTIVE_ELECTIONS slots for ever.  The numbers in
+# force for an election are copied into its meta record when it is created
+# (``meta["deadlines"]``), so every node applies the same ones to it for its whole life.
+# With the default block interval of 2 seconds 43,200 blocks are one day.
+
+#: The key ceremony must be complete this many blocks after the election was created.
+CEREMONY_DEADLINE_BLOCKS = 43_200
+#: The ring seed must exist this many blocks after it became possible to make it
+#: (ceremony complete and roll sealed, whichever came last).
+RING_SEED_DEADLINE_BLOCKS = 43_200
+#: Every decryption position must be combined this many blocks after the election closed.
+DECRYPTION_DEADLINE_BLOCKS = 302_400
+
 # -- hash tags ---------------------------------------------------------------------
 
 #: ``hash_to_point`` tag of the tie-break base (position 0 of the decryption bases).
@@ -116,6 +142,12 @@ TAG_TIE_BASE = "election/tie-break-base"
 TAG_TIE_SEED = "medivote/election/tie-seed"
 #: ``tagged_hash`` tag of the running digest of accepted ballots.
 TAG_BALLOT_DIGEST = "medivote/election/ballot-digest"
+#: ``hash_to_point`` tag of the ring seed base (see :mod:`medivote.protocol.beacon`).
+TAG_RING_BASE = beacon.TAG_RING_BASE
+#: ``tagged_hash`` tag of the ring seed.
+TAG_RING_SEED = beacon.TAG_RING_SEED
+#: ``hash_to_point`` tag of the base of the proof in ``dkg_ready``.
+TAG_SHARE_BASE = beacon.TAG_SHARE_BASE
 
 _HEX = frozenset("0123456789abcdef")
 _POINT_HEX_CHARS = 66
@@ -191,6 +223,30 @@ def k_meta(election_id: bytes) -> str:
 
 def k_dkg_commit(election_id: bytes, trustee: int) -> str:
     return f"{prefix(election_id)}dkg/commit/{trustee:02d}"
+
+
+def k_dkg_hash(election_id: bytes, trustee: int) -> str:
+    return f"{prefix(election_id)}dkg/hash/{trustee:02d}"
+
+
+def k_dkg_salt(election_id: bytes, trustee: int) -> str:
+    return f"{prefix(election_id)}dkg/salt/{trustee:02d}"
+
+
+def k_dkg_keys(election_id: bytes) -> str:
+    return prefix(election_id) + "dkg/keys"
+
+
+def k_dkg_proof(election_id: bytes, trustee: int) -> str:
+    return f"{prefix(election_id)}dkg/proof/{trustee:02d}"
+
+
+def k_seed_share(election_id: bytes, trustee: int) -> str:
+    return f"{prefix(election_id)}seed/share/{trustee:02d}"
+
+
+def k_seed(election_id: bytes) -> str:
+    return prefix(election_id) + "seed"
 
 
 def k_dkg_shares(election_id: bytes, trustee: int) -> str:
@@ -283,8 +339,14 @@ def new_meta(height: int, time_ms: int, election_id: bytes) -> dict[str, Any]:
     of decryption bases (0 until the election closes), ``combined`` how many
     of them have a combined point, ``batches`` how many decryption batches
     were accepted.  ``roll_digest`` is ``None`` until the roll is sealed, then
-    the digest it was sealed with (hex).  ``failure`` is ``None`` or an object
-    with at least a ``reason``.
+    the digest it was sealed with (hex).  ``ring_seed`` is ``None`` until the
+    trustees have produced the ring seed, then the seed (hex); the rings
+    exist from that moment (``ring_count`` is 0 before).  ``ring_seed_shares``
+    counts the accepted parts of it, ``dkg_hashes`` the commitment hashes.
+    ``seed_start_height`` is the height from which the ring seed could be
+    made (``None`` before).  ``deadlines`` holds the three limits in blocks
+    that apply to this election (see :func:`deadline_heights`).  ``failure``
+    is ``None`` or an object with at least a ``reason``.
     """
     return {
         "ballot_digest": tagged_hash(TAG_BALLOT_DIGEST, election_id).hex(),
@@ -294,24 +356,56 @@ def new_meta(height: int, time_ms: int, election_id: bytes) -> dict[str, Any]:
         "combined": 0,
         "created_height": height,
         "created_time_ms": time_ms,
+        "deadlines": {
+            "ceremony": CEREMONY_DEADLINE_BLOCKS,
+            "decryption": DECRYPTION_DEADLINE_BLOCKS,
+            "ring_seed": RING_SEED_DEADLINE_BLOCKS,
+        },
         "dkg_commits": 0,
         "dkg_complete": False,
+        "dkg_hashes": 0,
         "dkg_ready": 0,
         "dkg_shares": 0,
         "failure": None,
         "finished_height": None,
         "positions": 0,
         "ring_count": 0,
+        "ring_seed": None,
+        "ring_seed_shares": 0,
         "roll_count": 0,
         "roll_digest": None,
         "roll_sealed": False,
+        "seed_start_height": None,
         "status": STATUS_SETUP,
     }
 
 
 def is_ready(meta: Mapping[str, Any]) -> bool:
-    """Ceremony complete and roll sealed: the election can open."""
-    return bool(meta["dkg_complete"]) and bool(meta["roll_sealed"])
+    """Ceremony complete, roll sealed and rings assigned from the ring seed: the election can open."""
+    return bool(meta["dkg_complete"]) and bool(meta["roll_sealed"]) and meta.get("ring_seed") is not None
+
+
+def deadline_heights(meta: Mapping[str, Any]) -> dict[str, Optional[int]]:
+    """The block heights at which this election fails if a step is still missing.
+
+    ``ceremony``: the key ceremony is not complete at the end of a block at
+    or above this height.  ``ring_seed``: the ring seed does not exist
+    (``None`` until it can be made).  ``decryption``: a decryption position
+    is not combined (``None`` until the election is closed).  A step that is
+    done has no deadline any more: its entry is ``None``.
+    """
+    limits = meta["deadlines"]
+    ceremony: Optional[int] = None
+    seed: Optional[int] = None
+    decryption_at: Optional[int] = None
+    if meta["status"] == STATUS_SETUP:
+        if not meta["dkg_complete"]:
+            ceremony = int(meta["created_height"]) + int(limits["ceremony"])
+        if meta["seed_start_height"] is not None and meta["ring_seed"] is None:
+            seed = int(meta["seed_start_height"]) + int(limits["ring_seed"])
+    elif meta["status"] == STATUS_CLOSED and meta["closed_height"] is not None:
+        decryption_at = int(meta["closed_height"]) + int(limits["decryption"])
+    return {"ceremony": ceremony, "decryption": decryption_at, "ring_seed": seed}
 
 
 def status_at(config: ElectionConfig, meta: Mapping[str, Any], time_ms: int) -> str:
@@ -323,7 +417,12 @@ def status_at(config: ElectionConfig, meta: Mapping[str, Any], time_ms: int) -> 
     ``failed`` if the election was not ready when it should have opened and
     ``closed`` once the closing time has passed.  (The end-of-block hook of
     the first block at or after those times writes the last two down; the
-    decryption bases exist only from then on.)
+    decryption bases exist only from then on.)  "Ready" means the key
+    ceremony is complete, the roll is sealed and the rings are assigned.
+
+    The deadlines counted in blocks (:func:`deadline_heights`) are not known
+    here: the end-of-block hook writes ``failed`` when one passes, and from
+    then on this function returns it.
     """
     stored = str(meta["status"])
     if stored != STATUS_SETUP:

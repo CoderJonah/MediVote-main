@@ -33,7 +33,7 @@
 <li>The ballot is signed so that nobody can tell which voter of your group (your ring) cast it. The node you send it to still sees your network address, like any website does.</li>
 <li><strong>If this device is compromised, none of this holds.</strong> A virus, a malicious browser extension, or someone who can change this page or watch your screen could see your ranking, cast a different ballot with your key, copy your key and password, or show you a false receipt. This page cannot detect that. Use a device and a browser you trust, and get this page from the address your election officials published.</li>
 <li>Your receipt shows that your ballot is on the chain. By itself it does not show how you voted. Keep it private all the same: in an election of the kind <q>encrypted ranking</q>, every ranking is published without a name after the count, and anyone who has your receipt can find which published ranking is yours.</li>
-<li>Each answer of the node is checked where it can be. Every check is shown in words: <q>verified</q>, <q>not verified</q> or <q>FAILED</q>. Read them. <q>Not verified</q> means you are taking the node's word for it.</li>
+<li>Each answer of the node is checked where it can be. Every check is shown in words: <q>verified</q>, <q>not verified</q> or <q>FAILED</q>. Read them. <q>Not verified</q> means you are taking the node's word for it. Two things are never taken on the node's word: the key your ballot is encrypted to, and the list of voters your ballot hides among. If the page cannot verify both, it builds no ballot.</li>
 </ul>
 </section>
 
@@ -111,6 +111,7 @@
 
 <section aria-labelledby="step7-heading">
 <h2 id="step7-heading">Step 7: the result</h2>
+<p><label for="explanation-file">Explanation of the count, if the election's organisers published one (a file; optional)</label> <input type="file" id="explanation-file" accept=".json,application/json"></p>
 <p><button type="button" id="result-button">Show the result</button></p>
 <div id="result-output" role="status" aria-live="polite"></div>
 <table id="result-table">
@@ -118,6 +119,10 @@
 <thead id="result-head"></thead>
 <tbody id="result-body"></tbody>
 </table>
+<h3 id="agreement-heading">Do the head-to-head count and the instant runoff agree?</h3>
+<div id="agreement-output" aria-labelledby="agreement-heading"></div>
+<h3 id="explanation-heading">How the election was counted</h3>
+<div id="explanation-output" aria-labelledby="explanation-heading"></div>
 </section>
 </main>
 

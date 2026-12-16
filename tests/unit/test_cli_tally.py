@@ -76,7 +76,8 @@ def test_the_pairwise_table_is_printed_row_over_column(capsys, tmp_path):
 def test_every_rule_matches_the_tally_package_exactly(capsys, tmp_path, rule):
     obj = json.loads(count(capsys, tmp_path, rule, "--json")[1])
     expected = tally(rule, 3, rankings=SQUEEZE_RANKINGS, allow_unseeded=True)
-    assert obj == {"candidates": ["Alice", "Bob", "Carol"], "result": expected.to_obj()}
+    # Round 4: "analysis" and "explanation" are always present, null unless --analyze / --report asked for them.
+    assert obj == {"analysis": None, "candidates": ["Alice", "Bob", "Carol"], "explanation": None, "result": expected.to_obj()}
     out = count(capsys, tmp_path, rule)[1]
     assert field(out, "winner") == ["Alice", "Bob", "Carol"][expected.winner]
     if rule != "irv":
@@ -224,3 +225,128 @@ def test_rules_lists_every_rule_on_one_line(capsys):
     assert [row["rule"] for row in rows] == list(RULES)
     assert [row["rule"] for row in rows if row["default"]] == ["condorcet_irv"]
     assert [row["rule"] for row in rows if row["needs"] == "rankings"] == ["condorcet_irv", "irv"]
+
+
+# -- round 4: the analysis and the plain-words report --------------------------
+
+
+def test_analyze_adds_the_rule_comparison_the_median_voter_check_and_the_ties(capsys, tmp_path):
+    from medivote.tally import compare_rules, result_margins, single_peaked_report, tie_report, winner_agreement
+
+    code, out, err = count(capsys, tmp_path, "condorcet_irv", "--analyze")
+    assert code == 0 and err == ""
+    plain = count(capsys, tmp_path, "condorcet_irv")[1]
+    assert out.startswith(plain) and "analysis:" not in plain  # the summary is unchanged, the analysis follows it
+    assert field(out, "rules agree").startswith("NO")
+    assert "  irv            Alice" in out.splitlines() and "  condorcet_irv  Bob" in out.splitlines()
+    assert field(out, "condorcet loser") == "Carol" and field(out, "smith set") == "Bob"
+    assert field(out, "instant runoff passed over the head-to-head winner") == (
+        "yes, Bob was eliminated in round 1 with 2 votes of 3 candidates still standing; "
+        "5 ballots prefer Bob to Alice, 4 the reverse"
+    )
+    assert field(out, "single-peaked") == (
+        "yes (exact), on the line Alice - Bob - Carol; 9 of 9 ballots rank every candidate and were checked"
+    )
+    assert field(out, "median voter's first choice") == "Bob"
+    assert field(out, "median voter theorem") == "holds (head-to-head winner among the checked ballots: Bob)"
+    assert field(out, "closest contests").startswith("Bob beats Alice 5-4")
+    assert field(out, "closest elimination") == "round 1, Bob (2) went out, Carol (3) stayed"
+    assert field(out, "tie-break order decided something under") == "no rule"
+    obj = json.loads(count(capsys, tmp_path, "condorcet_irv", "--analyze", "--json")[1])
+    result = tally("condorcet_irv", 3, rankings=SQUEEZE_RANKINGS, allow_unseeded=True)
+    assert sorted(obj) == ["analysis", "candidates", "explanation", "result"] and obj["explanation"] is None
+    assert obj["result"] == result.to_obj()
+    assert obj["analysis"] == {
+        "agreement": winner_agreement(result).to_obj(),
+        "comparison": compare_rules(3, rankings=SQUEEZE_RANKINGS, tie_seed=b"", allow_unseeded=True).to_obj(),
+        "margins": result_margins(result).to_obj(),
+        "single_peaked": single_peaked_report(3, SQUEEZE_RANKINGS).to_obj(),
+        "ties": tie_report(3, rankings=SQUEEZE_RANKINGS, tie_seed=b"", allow_unseeded=True).to_obj(),
+    }
+    assert obj["analysis"]["single_peaked"]["verdict"] == "exact"
+
+
+def test_analyze_says_plainly_when_ballots_are_not_single_peaked_or_cannot_be_checked(capsys, tmp_path):
+    cycle = "A > B > C\nB > C > A\nC > A > B\n"
+    out = count(capsys, tmp_path, "schulze", "--analyze", text=cycle, candidates="A,B,C")[1]
+    assert field(out, "single-peaked").startswith("no (exact): no line of the candidates fits every complete ballot")
+    assert field(out, "best line found").endswith("fits 2 of 3 (every line was tried)")
+    assert "median voter" not in out and field(out, "condorcet loser") == "(none)"
+    assert field(out, "instant runoff passed over the head-to-head winner") == "no (no condorcet winner)"
+    bullets = "A\nB\nB > A\n"
+    out = count(capsys, tmp_path, "irv", "--analyze", text=bullets, candidates="A,B,C")[1]
+    assert field(out, "single-peaked") == "not checked (no ballot ranks every candidate; 3 supplied)"
+    empty = count(capsys, tmp_path, "irv", "--analyze", text="# nothing\n", candidates="A,B")[1]
+    assert field(empty, "single-peaked").startswith("not checked") and field(empty, "rules agree") == "yes"
+
+
+def test_report_prints_the_explanation_and_its_json_renders_to_the_same_text(capsys, tmp_path):
+    from medivote.tally import compare_rules, explain, render_text, single_peaked_report, tie_report
+
+    code, out, err = count(capsys, tmp_path, "irv", "--report")
+    assert code == 0 and err == ""
+    result = tally("irv", 3, rankings=SQUEEZE_RANKINGS, allow_unseeded=True)
+    expected = explain(
+        result,
+        ["Alice", "Bob", "Carol"],
+        comparison=compare_rules(3, rankings=SQUEEZE_RANKINGS, tie_seed=b"", allow_unseeded=True),
+        single_peaked=single_peaked_report(3, SQUEEZE_RANKINGS),
+        ties=tie_report(3, rankings=SQUEEZE_RANKINGS, tie_seed=b"", allow_unseeded=True),
+    )
+    assert out == expected.to_text()
+    assert out.startswith("How this election was counted\n") and "Alice is elected." in out
+    assert "No, they are different people. Bob wins every head-to-head contest" in out
+    assert (
+        "Here every ballot fits one line of the candidates, Alice - Bob - Carol, and Bob stands between other "
+        "candidates on it: this is what is called a centre squeeze." in out
+    )
+    assert "These ballots are single-peaked on the line Alice - Bob - Carol." in out
+    obj = json.loads(count(capsys, tmp_path, "irv", "--report", "--json")[1])
+    assert sorted(obj) == ["analysis", "candidates", "explanation", "result"] and obj["analysis"] is None
+    assert obj["explanation"] == expected.to_obj() and render_text(obj["explanation"]) == out
+    assert obj["result"] == result.to_obj()
+
+
+def test_report_with_a_seed_states_the_tie_and_differs_from_the_unseeded_one_only_where_the_seed_matters(capsys, tmp_path):
+    tie = "A > B\nB > A\n"
+    texts = set()
+    for seed in ("00", "01", "02", "03", "04", "05"):
+        code, out, err = count(capsys, tmp_path, "irv", "--report", text=tie, candidates="A,B", seed=("--seed", seed))
+        assert code == 0 and "An exact tie had to be broken, and that may have decided who won." in out
+        assert "Head-to-head ties: A and B." in out
+        texts.add(out)
+    assert len(texts) == 2  # one text per winner
+
+
+def test_analyze_and_report_refusals(capsys, tmp_path):
+    path = ballots_file(tmp_path)
+    base = ["tally", "run", "--rule", "irv", "--candidates", NAMES, "--ballots", path, "--allow-unseeded"]
+    fails(capsys, *base, "--analyze", "--report", code=2, match="not allowed with")
+    long_name = "L" * 81
+    out, err = fails(
+        capsys, "tally", "run", "--rule", "irv", "--candidates", f"{long_name},B", "--ballots",
+        ballots_file(tmp_path, "B\n"), "--allow-unseeded", "--report",
+        code=1, match="the report could not be written",
+    )  # fmt: skip
+    assert out == ""
+    # The same names are fine without --report, and with --analyze.
+    code, out, err = run(
+        capsys, "tally", "run", "--rule", "irv", "--candidates", f"{long_name},B", "--ballots",
+        ballots_file(tmp_path, "B\n"), "--allow-unseeded", "--analyze",
+    )  # fmt: skip
+    assert code == 0 and field(out, "rules agree") == "yes"
+    fails(capsys, *base[:-1], "--report", code=2, match="--seed HEX")  # a report needs the seed like any count
+
+
+def test_hostile_names_cannot_forge_lines_of_the_analysis(capsys, tmp_path):
+    names = "A\x1b[2Jwinner: Mallory,B"
+    code, out, err = run(
+        capsys, "tally", "run", "--rule", "irv", "--candidates", names, "--ballots", ballots_file(tmp_path, "1 > 2\n"),
+        "--allow-unseeded", "--analyze",
+    )  # fmt: skip
+    assert code == 0 and "\x1b" not in out and out.isprintable() is False and all(line.isprintable() for line in out.splitlines())
+    out, err = fails(
+        capsys, "tally", "run", "--rule", "irv", "--candidates", names, "--ballots", ballots_file(tmp_path, "1 > 2\n"),
+        "--allow-unseeded", "--report", code=1, match="the report could not be written",
+    )  # fmt: skip
+    assert "\x1b" not in out + err

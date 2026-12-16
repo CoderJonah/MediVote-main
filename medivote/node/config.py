@@ -9,18 +9,27 @@ valid configuration of a node that listens on loopback and dials nobody.
 Layout::
 
     {"p2p":      {"host": "127.0.0.1", "port": 0},
-     "rpc":      {"host": "127.0.0.1", "port": 0, "cors_origin": null, "static_dir": null},
+     "rpc":      {"host": "127.0.0.1", "port": 0, "cors_origin": null, "static_dir": null,
+                  "allowed_hosts": ["vote.example.org"]},
      "peers":    [{"host": "...", "port": 26656, "key": "<64 hex: the peer's node key>"}],
      "timeouts": {...milliseconds...},
      "limits":   {...}}
 
 Port 0 lets the system choose (the node reports the port it got).
+
+``rpc.static_dir`` names the directory of the voting page (``medivote.node.static``);
+nothing is served while it is null.  ``rpc.allowed_hosts`` lists the names a
+request's ``Host`` header may carry (without port; ``["*"]`` for any).  It may
+be left out: then a node whose API listens on loopback answers only for
+``localhost``, ``127.0.0.1`` and ``[::1]``, and a node that listens elsewhere
+answers for any name.  The key is written only when it is set.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from typing import Any, Optional, Union
 
@@ -33,7 +42,10 @@ from ..errors import EncodingError, StorageError, ValidationError
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_PEERS_CONFIGURED = 256
 MAX_HOST_CHARS = 253
+MAX_ALLOWED_HOSTS = 64
 LOOPBACK = "127.0.0.1"
+
+_HOST_NAME_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|\[[0-9a-f:.]{2,45}\])")
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -59,6 +71,29 @@ def _check_port(value: object, what: str, low: int = 0) -> int:
         raise ValidationError(f"{what} must be a port number")
     assert isinstance(value, int)
     return value
+
+
+def check_allowed_hosts(value: object) -> Optional[tuple[str, ...]]:
+    """``rpc.allowed_hosts`` checked: ``None``, ``("*",)`` or 1 to 64 lower-case host names without port.
+
+    An IPv6 address is written in brackets, as in a ``Host`` header.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValidationError("rpc.allowed_hosts must be null or a list of host names")
+    names = tuple(value)
+    if names == ("*",):
+        return names
+    if (
+        not 1 <= len(names) <= MAX_ALLOWED_HOSTS
+        or not all(isinstance(name, str) and _HOST_NAME_RE.fullmatch(name) for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValidationError(
+            'rpc.allowed_hosts holds 1 to 64 different lower-case host names without a port, or is ["*"]'
+        )
+    return names
 
 
 def _section(obj: Any, what: str, allowed: frozenset[str]) -> dict[str, Any]:
@@ -179,6 +214,7 @@ class NodeConfig:
     peers: tuple[PeerConfig, ...] = ()
     timeouts: Timeouts = field(default_factory=Timeouts)
     limits: Limits = field(default_factory=Limits)
+    rpc_allowed_hosts: Optional[tuple[str, ...]] = None
 
     def __post_init__(self) -> None:
         _check_host(self.p2p_host, "p2p.host")
@@ -198,6 +234,7 @@ class NodeConfig:
         static = self.rpc_static_dir
         if static is not None and (not isinstance(static, str) or not static or "\x00" in static):
             raise ValidationError("rpc.static_dir must be null or a directory path")
+        object.__setattr__(self, "rpc_allowed_hosts", check_allowed_hosts(self.rpc_allowed_hosts))
         if isinstance(self.peers, (str, bytes)) or not isinstance(self.peers, (tuple, list)):
             raise ValidationError("peers must be a list")
         peers = tuple(self.peers)
@@ -212,16 +249,19 @@ class NodeConfig:
     # -- encoding ------------------------------------------------------------------
 
     def to_obj(self) -> dict[str, Any]:
+        rpc: dict[str, Any] = {
+            "cors_origin": self.rpc_cors_origin,
+            "host": self.rpc_host,
+            "port": self.rpc_port,
+            "static_dir": self.rpc_static_dir,
+        }
+        if self.rpc_allowed_hosts is not None:  # left out while unset: older files stay as they were
+            rpc["allowed_hosts"] = list(self.rpc_allowed_hosts)
         return {
             "limits": {item.name: getattr(self.limits, item.name) for item in fields(Limits)},
             "p2p": {"host": self.p2p_host, "port": self.p2p_port},
             "peers": [peer.to_obj() for peer in self.peers],
-            "rpc": {
-                "cors_origin": self.rpc_cors_origin,
-                "host": self.rpc_host,
-                "port": self.rpc_port,
-                "static_dir": self.rpc_static_dir,
-            },
+            "rpc": rpc,
             "timeouts": {item.name: getattr(self.timeouts, item.name) for item in fields(Timeouts)},
         }
 
@@ -230,7 +270,9 @@ class NodeConfig:
         top = _section(obj, "configuration", frozenset({"limits", "p2p", "peers", "rpc", "timeouts"}))
         p2p = _section(top.get("p2p", {}), "p2p section", frozenset({"host", "port"}))
         rpc = _section(
-            top.get("rpc", {}), "rpc section", frozenset({"cors_origin", "host", "port", "static_dir"})
+            top.get("rpc", {}),
+            "rpc section",
+            frozenset({"allowed_hosts", "cors_origin", "host", "port", "static_dir"}),
         )
         timeouts = _section(
             top.get("timeouts", {}), "timeouts section", frozenset(f.name for f in fields(Timeouts))
@@ -246,6 +288,7 @@ class NodeConfig:
             rpc_port=rpc.get("port", 0),
             rpc_cors_origin=rpc.get("cors_origin"),
             rpc_static_dir=rpc.get("static_dir"),
+            rpc_allowed_hosts=rpc.get("allowed_hosts"),
             peers=tuple(PeerConfig.from_obj(item) for item in peers),
             timeouts=Timeouts(**timeouts),
             limits=Limits(**limits),

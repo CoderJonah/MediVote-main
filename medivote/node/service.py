@@ -61,8 +61,12 @@ class Node:
         password: str,
         install_handlers: InstallHandlers,
         clock_ms: Callable[[], int] = system_clock_ms,
+        static_dir: Optional[PathLike] = None,
     ) -> None:
         """Open the data directory, restore the state and build the driver.  Opens no sockets yet.
+
+        ``static_dir``, if given, is the directory the HTTP server hands the
+        voting page out from, instead of the configuration's ``rpc.static_dir``.
 
         The key in ``keys/validator.json`` is the node's identity towards its
         peers.  The node takes part in consensus if that key is one of the
@@ -115,7 +119,8 @@ class Node:
                 max_connections=limits.rpc_max_connections,
                 request_timeout_s=timeouts.rpc_request_ms / 1000,
                 cors_origin=self.config.rpc_cors_origin,
-                static_dir=self.config.rpc_static_dir,
+                static_dir=self.config.rpc_static_dir if static_dir is None else os.fspath(static_dir),
+                allowed_hosts=self.config.rpc_allowed_hosts,
             )
         except BaseException:
             # Nothing of a node that could not be built stays behind: no lock on the store,
@@ -263,10 +268,15 @@ class Node:
                 except OSError:
                     pass
 
-    async def run(self) -> None:
-        """Run until cancelled (clean shutdown) or until the driver fails (``ChainError``)."""
+    async def run(self, on_started: Optional[Callable[["Node"], None]] = None) -> None:
+        """Run until cancelled (clean shutdown) or until the driver fails (``ChainError``).
+
+        ``on_started`` is called once the sockets are open (the ports are known).
+        """
         try:
             await self.start()
+            if on_started is not None:
+                on_started(self)
             await self._failed.wait()
         finally:
             await asyncio.shield(self.stop())
@@ -279,6 +289,8 @@ async def run_node(
     password: str,
     install_handlers: InstallHandlers,
     install_routes: Optional[InstallRoutes] = None,
+    on_started: Optional[Callable[[Node], None]] = None,
+    static_dir: Optional[PathLike] = None,
 ) -> None:
     """Run a node over ``data_dir`` until the task is cancelled.
 
@@ -287,17 +299,19 @@ async def run_node(
     ``install_routes``, if given, is called with the ``Node`` once it is built
     and before it opens a socket: the place to call ``node.add_route`` (and to
     keep the node, for instance to ask it for the ports it got).
+    ``on_started``, if given, is called with the ``Node`` once it listens.
+    ``static_dir`` is passed on to ``Node``.
 
     Cancelling the task is the clean way to stop: consensus stops at once, the
     sockets are closed, the store is closed and the directories are synced
     before the cancellation is passed on.  Nothing here installs signal
     handlers; the caller decides which signals cancel the task.
     """
-    node = Node(data_dir, password=password, install_handlers=install_handlers)
+    node = Node(data_dir, password=password, install_handlers=install_handlers, static_dir=static_dir)
     if install_routes is not None:
         try:
             install_routes(node)
         except BaseException:
             await node.stop()
             raise
-    await node.run()
+    await node.run(on_started)

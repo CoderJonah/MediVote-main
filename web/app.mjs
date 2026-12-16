@@ -5,9 +5,9 @@
 // `start(document, environment)` is what runs; the page calls it with the
 // real document, the tests with a stand-in.
 
-import { el, facts, fill, renderChecks, say } from './ui/dom.mjs';
+import { el, facts, fill, renderChecks, renderSections, say } from './ui/dom.mjs';
 import * as rank from './ui/ranking.mjs';
-import { summariseResult } from './ui/result.mjs';
+import { agreementSentence, explainedResult, parseExplanation, summariseResult } from './ui/result.mjs';
 import { FlowError, VotingSession, decodeReceipt, encodeReceipt, explain } from './ui/session.mjs';
 
 export const KEY_FILE_NAME = 'medivote-voter-key.json';
@@ -289,6 +289,11 @@ export function start(doc, environment = browserEnvironment(doc)) {
     step($('cast-status'), 'Sending your ballot...', async () => {
       if (!$('confirm-final').checked) throw new FlowError('Tick the box above the button first.');
       const receipt = await session.cast();
+      // The key has done its work: it does not stay in the page after the ballot is sent.
+      // (If the ballot never reaches the chain, the key file opens it again.)
+      session.forgetKey();
+      $('registration-line').value = '';
+      say($('key-output'), 'Your ballot was sent, so your key was removed from this page. The key file still holds it.');
       resetReview();
       $('receipt-election').value = receipt.electionId;
       $('receipt-tx').value = receipt.txId;
@@ -354,6 +359,8 @@ export function start(doc, environment = browserEnvironment(doc)) {
     step($('result-output'), 'Loading the result...', async () => {
       fill($('result-head'));
       fill($('result-body'));
+      fill($('agreement-output'));
+      fill($('explanation-output'));
       say($('result-caption'), '');
       const summary = await session.loadElection(session.election?.idHex ?? $('election-id').value);
       showElection(summary);
@@ -386,6 +393,33 @@ export function start(doc, environment = browserEnvironment(doc)) {
           );
           return line;
         }),
+      );
+
+      // Whether the two winners agree, and the explanation of the count.  The
+      // page's own sentence comes from the numbers of the result; an
+      // explanation file is laid out by tallyview.mjs once its numbers are
+      // found to be the ones of this result.
+      say($('agreement-output'), agreementSentence(result));
+      const file = $('explanation-file').files?.[0];
+      if (!file) {
+        say($('explanation-output'), 'No explanation file was chosen. If the organisers published one, choose it above and show the result again.');
+        return;
+      }
+      const parsed = parseExplanation(new TextDecoder().decode(await environment.readFile(file)));
+      const explained = parsed.ok ? explainedResult(parsed.obj, summary.result, summary.candidates) : parsed;
+      if (!explained.ok) {
+        say($('explanation-output'), `The explanation file is not shown. ${explained.problem}`);
+        return;
+      }
+      if (explained.agreement.length > 0) fill($('agreement-output'), ...explained.agreement.map((text) => el(doc, 'p', text)));
+      fill(
+        $('explanation-output'),
+        el(
+          doc,
+          'p',
+          'This explanation comes from the file you chose. Its candidates and its numbers (the head-to-head table, the winners, the counting rule) were compared with the result above and are the same. Its sentences were written by the counting software and are not checked by this page.',
+        ),
+        ...renderSections(doc, explained.sections),
       );
     }),
   );

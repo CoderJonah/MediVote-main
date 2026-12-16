@@ -46,7 +46,7 @@ import {
 import * as elgamal from './elgamal.mjs';
 import { Ciphertext } from './elgamal.mjs';
 import { CryptoError, EncodingError } from './errors.mjs';
-import { N, baseMul } from './group.mjs';
+import { N, baseMul, scalarToBytes } from './group.mjs';
 import { bytesEqual, isBytes } from './hash.mjs';
 import { validateRanking } from './ballot.mjs';
 import * as lsag from './ring.mjs';
@@ -63,6 +63,7 @@ import {
 const TAG_BIT = 'medivote/pairwise/bit';
 const TAG_TRIPLE = 'medivote/pairwise/triple';
 const TAG_DIGEST = 'medivote/pairwise/digest';
+const TAG_HEDGE = 'medivote/pairwise/hedge';
 const BALLOT_KEYS = ['bit_proofs', 'ciphertexts', 'election_id', 'ring_index', 'signature', 'triple_proofs'];
 const BIT = Object.freeze([0n, 1n]);
 const BRANCHES = BIT.length;
@@ -155,7 +156,7 @@ function electionIdOf(config) {
 
 /** Shape of one 0/1 proof: two challenges and two responses, all canonical scalars. */
 function proofOk(proof) {
-  if (!(proof instanceof SetMembershipProof)) return false;
+  if (!SetMembershipProof.isSetMembershipProof(proof)) return false;
   for (const scalars of [proof.challenges, proof.responses]) {
     if (!Array.isArray(scalars) || scalars.length !== BRANCHES) return false;
     if (!scalars.every((x) => typeof x === 'bigint' && x >= 0n && x < N)) return false;
@@ -164,7 +165,7 @@ function proofOk(proof) {
 }
 
 function ciphertextOk(ct) {
-  return ct instanceof Ciphertext && isUsablePoint(ct.a) && isUsablePoint(ct.b);
+  return Ciphertext.isCiphertext(ct) && isUsablePoint(ct.a) && isUsablePoint(ct.b);
 }
 
 /** Types, counts and ranges of everything but the signature; no group arithmetic. */
@@ -235,7 +236,7 @@ export class PairwiseBallot {
       !isBytes(this.electionId) ||
       this.electionId.length !== ELECTION_ID_BYTES ||
       !isRingIndex(this.ringIndex) ||
-      !(this.signature instanceof RingSignature) ||
+      !RingSignature.isRingSignature(this.signature) ||
       ![this.ciphertexts, this.bitProofs, this.tripleProofs].every(Array.isArray) ||
       !this.ciphertexts.every(ciphertextOk) ||
       !this.bitProofs.every(proofOk) ||
@@ -305,15 +306,38 @@ function combine(ciphertexts, [ij, jk, ik]) {
 }
 
 /**
- * Encrypt `bits` (one per pair) and make every proof an honest prover can
- * make.  Throws CryptoError if a proof cannot be made.
+ * Secret hedge material for the ciphertexts of one ballot, one per pair of
+ * `pairs(n)`: a tagged hash of the voter's secret key, the context of the bit
+ * proof at that position (election id, key image, the pair) and the number
+ * of the attempt.  They go to `elgamal.encrypt`, so that no two positions
+ * and no two different bits ever share encryption randomness, whatever the
+ * random number generator does.  Never publish them.
+ * (`encryption_hedges` in medivote/protocol/pairwise.py.)
  */
-function encryptAndProve(electionKey, electionId, keyImage, n, bits) {
+export function encryptionHedges(secret, electionId, keyImage, n, attempt = 0) {
+  const x = scalarToBytes(checkSecret(secret));
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt > 255) {
+    throw new ValidationError('the attempt number must be an integer from 0 to 255');
+  }
+  return pairs(n).map(([i, j]) =>
+    taggedHash(TAG_HEDGE, x, bitContext(electionId, keyImage, i, j), Uint8Array.of(attempt)),
+  );
+}
+
+/**
+ * Encrypt `bits` (one per pair) and make every proof an honest prover can
+ * make.  Throws CryptoError if a proof cannot be made.  `hedges` (one per
+ * pair, `encryptionHedges`) hedges the encryption randomness.
+ */
+function encryptAndProve(electionKey, electionId, keyImage, n, bits, hedges = null) {
   const pairList = pairsOf(n);
   const tripleList = triplesOf(n);
   if (bits.length !== pairList.length) throw new CryptoError('need one bit per pair');
+  if (hedges !== null && hedges.length !== bits.length) throw new CryptoError('need one hedge per pair');
   const values = bits.map((bit) => BigInt(bit));
-  const encrypted = values.map((bit) => elgamal.encrypt(electionKey, bit));
+  const encrypted = values.map((bit, index) =>
+    elgamal.encrypt(electionKey, bit, null, hedges === null ? null : hedges[index]),
+  );
   const ciphertexts = encrypted.map(([ct]) => ct);
   const used = encrypted.map(([, r]) => r);
   const bitProofs = pairList.map(([i, j], index) =>
@@ -365,9 +389,13 @@ export function castPairwiseBallot(config, electionKey, rings, secret, ranking) 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     let parts;
     try {
-      parts = encryptAndProve(electionKey, electionId, image, n, bits);
+      // Hedged with the voter's key, the position and the attempt: a stuck
+      // generator must not make two ciphertexts share randomness (their
+      // difference would show whether the two bits differ).
+      const hedges = encryptionHedges(x, electionId, image, n, attempt);
+      parts = encryptAndProve(electionKey, electionId, image, n, bits, hedges);
     } catch (error) {
-      if (error instanceof CryptoError) continue; // fresh randomness next time
+      if (error instanceof CryptoError) continue; // other randomness next time (the attempt is hashed in)
       throw error;
     }
     const [ciphertexts, bitProofs, tripleProofs] = parts;
@@ -408,7 +436,7 @@ export function verifyPairwiseBallot(config, electionKey, ring, ballot) {
   if (members === null) return false;
   const signature = ballot.signature;
   if (
-    !(signature instanceof RingSignature) ||
+    !RingSignature.isRingSignature(signature) ||
     !isUsablePoint(signature.keyImage) ||
     !Array.isArray(signature.responses) ||
     signature.responses.length !== members.length

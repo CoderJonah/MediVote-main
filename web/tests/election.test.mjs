@@ -225,10 +225,15 @@ test('election: clean text is decided by code points, as in Python', () => {
     ' a', 'a ', '\u00a0a', 'a\u3000', 'a\u2003', 'a\tb', 'a\nb', 'a\u007fb', 'a\u0085b', 'a\u061cb', 'a\u200bb',
     'a\u200eb', 'a\u200fb', 'a\u2028b', 'a\u2029b', 'a\u202ab', 'a\u202eb', 'a\u2060b', 'a\u2066b', 'a\u2069b',
     'a\ufeffb', 'a\ud800', '\udc00a', 'a\ud800b',
+    // Brought over from the reviewed Python rules: invisible and filler
+    // characters, noncharacters, and invisible characters at either end.
+    'a\u00adb', 'a\u034fb', 'a\u115fb', 'a\u3164b', 'a\ufffeb', 'a\uffffb', 'a\u{1fffe}b', 'a\u{e0041}b',
+    'a\u206ab', 'a\ufdd0b', '\u2800a', 'a\u2800', '\u200da', 'a\u200d', '\u200ca', 'a\u200c', '\ufe0fa',
   ]) {
     assert.equal(isCleanText(bad, 1, 20), false, JSON.stringify(bad));
   }
-  for (const fine of ['a\u200ab', 'a\u00a0b', 'e\u0301', 'a\u200db', '\u05d0\u05d1', 'a\u00adb']) {
+  // (A soft hyphen inside a name used to be listed here: Python now refuses it.)
+  for (const fine of ['a\u200ab', 'a\u00a0b', 'e\u0301', 'a\u200db', 'a\u200cb', '\u05d0\u05d1', 'a\u2800b', 'a\ufe0f']) {
     assert.equal(isCleanText(fine, 1, 20), true, JSON.stringify(fine));
   }
   for (const value of [5, null, undefined, ['a'], { length: 1 }]) assert.equal(isCleanText(value, 0, 20), false);

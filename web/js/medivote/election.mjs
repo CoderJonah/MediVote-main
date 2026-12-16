@@ -30,7 +30,11 @@
 // * JavaScript has one number type: the number 3.0 is the integer 3 here.
 //   The canonical decoder already refuses the bytes `3.0`.
 // * Names are compared as exact strings (no Unicode normalisation), as in
-//   Python: two names that merely look alike count as distinct.
+//   Python: two names that merely look alike (other normalisation forms,
+//   look-alike letters of another script) count as distinct.  The one
+//   exception, also as in Python: two candidate names that differ only in
+//   the invisible characters clean text allows inside a string (zero width
+//   joiner and non-joiner, variation selectors) are twins, and refused.
 
 import { MAX_SAFE_INT, fromHex, hasExactKeys, hashObj, toHex } from './codec.mjs';
 import { CryptoError, EncodingError, MediVoteError } from './errors.mjs';
@@ -96,10 +100,38 @@ const FORMAT_CONTROLS = new Set([
   0x061c, 0x200b, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060,
   0x2066, 0x2067, 0x2068, 0x2069, 0xfeff,
 ]);
-// Space characters a clean string may not start or end with.
+// Further code points that show nothing (or a blank) on screen and have no
+// place in a title or a name.  Inclusive ranges, the same fixed list as
+// _INVISIBLE_RANGES in medivote/protocol/election.py: validity must not
+// depend on the Unicode tables of the browser.
+const INVISIBLE_RANGES = [
+  [0x00ad, 0x00ad], // soft hyphen
+  [0x034f, 0x034f], // combining grapheme joiner
+  [0x115f, 0x1160], // Hangul choseong and jungseong fillers
+  [0x17b4, 0x17b5], // Khmer inherent vowels
+  [0x180b, 0x180f], // Mongolian free variation selectors and vowel separator
+  [0x2061, 0x2064], // invisible function application, times, separator, plus
+  [0x206a, 0x206f], // deprecated formatting controls
+  [0x3164, 0x3164], // Hangul filler
+  [0xfdd0, 0xfdef], // noncharacters
+  [0xffa0, 0xffa0], // halfwidth Hangul filler
+  [0xfff0, 0xfffb], // unassigned specials and interlinear annotation controls
+  [0x1bca0, 0x1bca3], // shorthand format controls
+  [0x1d173, 0x1d17a], // musical formatting controls
+  [0xe0000, 0xe0fff], // tag characters and the variation selector supplement
+];
+// Invisible characters that ordinary text needs between visible ones (zero
+// width non-joiner and joiner, the variation selectors U+FE00-U+FE0F):
+// allowed inside a string, never first, a joiner never last, and ignored
+// when candidate names are compared.
+const JOINERS = new Set([0x200c, 0x200d]);
+const isVariationSelector = (codePoint) => codePoint >= 0xfe00 && codePoint <= 0xfe0f;
+const ignoredInComparison = (codePoint) => JOINERS.has(codePoint) || isVariationSelector(codePoint);
+// Space characters a clean string may not start or end with (U+2800, the
+// blank Braille pattern, counts as one).
 const SPACES = new Set([
   0x0020, 0x00a0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
-  0x2009, 0x200a, 0x202f, 0x205f, 0x3000,
+  0x2009, 0x200a, 0x202f, 0x205f, 0x2800, 0x3000,
 ]);
 
 function isInt(value, low, high) {
@@ -111,8 +143,23 @@ function forbidden(codePoint) {
     codePoint < 0x20 ||
     (codePoint >= 0x7f && codePoint <= 0x9f) ||
     (codePoint >= 0xd800 && codePoint <= 0xdfff) ||
-    FORMAT_CONTROLS.has(codePoint)
+    FORMAT_CONTROLS.has(codePoint) ||
+    (codePoint & 0xfffe) === 0xfffe || // U+FFFE, U+FFFF and their like in every plane
+    INVISIBLE_RANGES.some(([low, high]) => low <= codePoint && codePoint <= high)
   );
+}
+
+/**
+ * `name` without the invisible characters clean text allows inside a string.
+ * Two candidate names with the same key look the same to a voter, and an
+ * election may not have both.
+ */
+export function comparisonKey(name) {
+  if (typeof name !== 'string') throw new ValidationError('a name must be a string');
+  return codePoints(name)
+    .filter((codePoint) => !ignoredInComparison(codePoint))
+    .map((codePoint) => String.fromCodePoint(codePoint))
+    .join('');
 }
 
 /** The code points of a string; a lone surrogate comes out as itself (and is forbidden). */
@@ -147,6 +194,9 @@ function checkText(value, what, minChars, maxChars) {
   }
   if (points.length && (SPACES.has(points[0]) || SPACES.has(points[points.length - 1]))) {
     throw new ValidationError(`${what} must not start or end with white space`);
+  }
+  if (points.length && (ignoredInComparison(points[0]) || JOINERS.has(points[points.length - 1]))) {
+    throw new ValidationError(`${what} must not start or end with an invisible character`);
   }
 }
 
@@ -339,6 +389,11 @@ export class ElectionConfig {
     for (const name of candidates) checkText(name, 'candidate name', 1, MAX_NAME_CHARS);
     if (new Set(candidates).size !== candidates.length) {
       throw new ValidationError('candidate names must be distinct');
+    }
+    if (new Set(candidates.map(comparisonKey)).size !== candidates.length) {
+      throw new ValidationError(
+        'candidate names must be distinct: two differ only in invisible characters',
+      );
     }
 
     if (typeof this.ballotMode !== 'string' || !BALLOT_MODES.includes(this.ballotMode)) {

@@ -25,7 +25,17 @@ Rules
 * Only what verifies is passed on.  A vote must be signed by a validator, a
   proposal by the proposer of its round over a well-formed block; a peer that
   sends anything else is disconnected (an honest node would not have passed it
-  on).  A transaction is passed on only if this node's own mempool took it.
+  on).  A transaction is passed on only if this node's own mempool newly took
+  it; one that was refused is not remembered, so it is looked at again when
+  it comes again (the next block may have made it valid).
+* Consensus messages are attributed by their signature, never by the
+  connection they came over.  Nothing unsigned is attributed to anybody but
+  the peer of that connection, and only two things are: the height it
+  reports and its answer to a block request (which is verified by its commit).
+* Passing on never costs a peer its connection: what other peers sent takes
+  at most half of a peer's send queue and is left out for a peer that has no
+  room.  (Otherwise one validator that sends valid messages quickly would
+  make this node disconnect the others.)
 * Every ``gossip_interval_ms`` the node sends ``core.messages()`` again to the
   peers that are at its height, so one that missed a message still makes
   progress.  That never costs a peer its connection: a round of re-sending
@@ -39,11 +49,36 @@ Rules
   time, each handed to ``driver.on_block`` (which verifies the commit).  A
   block that does not verify disconnects the peer that sent it.
 * Nothing waits for a slow peer: each peer has a bounded send queue (messages
-  and bytes) and a peer whose queue is full, or that takes too long to accept
-  a frame, or that is silent for too long, is disconnected.  Configured peers
-  are dialled again with exponential backoff.
+  and bytes) and a peer whose queue is full of this node's own messages, or
+  that takes too long to accept a frame, or that is silent for too long, is
+  disconnected, and its socket is released at once.  Configured peers are
+  dialled again with exponential backoff, which also grows while a peer
+  accepts the connection and then hangs up.
 * One connection per node key.  When two nodes dial each other at the same
-  moment, both keep the connection dialled by the lower key.
+  moment, both keep the connection dialled by the lower key.  A second
+  connection dialled from the same end replaces the first.  Both need the
+  node key: nobody without it can replace or close a validator's connection
+  (other than by cutting the wire).
+* Before a connection has authenticated it costs one handshake slot for at
+  most the handshake time limit; 69 + 116 bytes of it are read, and whatever
+  else it sends waits in the stream's buffer, which asyncio bounds (a few
+  hundred KiB at most).  One remote address gets ``max_peers`` slots, all
+  addresses together ``HANDSHAKE_ADDRESSES`` times that.
+
+Not provided
+------------
+* Peer discovery: a node talks to the validators of the genesis document and
+  the peers of its configuration, and dials only the latter.
+* A rate limit or a penalty per validator.  A validator can keep every node
+  busy verifying and passing on what it signs (votes for any round, several
+  proposals in a round it proposes), can ask for blocks as fast as it reads
+  the answers, and can connect again at once after being disconnected.  What
+  it cannot do is grow a queue without bound, fail the node, or cost another
+  peer its connection.
+* Protection of traffic patterns: message sizes, timing and who talks to
+  whom are visible on the wire.
+* Protection against someone with many addresses filling every handshake
+  slot, or against anyone who can cut or stall the connections themselves.
 """
 
 from __future__ import annotations
@@ -77,6 +112,9 @@ PENDING = "pending"  # a consensus message that was verified and passed on, but 
 
 IDLE_STATUS_INTERVALS = 4  # a peer silent for this many status intervals is dropped
 QUEUE_FRAMES_OF_BYTES = 4  # a peer's send queue holds at most this many maximal frames of bytes
+# Unfinished inbound handshakes: one remote address gets at most ``max_peers`` of them, all
+# addresses together this many times that.
+HANDSHAKE_ADDRESSES = 4
 
 _TAG_MESSAGE = "medivote/node/p2p/message"
 _LOG = logging.getLogger(__name__)
@@ -223,6 +261,7 @@ class P2P:
         self._peers: dict[bytes, _Peer] = {}
         self._seen: dict[bytes, str] = {}  # frame hash -> DONE or PENDING, oldest first
         self._handshakes = 0
+        self._handshakes_from: dict[str, int] = {}  # remote address -> its unfinished inbound handshakes
         self._server: Optional[asyncio.base_events.Server] = None
         self._tasks: list[asyncio.Task[None]] = []
         self._sync_wake = asyncio.Event()
@@ -302,11 +341,31 @@ class P2P:
 
     # -- connections ----------------------------------------------------------------------
 
+    @staticmethod
+    def _remote_address(writer: asyncio.StreamWriter) -> str:
+        try:
+            peername = writer.get_extra_info("peername")
+        except Exception:  # noqa: BLE001 - a transport that cannot say
+            return ""
+        if isinstance(peername, (tuple, list)) and peername and isinstance(peername[0], str):
+            return peername[0]
+        return ""
+
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._stopped or self._handshakes >= self._config.limits.max_peers:
+        # Nothing is known about the other end yet but its address.  With one limit for everybody,
+        # whoever kept ``max_peers`` silent connections open had every validator turned away at
+        # the door; so the limit is per address, with a larger one for all addresses together.
+        per_address = self._config.limits.max_peers
+        source = self._remote_address(writer)
+        if (
+            self._stopped
+            or self._handshakes >= HANDSHAKE_ADDRESSES * per_address
+            or self._handshakes_from.get(source, 0) >= per_address
+        ):
             writer.close()
             return
         self._handshakes += 1
+        self._handshakes_from[source] = self._handshakes_from.get(source, 0) + 1
         try:
             channel = await open_channel(
                 reader,
@@ -325,6 +384,11 @@ class P2P:
             return
         finally:
             self._handshakes -= 1
+            left = self._handshakes_from.get(source, 1) - 1
+            if left > 0:
+                self._handshakes_from[source] = left
+            else:
+                self._handshakes_from.pop(source, None)
         self._register(channel)
 
     async def _dial(self, target: PeerConfig) -> bool:
@@ -355,9 +419,14 @@ class P2P:
         low, high = self._config.timeouts.reconnect_min_ms, self._config.timeouts.reconnect_max_ms
         delay = low
         while not self._stopped:
-            if target.key in self._peers or await self._dial(target):
+            if target.key in self._peers:
                 delay = low
             else:
+                # The delay grows after every dial, also one that seemed to succeed: this side's
+                # handshake is complete before the other side has accepted it, so a peer that
+                # turns this node away (or accepts and hangs up) looks like a success here.  A
+                # connection that is still there at the next turn sets the delay back.
+                await self._dial(target)
                 delay = min(high, delay * 2)
             await asyncio.sleep((delay + secrets.randbelow(delay // 4 + 1)) / 1000)
 
@@ -430,6 +499,25 @@ class P2P:
         for peer in list(self._peers.values()):
             if peer is not skip:
                 self._send(peer, frame)
+
+    def _relay(self, frame: bytes, *, skip: _Peer) -> None:
+        """Pass on to every other peer a frame that ``skip`` sent.  Never costs a peer its connection.
+
+        How much is passed on is decided by whoever sent it, not by this node.  If that could
+        fill a peer's queue, one validator sending valid messages quickly would make this node
+        disconnect the others.  So what is passed on takes at most half of a peer's queue
+        (frames and bytes) and is left out for a peer that has no room: the rest of the queue
+        is for this node's own messages, and consensus messages are sent again periodically.
+        """
+        for peer in list(self._peers.values()):
+            if peer is skip or peer.closed:
+                continue
+            if peer.queue.qsize() >= max(1, peer.queue.maxsize // 2):
+                continue
+            if peer.queued_bytes + len(frame) > (QUEUE_FRAMES_OF_BYTES // 2) * self._max_frame:
+                continue
+            peer.queue.put_nowait(frame)
+            peer.queued_bytes += len(frame)
 
     async def _write_loop(self, peer: _Peer) -> None:
         timeout = self._config.timeouts.block_request_ms / 1000
@@ -525,21 +613,29 @@ class P2P:
                 if not self._authentic(content):
                     # An honest node passes on only what it has verified, so whoever sent this is not one.
                     raise P2PError("a consensus message that no validator signed, or not the round's proposer")
-                self._send_all(frame, skip=peer)
+                self._relay(frame, skip=peer)
             # (PENDING: verified and passed on when these bytes first came, but the core could not
             # keep the message then.  It is offered to the core again, and not passed on again.)
             delivered = self._call_driver(lambda: self._driver.on_message(content))
             self._mark_seen(digest, PENDING if delivered and not self._kept(content) else DONE)
         elif kind == TX:
-            self._mark_seen(digest)
+            pool = self._driver.mempool
+            queued_before = content.tx_id in pool
             try:
                 self._driver.submit_tx(content)
             except ValidationError:
-                return  # invalid here and now, or no room: not passed on
+                # Invalid here and now, or no room: not passed on, and *not* remembered.  What is
+                # refused now may be valid after the next block; the driver, which forgets its
+                # refusals with every block, refuses the same bytes again at the cost of a lookup.
+                return
             except MediVoteError as exc:
                 self._on_fatal(exc)
                 return
-            self._send_all(frame, skip=peer)
+            self._mark_seen(digest)
+            if not queued_before and content.tx_id in pool:
+                # Only what the mempool newly took.  ``submit_tx`` also returns quietly for what is
+                # queued already (the same statement under another signature, for one).
+                self._relay(frame, skip=peer)
         elif kind == STATUS:
             peer.height = content
             if content > self._driver.height:

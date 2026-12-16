@@ -112,6 +112,7 @@ was not restored is current and needs no marker.
 
 from __future__ import annotations
 
+import collections
 import errno
 import os
 import stat
@@ -397,6 +398,75 @@ class _Lock:
 
 _LOCKS: dict[tuple[int, int], _Lock] = {}
 _LOCKS_MUTEX = threading.Lock()
+_INSIDE: set[int] = set()  # the threads entering, inside or leaving the table's critical section
+_DEFERRED: "collections.deque[_Lock]" = collections.deque()  # releases that could not run at once
+
+
+class _Table:
+    """The critical section around :data:`_LOCKS`.
+
+    The garbage collector can run between any two instructions, and a guard that was
+    never closed is released by its finalizer.  If that happens on a thread that is
+    already inside this section, taking the (non-reentrant) mutex again would block the
+    thread on itself for ever, and letting the release run in the middle of another
+    change to the table would be worse.  So :func:`_release` never enters the section on
+    a thread that is in it (or on its way in or out): it queues the lock in
+    :data:`_DEFERRED`, and the section drops what is queued when it starts and again
+    before it ends.
+    """
+
+    def __enter__(self) -> None:
+        _INSIDE.add(threading.get_ident())  # before the mutex: a finalizer may run in between
+        _LOCKS_MUTEX.acquire()
+        _drop_deferred()
+
+    def __exit__(self, *exc_info: object) -> None:
+        try:
+            _drop_deferred()
+        finally:
+            _LOCKS_MUTEX.release()
+            _INSIDE.discard(threading.get_ident())
+
+
+def _drop(lock: _Lock) -> None:
+    """Give up one reference to ``lock``; the last one closes the file.  Inside the section only."""
+    lock.refs -= 1
+    if lock.refs > 0:
+        return
+    if _LOCKS.get(lock.key) is lock:
+        del _LOCKS[lock.key]
+    try:
+        os.close(lock.fd)  # inside the section: nobody sees the table without the lock still held
+    except OSError:
+        pass
+
+
+def _drop_deferred() -> None:
+    while True:
+        try:
+            lock = _DEFERRED.popleft()
+        except IndexError:
+            return
+        _drop(lock)
+
+
+def _settle() -> None:
+    """Run releases that were queued just as a section was ending."""
+    while _DEFERRED and threading.get_ident() not in _INSIDE:
+        with _Table():
+            pass
+
+
+def _after_fork_in_child() -> None:
+    # The mutex may have been held by a thread that does not exist in the child.
+    global _LOCKS_MUTEX
+    _LOCKS_MUTEX = threading.Lock()
+    _INSIDE.clear()
+    _DEFERRED.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _acquire(lock_path: str) -> _Lock:
@@ -409,7 +479,7 @@ def _acquire(lock_path: str) -> _Lock:
         if not stat.S_ISREG(info.st_mode):
             raise StorageError("the sign guard lock file is not a regular file")
         key = (info.st_dev, info.st_ino)
-        with _LOCKS_MUTEX:
+        with _Table():
             held = _LOCKS.get(key)
             if held is not None and held.pid == os.getpid():
                 held.refs += 1
@@ -431,19 +501,18 @@ def _acquire(lock_path: str) -> _Lock:
     except OSError as exc:
         os.close(fd)
         raise StorageError("the sign guard lock file cannot be used") from exc
+    finally:
+        _settle()
 
 
 def _release(lock: _Lock) -> None:
-    with _LOCKS_MUTEX:
-        lock.refs -= 1
-        if lock.refs > 0:
-            return
-        if _LOCKS.get(lock.key) is lock:
-            del _LOCKS[lock.key]
-    try:
-        os.close(lock.fd)
-    except OSError:
-        pass
+    if threading.get_ident() in _INSIDE:
+        # Reached from a finalizer that ran inside the section on this very thread.
+        _DEFERRED.append(lock)
+        return
+    with _Table():
+        _drop(lock)
+    _settle()
 
 
 # -- the guard -------------------------------------------------------------------

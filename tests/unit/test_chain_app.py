@@ -903,3 +903,248 @@ def test_many_blocks_are_remembered_only_up_to_a_bound(toy):
     assert len(app._executed) <= 8
     app.apply_block(blocks[0])  # long forgotten: executed again, with the same result
     assert app.height == 1 and app.state_root == blocks[0].header.state_root
+
+
+# ==================================================================================
+# the work limit of a block
+# ==================================================================================
+
+HEAVY = 40  # what one "heavy" transaction costs below
+# Toy(n=1).genesis as the code before the work limit encoded and hashed it
+PINNED_GENESIS_SHA256 = "b0cbb1020f8b27a36375c9edf86f1e7c5eb4505a1411f59d87ec589b176b8d4b"
+PINNED_GENESIS_HASH = "929179443bd5546435e5dea74913c4fb06054d458ef010d20a925297e342a77f"
+
+
+def work_toy(limit=None, per_block=100):
+    params = dataclasses.replace(SMALL, max_block_cost=limit, max_txs_per_block=per_block)
+    return Toy(params=params)
+
+
+def heavy(state, ctx):
+    """A transaction whose check is expensive: here it only counts how often it ran."""
+    state.set("heavy/" + str(ctx.tx.payload["n"]), True)
+    RAN.append(ctx.tx.payload["n"])
+
+
+RAN = []
+
+
+def heavy_cost(tx):
+    return tx.payload.get("cost", HEAVY)
+
+
+def work_app(toy, cost=heavy_cost):
+    app = toy.app()
+    app.register("heavy", heavy, signed=False, cost=cost)
+    return app
+
+
+def heavy_tx(toy, n, **payload):
+    return unsigned_tx(toy.chain_id, "heavy", {"n": n, **payload})
+
+
+def test_an_undeclared_cost_is_one_and_the_limit_defaults_to_the_transaction_count():
+    toy = work_toy()
+    app = work_app(toy)
+    assert toy.genesis.params.max_block_cost is None
+    assert app.max_block_cost == toy.genesis.params.block_cost_limit == 100
+    assert app.tx_cost(toy.bump("c", 1)) == 1 and app.tx_cost(toy.kv("k", 1, 0)) == 1
+    assert app.tx_cost(heavy_tx(toy, 0)) == HEAVY and app.tx_cost(heavy_tx(toy, 0, cost=7)) == 7
+    assert app.block_cost([toy.bump("c", 1), heavy_tx(toy, 0), heavy_tx(toy, 1, cost=2)]) == HEAVY + 3
+    assert work_app(work_toy(limit=250)).max_block_cost == 250
+    fixed = toy.app()
+    fixed.register("heavy", heavy, signed=False, cost=9)
+    assert fixed.tx_cost(heavy_tx(toy, 0, cost=1000)) == 9
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "3", None, 10**9 + 1])
+def test_a_registered_cost_is_a_positive_integer_or_a_function(bad):
+    app = work_toy().app()
+    with pytest.raises(ValidationError, match="cost"):
+        app.register("heavy", heavy, signed=False, cost=bad)
+    assert "heavy" not in app.tx_types
+
+
+def test_the_cost_of_a_transaction_without_a_handler_is_not_known():
+    toy = work_toy()
+    with pytest.raises(ValidationError, match="unknown transaction type"):
+        toy.app().tx_cost(heavy_tx(toy, 0))
+    with pytest.raises(ValidationError):
+        toy.app().tx_cost(b"not a transaction")
+
+
+def test_build_block_stops_at_the_work_limit_and_lets_cheaper_transactions_past():
+    toy = work_toy(limit=100)
+    app = work_app(toy)
+    RAN.clear()
+    candidates = [heavy_tx(toy, n) for n in range(4)] + [toy.bump("c", 1), heavy_tx(toy, 9, cost=19), toy.bump("c", 2)]
+    rejected = []
+    block = toy.build(app, candidates, rejected=rejected)
+    # 40 + 40, then two that do not fit any more (and are not even run), 1, 19, and nothing is left
+    assert [tx.payload.get("n") for tx in block.txs] == [0, 1, 1, 9]
+    assert app.block_cost(block.txs) == 100 and RAN == [0, 1, 9]
+    assert rejected == []  # what did not fit is not invalid: it may go into a later block
+    app.apply_block(block)
+    later = toy.build(app, candidates, prev=(block, toy.commit_for(block)))
+    assert [tx.payload.get("n") for tx in later.txs] == [2, 3, 2]
+
+
+def test_a_transaction_that_costs_more_than_a_whole_block_is_refused_everywhere():
+    toy = work_toy(limit=100)
+    app = work_app(toy)
+    RAN.clear()
+    whale = heavy_tx(toy, 0, cost=101)
+    with pytest.raises(ValidationError, match="more than a whole block"):
+        app.check_tx(whale)
+    assert RAN == []  # refused before its handler ran
+    app.check_tx(heavy_tx(toy, 0, cost=100))  # exactly a block's worth is allowed
+    rejected = []
+    block = toy.build(app, [whale, toy.bump("c", 1)], rejected=rejected)
+    assert rejected == [whale] and len(block.txs) == 1
+
+
+class Generous(ChainApp):
+    """A proposer that does not care about the work limit."""
+
+    max_block_cost = 1000
+
+
+def generous_app(toy):
+    app = Generous(toy.genesis)
+    app.register("kv_set", kv_set, signed=True)
+    app.register("counter_bump", counter_bump, signed=False)
+    app.register("heavy", heavy, signed=False, cost=heavy_cost)
+    app.on_end_block(end_block)
+    return app
+
+
+def test_a_block_over_the_work_limit_is_refused_before_anything_is_executed():
+    toy = work_toy(limit=100)
+    app = work_app(toy)
+    txs = [heavy_tx(toy, n) for n in range(3)]  # 120
+    block = toy.build(generous_app(toy), txs)  # valid in every other respect
+    assert len(block.txs) == 3
+    RAN.clear()
+    for refuse in (
+        lambda: app.validate_block(block, prev_hash=toy.genesis.hash()),
+        lambda: app.validate_proposal(
+            block, prev_hash=toy.genesis.hash(), now_ms=block.header.time_ms, round_=0, valid_round=-1
+        ),
+        lambda: app.apply_block(block),
+    ):
+        with pytest.raises(ChainError, match="max_block_cost allows .100.: its first 3 transactions cost 120"):
+            refuse()
+    assert RAN == [] and app.height == 0  # no handler ran: refusing it cost nothing
+    # exactly the limit is a block every node takes
+    fine = toy.build(generous_app(toy), txs[:2] + [heavy_tx(toy, 5, cost=20)])
+    assert app.block_cost(fine.txs) == 100
+    app.apply_block(fine)
+    assert app.height == 1 and sorted(set(RAN)) == [0, 1, 5]
+
+
+@pytest.mark.parametrize("result", [0, -5, True, 2.0, "7", None])
+def test_a_cost_function_that_returns_nonsense_makes_the_transaction_invalid(result):
+    toy = work_toy(limit=100)
+    app = work_app(toy, cost=lambda tx: result)
+    tx = heavy_tx(toy, 0)
+    with pytest.raises(ValidationError, match="cost could not be worked out"):
+        app.tx_cost(tx)
+    with pytest.raises(ValidationError, match="cost could not be worked out"):
+        app.check_tx(tx)
+    rejected = []
+    assert toy.build(app, [tx], rejected=rejected).txs == () and rejected == [tx]
+
+
+def test_a_cost_function_that_raises_makes_the_transaction_and_its_block_invalid():
+    toy = work_toy(limit=100)
+
+    def broken(tx):
+        if tx.payload["n"] == 13:
+            raise KeyError("no such ring")
+        return 1
+
+    app = work_app(toy, cost=broken)
+    with pytest.raises(ValidationError, match="KeyError"):
+        app.check_tx(heavy_tx(toy, 13))
+    block = toy.build(work_app(toy, cost=1), [heavy_tx(toy, 13)])
+    assert len(block.txs) == 1
+    with pytest.raises(ChainError, match="transaction 0 is invalid"):
+        app.validate_block(block, prev_hash=toy.genesis.hash())
+
+
+def test_the_work_limit_is_part_of_the_genesis_document_only_when_it_is_set():
+    plain = Toy(params=SMALL)
+    assert "max_block_cost" not in plain.genesis.params.to_obj()
+    assert b"max_block_cost" not in plain.genesis.encode()
+    # a document written before the field existed: the same bytes, the same hash, the same object
+    old_keys = {"block_interval_ms", "max_block_bytes", "max_clock_drift_ms", "max_tx_bytes", "max_txs_per_block"}
+    assert set(plain.genesis.to_obj()["params"]) == old_keys
+    again = Genesis.decode(plain.genesis.encode())
+    assert again == plain.genesis and again.hash() == plain.genesis.hash()
+    assert again.params.max_block_cost is None and again.params.block_cost_limit == SMALL.max_txs_per_block
+
+    limited = work_toy(limit=250)
+    assert limited.genesis.params.to_obj()["max_block_cost"] == 250
+    assert limited.genesis.hash() != plain.genesis.hash()  # every validator must agree on it
+    decoded = Genesis.decode(limited.genesis.encode())
+    assert decoded == limited.genesis and decoded.params.block_cost_limit == 250
+    assert ChainParams.from_obj(limited.genesis.params.to_obj()) == limited.genesis.params
+    # naming the default is another document than leaving it out, with the same limit
+    named = work_toy(limit=100)
+    assert named.genesis.hash() != plain.genesis.hash() and named.genesis.params.block_cost_limit == 100
+
+
+def test_the_hash_of_a_genesis_document_without_the_field_did_not_change():
+    """Pinned: these bytes and this hash are what the code before the work limit produced."""
+    toy = Toy(n=1)
+    assert hashlib.sha256(toy.genesis.encode()).hexdigest() == PINNED_GENESIS_SHA256
+    assert toy.genesis.hash().hex() == PINNED_GENESIS_HASH
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "100", 10**9 + 1])
+def test_a_work_limit_in_the_genesis_document_is_a_positive_integer(bad):
+    with pytest.raises(ChainError, match="max_block_cost"):
+        dataclasses.replace(SMALL, max_block_cost=bad)
+    obj = dict(SMALL.to_obj(), max_block_cost=bad)
+    with pytest.raises(ChainError):
+        ChainParams.from_obj(obj)
+
+
+def test_a_null_work_limit_or_an_unknown_parameter_is_not_a_genesis_document():
+    with pytest.raises(ChainError, match="never null"):
+        ChainParams.from_obj(dict(SMALL.to_obj(), max_block_cost=None))
+    with pytest.raises(ChainError, match="malformed chain parameters"):
+        ChainParams.from_obj(dict(SMALL.to_obj(), max_block_work=5))
+    incomplete = SMALL.to_obj()
+    del incomplete["max_tx_bytes"]
+    with pytest.raises(ChainError, match="malformed chain parameters"):
+        ChainParams.from_obj(dict(incomplete, max_block_cost=5))
+    obj = Toy(params=SMALL).genesis.to_obj()
+    obj["params"]["max_block_cost"] = None
+    with pytest.raises(ChainError):
+        Genesis.from_obj(obj)
+
+
+def test_building_stops_when_refused_candidates_have_cost_a_block_of_work():
+    """A mempool full of transactions that went stale must not keep a proposer busy for ever."""
+    toy = work_toy(limit=100)
+    app = toy.app()
+    tried = []
+
+    def picky(state, ctx):
+        tried.append(ctx.tx.payload["n"])
+        if ctx.tx.payload["n"] < 50:
+            raise ValidationError("stale")
+        state.set("ok/" + str(ctx.tx.payload["n"]), True)
+
+    app.register("heavy", picky, signed=False, cost=heavy_cost)
+    stale = [heavy_tx(toy, n) for n in range(10)]  # 40 each, all refused by the handler
+    good = [heavy_tx(toy, 50), heavy_tx(toy, 51)]
+    rejected = []
+    block = toy.build(app, stale[:1] + good[:1] + stale[1:] + good[1:], rejected=rejected)
+    # 40 wasted, 40 used, then 80 and 120 wasted: a block's worth, and nothing more is tried
+    assert tried == [0, 50, 1, 2] and rejected == stale[:3]
+    assert list(block.txs) == good[:1]
+    # without refusals the same candidates fill the block
+    tried.clear()
+    assert list(toy.build(app, good, rejected=rejected).txs) == good and tried == [50, 51]

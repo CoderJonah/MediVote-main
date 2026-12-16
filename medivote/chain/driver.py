@@ -76,7 +76,8 @@ one, is ignored.  The application is also told what the last
 refuses a replayed transaction exactly as a node that executed those blocks
 does.  The sign guard file in ``guard_dir`` makes a restarted
 validator unable to sign a second, different message for a slot it already
-signed.
+signed; "A sign guard that knows less" below says what happens when that
+file is gone or older than the validator.
 
 **The write-ahead log.**  A validator with a ``guard_dir`` also runs consensus
 over a write-ahead log (``consensus/wal.py``) kept in that directory, one file
@@ -111,6 +112,73 @@ never decide that height again.
   validator key, or with a key that is not in the validator set, or without a
   ``guard_dir``, has none.
 
+**A sign guard that knows less than the validator signed.**  The guard file
+is what stops a second signature in a slot, and it can be lost, or put back
+from a copy that is older than the validator.  Before the constructor gives
+the key to a consensus core it therefore
+
+1. raises the guard to the last signature in the write-ahead log of the
+   height it is about to work on (``wal.reconcile_sign_guard``; the same is
+   done for the log of every later height before its core gets the key): a
+   guard that was lost while the log survived gets its record back exactly,
+   and a guard and a log that hold different signatures for one slot raise
+   ``StorageError``;
+2. tells the guard the height of the block store
+   (``SignGuard.note_chain_height``).  A guard with no record in a node that
+   has blocks has lost its record (or the validator never signed; the two look
+   alike), and the validator may have signed at the next height, so it signs
+   nothing there.
+
+``signing_blocked`` is ``None`` while the guard lets the validator sign at the
+height being decided, and otherwise says in one sentence why it does not.
+The states in which it does not, all of them logged as errors:
+
+* **The guard directory was lost and the blocks were not.**  The node follows
+  the chain for one height (store height + 1) without signing and signs again
+  from the height after it, once the other validators have finalised a block
+  without it.  A chain whose only validator this is cannot do that and stops:
+  see the way out below.
+* **The data directory was restored from a backup**
+  (``medivote.backup.chain.restore_node`` leaves a restore marker).  The node
+  follows the chain and signs **nothing**, at any height, until the operator
+  has called ``medivote.backup.chain.allow_signing_after_restore(data_dir,
+  signed_through)`` with the height the *network* has reached plus one, and
+  has built a new driver (markers are read when the guard is opened).  After
+  that it signs nothing at ``signed_through`` or below and signs from the
+  height above it.
+* **The guard file is an old copy.**  If one of the newest
+  ``STALE_GUARD_COMMITS_READ`` commits in the block store carries this
+  validator's signature for a height above the guard's record, the record
+  was put back from a copy (a guard only moves forward).  The validator may
+  have signed at the next height and sits it out, as with a lost guard.
+  This is noticed only while such a commit is among the newest ones and no
+  restore marker speaks; a guard and a block store that went back together
+  look consistent, and only the marker protects them.
+* A height that is ruled out is followed by a core that has no key and no
+  log; the log of that height, if one was restored with the directory, is not
+  read and is removed when the height has passed.
+
+The operator's way out of all of them is the restore marker (documented in
+``consensus/signguard.py``): ``allow_signing_after_restore`` for a restored
+directory, or ``signguard.write_restore_marker(guard_dir,
+RestoreMarker(restored_height, signed_through))`` for a guard directory that
+was lost by itself.  ``signed_through`` is the operator's word that the
+validator signed nothing above that height; it replaces rule 2, and the
+validator signs from ``signed_through + 1``.  (For a lone validator that must
+sign at the very next height that means ``signed_through`` = the height of
+its block store, with a ``restored_height`` below it: the operator vouches
+that the height it was working on was not signed.)  A new driver must be
+built afterwards.  Nothing in this module writes or removes a marker.
+
+What cannot be noticed here: a guard directory that is lost while the block
+store is *empty* (nothing says that the validator ever ran), and a block store
+that was rolled back together with the guard.  Write the marker before such a
+validator is started.  One case of it is noticed: write-ahead logs of this
+validator in a guard directory that has neither its guard file nor its lock
+file, over a block store that is empty or ends more than two heights below
+the newest log, raise ``StorageError`` from the constructor unless the log of
+the next height gives the guard its record back.
+
 **The mempool.**  ``submit_tx`` knows a transaction by its ``content_id``: a
 statement that is queued, or was recently committed, is not taken again under
 another signature.  (The pool's memory of committed transactions is hygiene;
@@ -122,7 +190,12 @@ no signature check.  After every block the
 pool is told (``Mempool.block_committed``: transactions that waited too long
 are dropped) and up to ``revalidate_per_block`` pending transactions, least
 recently checked first, are validated again against the new state; the ones
-that fail are removed.  ``stale_dropped`` counts both.
+that fail are removed.  ``stale_dropped`` counts both.  Validating again is
+bounded by work as well as by number: after the first transaction it stops
+before the ones checked cost more than a quarter of the block work limit
+(``ChainApp.max_block_cost``), or sixteen ballots with large rings would hold
+the node up for seconds after every block.  A proposer takes its candidates
+within the same limit (``Mempool.take`` with ``ChainApp.tx_cost``).
 
 **Misbehaviour.**  ``evidence`` (two votes in one slot) and
 ``proposal_evidence`` (two proposals for one round) are proofs anybody can
@@ -180,9 +253,12 @@ from .consensus import (
     Timeout,
     TimeoutConfig,
     Vote,
+    SignRecord,
     WriteAheadLog,
     verify_proposal,
 )
+from .consensus.signguard import LOCK_SUFFIX
+from .consensus.wal import reconcile_sign_guard
 from .genesis import Genesis, read_file_bounded, write_file_atomic
 from .mempool import Mempool, MempoolFull
 from .state import MAX_SNAPSHOT_BYTES, State
@@ -193,6 +269,8 @@ NEW_HEIGHT = "new_height"
 DEFAULT_SNAPSHOTS_KEPT = 2
 MAX_EVIDENCE_KEPT = 1000  # of each kind, from past heights
 DEFAULT_REVALIDATE_PER_BLOCK = 16
+STALE_GUARD_COMMITS_READ = 16  # newest commits searched for this validator's own signature at start
+RECHECK_SHARE_OF_BLOCK_COST = 4  # re-validation after a block may cost a quarter of a block's work limit
 
 _LOG = logging.getLogger(__name__)
 _SNAPSHOT_RE = re.compile(r"state-([0-9]{12})\.snap")
@@ -234,6 +312,7 @@ class ChainDriver:
         snapshots_kept: int = DEFAULT_SNAPSHOTS_KEPT,
         use_wal: bool = True,
         revalidate_per_block: int = DEFAULT_REVALIDATE_PER_BLOCK,
+        check_budget: Optional[int] = None,
     ) -> None:
         """Restore the application from ``store`` (and ``snapshot_dir``) and get ready for the next height.
 
@@ -246,7 +325,10 @@ class ChainDriver:
         already hold the state of a stored block).  A snapshot is written
         every ``snapshot_every`` heights and the newest ``snapshots_kept``
         are kept.  After every block up to ``revalidate_per_block`` pending
-        transactions are validated again (0: none).
+        transactions are validated again (0: none).  ``check_budget`` is the
+        most work ``submit_tx`` may spend on validating transactions between
+        two blocks, in the units of the block work limit (``None``: no
+        bound; see ``submit_tx``).
 
         Raises ``StorageError`` if the guard directory, the sign guard or the
         write-ahead log of the current height cannot be used.  Retires an
@@ -274,6 +356,10 @@ class ChainDriver:
             raise ChainError("use_wal must be True or False")
         if isinstance(revalidate_per_block, bool) or not isinstance(revalidate_per_block, int) or revalidate_per_block < 0:
             raise ChainError("revalidate_per_block must be a non-negative integer")
+        if check_budget is not None and (
+            isinstance(check_budget, bool) or not isinstance(check_budget, int) or check_budget < 1
+        ):
+            raise ChainError("check_budget must be a positive integer or None")
 
         self._genesis = genesis
         self._store = store
@@ -286,6 +372,8 @@ class ChainDriver:
         self._snapshot_every = snapshot_every
         self._snapshots_kept = snapshots_kept
         self._revalidate_per_block = revalidate_per_block
+        self._check_budget = check_budget
+        self._check_spent = 0  # what submit_tx has validated since the rejections were last forgotten
         self._halted: Optional[str] = None
         self._evidence: list[DuplicateVoteEvidence] = []
         self._proposal_evidence: list[DuplicateProposalEvidence] = []
@@ -295,10 +383,17 @@ class ChainDriver:
         self._wals: dict[int, WriteAheadLog] = {}  # height -> its open log
         self._wal_errors: dict[int, str] = {}  # height -> why this node does not sign at it
         self._slot: Optional[tuple[str, bytes]] = None  # our entry in _LIVE
+        # Write-ahead logs of this validator lay in a guard directory that held no sign guard.
+        self._orphan_logs: tuple[int, ...] = ()
+        self._refusals_logged: set[int] = set()  # heights whose "not signing" was reported
+        # (height of the guard's record, a later block this validator signed, the height through
+        # which it therefore does not sign): the guard file is older than the validator
+        self._stale_guard: Optional[tuple[int, int, int]] = None
         self._rejects_from: Optional[int] = None  # the time of the first rejection the pool remembers
         # (height, round, block hash) -> the valid_round of the first proposal for them that
         # the round's proposer signed; see _note_proposal
         self._proposal_rounds: dict[tuple[int, int, bytes], int] = {}
+        self._proposal_notes_by: dict[bytes, int] = {}  # proposer -> how many of those notes are its own
 
         #: Height of the snapshot the state was restored from (0: none was used).
         self.restored_from = 0
@@ -333,7 +428,11 @@ class ChainDriver:
         # Only now, with everything else in order, take the key over from an earlier driver.
         if key is not None and guard_directory is not None:
             # (read the guard first: if it is damaged, nothing has been taken from anybody yet)
-            guard = SignGuard(os.path.join(guard_directory, f"signguard-{key.public_key.hex()}.json"))
+            guard_path = os.path.join(guard_directory, f"signguard-{key.public_key.hex()}.json")
+            # What lay here before this driver created anything (opening a guard creates its lock file).
+            if not os.path.lexists(guard_path) and not os.path.lexists(guard_path + LOCK_SUFFIX):
+                self._orphan_logs = self._log_heights(guard_directory, key.public_key)
+            guard = SignGuard(guard_path)
             self._slot = (os.path.realpath(guard_directory), key.public_key)
             self._retire_predecessor()
             self._guard = guard
@@ -341,7 +440,7 @@ class ChainDriver:
                 self._wal_dir = guard_directory
                 self._remove_wals(self._store.height)
         try:
-            self._core = self._new_core(self._store.height + 1, strict=True)
+            self._core = self._new_core(self._store.height + 1, strict=True, tell_guard=True)
         except BaseException:
             self._release()
             raise
@@ -415,6 +514,89 @@ class ChainDriver:
                     "this validator does not sign again before the next height"
                 )
                 _LOG.error("%s", self._wal_errors[core.height])
+
+    # -- a sign guard that may know less than the validator signed ---------------------
+
+    @staticmethod
+    def _log_heights(directory: str, public_key: bytes) -> tuple[int, ...]:
+        """The heights of the write-ahead logs of ``public_key`` in ``directory``, lowest first."""
+        mine = public_key.hex()
+        try:
+            names = os.listdir(directory)
+        except OSError as exc:
+            raise StorageError(f"could not list {directory}: {exc}") from exc
+        matches = (_WAL_RE.fullmatch(name) for name in names)
+        return tuple(sorted(int(m.group(2)) for m in matches if m and m.group(1) == mine))
+
+    def _tell_guard(self) -> None:
+        """Tell the sign guard how far the block store has got (module docstring, "A sign guard
+        that knows less").  Called once, after the guard was brought up to the log of the next
+        height and before anything can be signed.  Raises ``StorageError``."""
+        guard, height = self._guard, self._store.height
+        if guard.path is None:
+            return
+        logs = self._orphan_logs
+        told = guard.blocked_by_restore or guard.restore_floor is not None  # the operator has spoken
+        if logs and guard.last is None and not told and (height == 0 or logs[-1] > height + 2):
+            # The guard's own files are gone and its logs are not, and nothing bounds what this
+            # validator signed: an empty block store, or one that ends below its own logs.
+            # Opening the guard created a lock file; without it the directory is as it was found,
+            # so that the next start sees the same thing and not a guard that never signed.
+            guard.close()
+            try:
+                os.unlink(guard.path + LOCK_SUFFIX)
+            except OSError:
+                pass
+            raise StorageError(
+                f"write-ahead logs of this validator up to height {logs[-1]} are in "
+                f"{os.path.dirname(guard.path)} without its sign guard, and the block store ends at "
+                f"height {height}: put the sign guard file back, or write a restore marker that says "
+                "through which height the validator may have signed, or remove the logs if this "
+                "validator has never signed on this chain"
+            )
+        guard.note_chain_height(height, log_exists=bool(logs))
+        # A record that is older than a block this validator signed: the file was put back from
+        # an old copy (without a restore marker, or the operator would have spoken).
+        last, me = guard.last, None if self._key is None else self._key.public_key
+        if last is not None and me is not None and not told:
+            for at in range(height, max(last.height, height - STALE_GUARD_COMMITS_READ), -1):
+                if any(sig.validator == me for sig in self._store.get_commit(at).signatures):
+                    self._stale_guard = (last.height, at, height + 1)
+                    break
+
+    def _refusal(self, height: int) -> Optional[str]:
+        """Why the sign guard allows no signature at all at ``height``, in one sentence; ``None`` if it may."""
+        guard = self._guard
+        if self._key is None or guard.path is None or self._key.public_key not in self._genesis.validators:
+            return None
+        if guard.blocked_by_restore:
+            return (
+                "this validator was restored from a backup and signs nothing until the operator has "
+                "said through which height it may have signed "
+                "(medivote.backup.chain.allow_signing_after_restore) and the node was restarted"
+            )
+        floor = guard.restore_floor
+        if floor is not None and height <= floor:
+            return (
+                f"this validator was restored from a backup and may have signed through height {floor}: "
+                f"it follows the chain without signing and signs again from height {floor + 1}"
+            )
+        if self._stale_guard is not None and height <= self._stale_guard[2]:
+            recorded, signed, floor = self._stale_guard
+            return (
+                f"the sign guard record of this validator is for height {recorded} but its signature is "
+                f"in the commit of block {signed}, so the guard file is an old copy and it may already "
+                f"have signed at height {floor}: it follows the chain without signing and signs again "
+                f"from height {floor + 1}"
+            )
+        floor = guard.missing_record_floor
+        if floor is not None and height <= floor:
+            return (
+                f"the sign guard record of this validator is missing although the node has blocks, so it "
+                f"may already have signed at height {floor}: it follows the chain without signing and "
+                f"signs again from height {floor + 1}"
+            )
+        return None
 
     # -- restoring the state -----------------------------------------------------
 
@@ -564,6 +746,21 @@ class ChainDriver:
         return self.wal_error is not None
 
     @property
+    def signing_blocked(self) -> Optional[str]:
+        """Why this validator signs nothing at the height being decided although it has a key,
+        in one sentence; ``None`` if its sign guard lets it sign.  (Module docstring, "A sign
+        guard that knows less".  A failed log is reported by ``wal_error`` instead.)"""
+        return self._refusal(self._core.height)
+
+    @property
+    def last_signed(self) -> Optional[SignRecord]:
+        """The last message this validator signed: its ``height``, ``round``, ``step`` and the
+        digest of what was signed.  ``None`` for a node without a key and for a validator that
+        has not signed.  It is the sign guard's record, so it also shows what an earlier run of
+        this validator signed (with a ``guard_dir``), and nothing can be changed through it."""
+        return None if self._key is None else self._guard.last
+
+    @property
     def halted(self) -> Optional[str]:
         """Why the driver stopped, or ``None`` while it is running."""
         return self._halted
@@ -627,7 +824,12 @@ class ChainDriver:
                     prev_hash=prev_hash,
                     proposer=proposer,
                     last_commit=last_commit,
-                    candidates=self._mempool.take(params.max_txs_per_block, params.max_block_bytes),
+                    candidates=self._mempool.take(
+                        params.max_txs_per_block,
+                        params.max_block_bytes,
+                        max_cost=self._app.max_block_cost,
+                        cost=self._app.tx_cost,
+                    ),
                     rejected=rejected,
                 )
             except ChainError as exc:
@@ -684,9 +886,10 @@ class ChainDriver:
         ``validate_value`` is not told, and needs it to judge ``header.proposer``.
         Only a proposal signed by the proposer of its round counts (anybody can
         send one with another ``valid_round``), and the first one for a round
-        and block stays: the consensus core keeps the first one too.  Bounded;
-        beyond the bound ``validate_value`` falls back to the weaker rule.
-        Never raises.
+        and block stays: the consensus core keeps the first one too.  Bounded,
+        in all and for each proposer (an equal share each, so that no
+        validator can use up the room of the others); beyond the bound
+        ``validate_value`` falls back to the weaker rule.  Never raises.
         """
         try:
             if len(self._proposal_rounds) >= _PROPOSAL_NOTES_KEPT:
@@ -694,13 +897,22 @@ class ChainDriver:
             height, round_ = proposal.height, proposal.round
             if isinstance(round_, bool) or not isinstance(round_, int) or round_ < 0:
                 return
-            if proposal.proposer != self._genesis.validators.proposer(height, round_):
+            validators = self._genesis.validators
+            if proposal.proposer != validators.proposer(height, round_):
+                return
+            # Each validator has its own share of the memory.  A proposer can sign any number
+            # of proposals for rounds of its own, far ahead and for blocks nobody will see
+            # again; without shares one validator could fill the memory and make this node
+            # judge everybody else's blocks by the weaker rule.
+            share = max(1, _PROPOSAL_NOTES_KEPT // len(validators))
+            if self._proposal_notes_by.get(proposal.proposer, 0) >= share:
                 return
             value_id = self.value_id(proposal.value)
             if value_id is None or (height, round_, value_id) in self._proposal_rounds:
                 return
             if verify_proposal(proposal, self._genesis.chain_id, value_id, self._genesis.params.max_block_bytes):
                 self._proposal_rounds[(height, round_, value_id)] = proposal.valid_round
+                self._proposal_notes_by[proposal.proposer] = self._proposal_notes_by.get(proposal.proposer, 0) + 1
         except MediVoteError:
             return
 
@@ -719,20 +931,48 @@ class ChainDriver:
             wal=wal,
         )
 
-    def _new_core(self, height: int, *, strict: bool = False) -> ConsensusCore:
+    def _new_core(self, height: int, *, strict: bool = False, tell_guard: bool = False) -> ConsensusCore:
         """The core of ``height``, over its write-ahead log if this node keeps one.
 
-        If the log cannot be used: with ``strict`` the ``StorageError`` is
-        raised (the constructor); otherwise the core is given no key, so the
-        node follows this height without signing, and ``wal_error`` says so.
+        Before the core gets the key, the sign guard is raised to what the log
+        of ``height`` shows as signed (``wal.reconcile_sign_guard``) and, with
+        ``tell_guard`` (the constructor), told how far the block store has got.
+        A height at which the guard then allows nothing at all (``_refusal``)
+        gets a core without the key and without the log: the node follows it.
+
+        If the log cannot be used, or disagrees with the guard: with ``strict``
+        the ``StorageError`` is raised (the constructor); otherwise the core is
+        given no key, so the node follows this height without signing, and
+        ``wal_error`` says so.
         """
         path = self._wal_path(height)
-        if path is None:
-            return self._make_core(height, self._key, None)
         wal: Optional[WriteAheadLog] = None
+        new_log = path is not None and not os.path.lexists(path)
         try:
-            # The log must take any value the core takes: a block of the chain's largest size.
-            wal = WriteAheadLog(path, max_value_bytes=self._genesis.params.max_block_bytes)
+            # A height a restore marker rules out is not signed at whatever its log says: leave the log alone.
+            if path is not None and self._refusal(height) is None:
+                assert self._key is not None
+                chain_id, me = self._genesis.chain_id, self._key.public_key
+                # The log must take any value the core takes: a block of the chain's largest size.
+                wal = WriteAheadLog(path, max_value_bytes=self._genesis.params.max_block_bytes)
+                reconcile_sign_guard(self._guard, wal.begin(chain_id, height, me), chain_id, height, me)
+            if tell_guard:
+                self._tell_guard()
+            refusal = self._refusal(height)
+            if refusal is not None:
+                if wal is not None:
+                    wal.close()
+                    if new_log and path is not None:  # opened only to learn that it is not needed
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                if height not in self._refusals_logged:
+                    self._refusals_logged.add(height)
+                    _LOG.error("not signing at height %d: %s", height, refusal)
+                return self._make_core(height, None, None)
+            if wal is None:
+                return self._make_core(height, self._key, None)
             core = self._make_core(height, self._key, wal)  # replays the log
         except StorageError as exc:
             if wal is not None:
@@ -803,6 +1043,7 @@ class ChainDriver:
         self._remove_wals(height - 1)
         for old in [h for h in self._wal_errors if h <= height]:
             del self._wal_errors[old]
+        self._refusals_logged = {h for h in self._refusals_logged if h > height}
         upcoming, self._next = self._next, None
         if upcoming is not None and upcoming.height == height + 1:
             self._core = upcoming  # it already holds the messages that arrived early
@@ -811,18 +1052,30 @@ class ChainDriver:
         self._decoded.clear()
         for past in [key for key in self._proposal_rounds if key[0] <= height]:
             del self._proposal_rounds[past]
+        self._proposal_notes_by.clear()
+        for at, round_, _ in self._proposal_rounds:
+            proposer = self._genesis.validators.proposer(at, round_)
+            self._proposal_notes_by[proposer] = self._proposal_notes_by.get(proposer, 0) + 1
 
     def _after_block(self, block: Block) -> None:
         """Bring the mempool up to date with a block that was just applied.  Never raises."""
         pool = self._mempool
         try:
             self._rejects_from = None
+            self._check_spent = 0
             self.stale_dropped += len(pool.block_committed(block.txs))
             if self._revalidate_per_block:
                 time_ms = self._next_block_time()
                 stale: list[Tx] = []
+                # Checking again is work like any other: after the first transaction, stop before
+                # it comes to more than a share of what a block may cost (the rest are due next time).
+                budget, spent = self._app.max_block_cost // RECHECK_SHARE_OF_BLOCK_COST, 0
                 for tx in pool.due_for_recheck(self._revalidate_per_block):
                     try:
+                        cost = self._app.tx_cost(tx)
+                        if spent and spent + cost > budget:
+                            break
+                        spent += cost
                         self._app.check_tx(tx, time_ms=time_ms)
                     except ValidationError:
                         stale.append(tx)
@@ -903,6 +1156,16 @@ class ChainDriver:
         validated again; the message then starts with "rejected recently".
         For the very same bytes that costs two dictionary lookups: neither
         the signature nor the handler is looked at.
+
+        Validating is the expensive part, and it happens on the thread that
+        runs consensus: transactions that are new every time (unsigned ones
+        cost their sender nothing) can keep a validator from voting in time.
+        With a ``check_budget`` the driver validates, between two blocks (or
+        within one block interval of its clock, whichever ends first), one
+        transaction and then only as many as cost no more than the budget
+        together (``ChainApp.tx_cost``; a refused one has cost its work
+        too).  Beyond it ``MempoolFull`` is raised without looking at the
+        transaction, which is not remembered as refused.
         """
         if not isinstance(tx, Tx):
             raise ValidationError("not a transaction")
@@ -917,6 +1180,7 @@ class ChainDriver:
         if self._rejects_from is None or not 0 <= now - self._rejects_from < self._genesis.params.block_interval_ms:
             pool.forget_rejects()
             self._rejects_from = now
+            self._check_spent = 0
         refused = pool.rejected_by_id(tx.tx_id)  # these very bytes again: not even a signature check
         if refused is not None:
             raise ValidationError(f"rejected recently: {refused}")
@@ -932,7 +1196,17 @@ class ChainDriver:
         if not pool.has_room_for(tx):
             raise MempoolFull("the mempool is full")
         try:
+            if self._check_budget is not None:
+                cost = self._app.tx_cost(tx)
+                if self._check_spent and self._check_spent + cost > self._check_budget:
+                    raise MempoolFull(
+                        "this node has validated as many transactions as it may before the next block; "
+                        "send it again later"
+                    )
+                self._check_spent += cost  # spent whether the transaction turns out valid or not
             self._app.check_tx(tx, time_ms=now)
+        except MempoolFull:
+            raise  # nothing was learnt about the transaction: it is not remembered as refused
         except ValidationError as exc:
             pool.remember_reject(tx, str(exc))
             raise

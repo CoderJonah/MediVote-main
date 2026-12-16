@@ -189,8 +189,9 @@ def test_javascript_ballot_transactions_are_the_bytes_python_builds(js: Json) ->
 
 
 def test_javascript_ballot_transactions_are_what_the_chain_module_builds(js: Json) -> None:
-    """Once ``medivote.election.txs`` is in the tree: the JavaScript transaction is its ``ballot_cast``."""
-    txs = pytest.importorskip("medivote.election.txs", reason="the election transaction module is not merged yet")
+    """The JavaScript transaction is what ``medivote.election.txs.ballot_cast`` builds."""
+    from medivote.election import txs
+
     for case in js["cases"]:
         fixture = gen.fixtures()[case["election"]]
         built = txs.ballot_cast(fixture.config.chain_id, gen.decode_ballot(fixture, case["ballot"]))

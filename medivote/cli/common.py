@@ -58,9 +58,12 @@ compare the real output against.
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
+import re
+import secrets
 import stat
 import sys
 import textwrap
@@ -136,6 +139,9 @@ class UsageError(CliError):
 
 
 _UNRECOGNIZED = "unrecognized arguments: "
+#: The shape of every option name this command line has.  Only a token of this shape is repeated
+#: in a usage error: a value that begins with "-" (many generated passwords do) is not a name.
+_OPTION_NAME = re.compile(r"--[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 
 
 class HelpFormatter(argparse.HelpFormatter):
@@ -178,7 +184,9 @@ class Parser(argparse.ArgumentParser):
     * Of arguments that were not recognised only the option names are
       repeated, never the values: somebody who typed ``--password SECRET``
       must not find the secret again in the error message and in whatever
-      log collects it.
+      log collects it.  A name is a token shaped like this command line's
+      options (``--lower-case-words``); anything else that starts with a
+      dash, such as the password ``-s3cret``, is a value.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -189,7 +197,9 @@ class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
         if message.startswith(_UNRECOGNIZED):
             tokens = message[len(_UNRECOGNIZED) :].split()
-            names = [token.split("=", 1)[0] for token in tokens if token.startswith("-")]
+            names = [
+                name for name in (token.split("=", 1)[0] for token in tokens) if _OPTION_NAME.fullmatch(name)
+            ]
             hidden = len(tokens) - len(names)
             parts = [" ".join(names)] if names else []
             if hidden:
@@ -252,6 +262,85 @@ def emit(args: argparse.Namespace, obj: dict[str, Any], lines: Iterable[str]) ->
     else:
         for line in lines:
             out(line)
+
+
+# -- writing files -----------------------------------------------------------
+
+#: ``os.link`` errors that mean "this file system has no hard links", not "the name is taken".
+_NO_HARD_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV, errno.EMLINK)
+
+
+def write_new_file(path: str, data: bytes, mode: int = 0o644) -> None:
+    """Create the file ``path`` holding ``data``; never replace or write through what is there.
+
+    The name is claimed with an exclusive create, not with a check followed
+    by a write: if anything exists at ``path`` at the moment of creation (a
+    file another process made a moment ago, a symbolic link, dangling or
+    not) ``CliError`` is raised and that thing is left exactly as it was.
+    The bytes go to a temporary file in the same directory first and are
+    fsynced, so ``path`` appears complete or not at all, and the temporary
+    file is removed whatever goes wrong (an interrupt included).
+    """
+    directory = os.path.dirname(path) or "."
+    temporary = os.path.join(directory, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    created = False
+    try:
+        # O_EXCL: the temporary name is new, so nothing planted at it is opened or followed.
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        created = True
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(temporary, path)  # atomic, and fails if the name exists: it never replaces
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            # No hard links here: claim the name itself exclusively and fill it.
+            _create_exclusively(path, data, mode)
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass  # the file is in place and complete; some file systems cannot sync a directory
+    except FileExistsError:
+        raise CliError(f"{path!r} already exists; refusing to overwrite it") from None
+    except OSError as exc:
+        raise CliError(f"could not write {path!r}: {exc.strerror or type(exc).__name__}") from None
+    finally:
+        if created:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _create_exclusively(path: str, data: bytes, mode: int) -> None:
+    """``write_new_file`` without hard links: exclusive create of ``path`` itself, removed again on failure."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        try:
+            os.unlink(path)  # ours: it was created just above, exclusively
+        except OSError:
+            pass
+        raise
 
 
 # -- building parsers --------------------------------------------------------
@@ -444,7 +533,11 @@ def prompt_secret(prompt: str) -> str:
     read standard input anyway, echoing what is typed.  That fallback is
     refused before anything is read: the secret then has to come from a file
     (which may be a pipe, see :func:`read_secret_line`).
+
+    The prompt goes to the terminal and usually names a file, so anything
+    unprintable in it is escaped like in every other output.
     """
+    prompt = safe_text(prompt, escape_backslash=False)
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         try:
@@ -563,7 +656,12 @@ def load_key_file(path: str, option: str | None = None) -> dict[str, Any]:
     try:
         return keystore.load_keyfile(path)
     except StorageError as exc:
-        raise StorageError(f"{secret_file_label('key file', path, option)}: {exc}") from exc
+        error = StorageError(f"{secret_file_label('key file', path, option)}: {exc}")
+        if option is not None and not os.path.lexists(path):
+            # What was typed names no file and may be a secret: the cause carries it as the
+            # file name of an OSError, and a --debug traceback would print that.
+            raise error from None
+        raise error from exc
 
 
 def decrypt_key_file(path: str, obj: dict[str, Any], password: str) -> tuple[str, bytes]:

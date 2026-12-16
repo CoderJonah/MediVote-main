@@ -8,19 +8,25 @@ block before it, its transaction root and signatures) and every commit
 more through the store's read path.  They do not re-execute transactions,
 so ``state_root`` is not checked here.
 
-What "read-only" means here, exactly
+Both commands are read-only, exactly
 ------------------------------------
+The store is opened with ``BlockStore(..., read_only=True)``:
+
+* Nothing is created, written, truncated, renamed or locked: after either
+  command every file in the directory has the bytes, size and modification
+  time it had before (and, when the files belong to the user who runs the
+  command, the access times too).
 * A directory that is not a block store is refused.  It is never turned
   into an empty store that would then "verify" at height 0.
-* A store that another process has open (a running node) is refused: the
-  store's lock is exclusive.  Stop the node or verify a copy.
-* The block store has no read-only mode.  Opening it does what a node does
-  when it starts: if the last segment ends in an *incomplete record* (the
-  trace of a crash in the middle of a write), that tail is truncated, and a
-  missing or stale height mark (``HIGHWATER``) is written.  Committed blocks
-  are never changed or dropped; damage to one makes the command fail.  When
-  either repair happens the command says so on standard error.  To verify
-  with a guarantee that not one byte changes, verify a copy.
+* No lock is taken, so a store that a running node has open can be
+  inspected and the node is never kept from starting.  What is printed is
+  then the chain as it was when the command read it.
+* If the last segment ends in an *incomplete record* (the trace of a crash
+  in the middle of a write, or a write a running node has not finished) it
+  is left where it is and reported: a warning on standard error and
+  ``incomplete_tail_bytes`` in the JSON.  A node removes it when it starts.
+* A missing height mark (``HIGHWATER``) is reported, not written.
+* Committed blocks that are damaged or missing make the command fail.
 """
 
 from __future__ import annotations
@@ -62,26 +68,35 @@ def _is_regular(path: str) -> bool:
 def open_existing_store(directory: str, genesis: Genesis) -> BlockStore:
     """Open, with full verification, a block store that already exists.
 
-    Raises :class:`CliError` if ``directory`` is not a block store (nothing
-    is created), belongs to another chain, is open elsewhere, or fails
-    verification.  Warns on standard error if opening repaired anything.
+    The store is opened read-only: nothing in ``directory`` is created,
+    written, truncated or locked, and ``append`` on the result fails.
+
+    Raises :class:`CliError` if ``directory`` is not a block store, belongs
+    to another chain, or fails verification.  Warns on standard error about
+    an incomplete final record and about a missing height mark; neither is
+    repaired.
     """
     if not os.path.isdir(directory):
         raise CliError(f"there is no block store directory {directory!r}")
     if not _is_regular(os.path.join(directory, _STORE_META)):
         raise CliError(f"{directory!r} is not a block store: it has no {_STORE_META}")
-    had_mark = os.path.lexists(os.path.join(directory, _HEIGHT_MARK))
     try:
-        store = BlockStore(directory, genesis, verify="full")
+        store = BlockStore(directory, genesis, verify="full", read_only=True)
     except MediVoteError as exc:
         raise CliError(f"block store {directory!r} does not verify: {exc}") from exc
-    if store.recovered_bytes:
+    if store.incomplete_tail_bytes:
         warn(
-            f"removed {store.recovered_bytes} bytes of an incomplete final record from {directory!r} "
-            "(the trace of an interrupted write; no committed block was changed)"
+            f"{directory!r} ends in {store.incomplete_tail_bytes} bytes of an incomplete final record "
+            "(an interrupted write, or one a running node has not finished); they were left as they "
+            "are, and no committed block is affected"
         )
-    if not had_mark:
-        warn(f"{directory!r} had no height mark ({_HEIGHT_MARK}); one was written for height {store.height}")
+    if store.mark_height is None:
+        warn(f"{directory!r} has no height mark ({_HEIGHT_MARK}); none was written")
+    elif store.mark_height != store.height:
+        warn(
+            f"the height mark of {directory!r} says {store.mark_height} and the store holds {store.height} "
+            "blocks (a write was interrupted before its mark, or a node is appending); it was left as it is"
+        )
     return store
 
 
@@ -110,6 +125,8 @@ def _summary(store: BlockStore, genesis: Genesis) -> dict[str, Any]:
         "chain_id": genesis.chain_id,
         "genesis_hash": genesis.hash().hex(),
         "height": store.height,
+        "height_mark": store.mark_height,
+        "incomplete_tail_bytes": store.incomplete_tail_bytes,
         "recovered_bytes": store.recovered_bytes,
         "tip_hash": store.tip_hash.hex(),
     }
@@ -211,22 +228,24 @@ def _show(args: argparse.Namespace) -> int:
 
 
 _STORE_WRITES = (
-    "nothing in the normal case.  The block store has no read-only mode: like a node starting "
-    "up, opening it removes an incomplete final record left by an interrupted write and writes "
-    "a missing height mark (HIGHWATER).  Either is reported on standard error; committed blocks "
-    "are never changed.  To be sure not one byte changes, run it on a copy."
+    "nothing.  The store is opened read-only: no file in DIR is created, changed, truncated or "
+    "locked, so it may be run on the store of a running node.  An incomplete final record (an "
+    "interrupted write) and a missing height mark (HIGHWATER) are reported on standard error and "
+    "left as they are; a node repairs both when it starts."
 )
 _STORE_REFUSES = (
     "a directory that is not a block store (it is never created, so an empty or mistyped "
-    "directory cannot 'verify' at height 0); a store that is open in another process, such as a "
-    "running node; a store of another chain; any record, block or commit that does not verify "
-    "against the genesis document."
+    "directory cannot 'verify' at height 0); a store of another chain; any record, block or "
+    "commit that does not verify against the genesis document."
 )
 _STORE_JSON = {
     "chain_id": "the chain id of the genesis document",
     "genesis_hash": "the hash of the genesis document, hex",
     "height": "the number of blocks in the store",
-    "recovered_bytes": "bytes of an incomplete final record removed while opening (0 normally)",
+    "height_mark": "the height recorded in HIGHWATER, or null if the store has no height mark",
+    "incomplete_tail_bytes": "bytes of an incomplete final record found after the last block and left "
+    "in place (0 normally)",
+    "recovered_bytes": "always 0: nothing is removed, the store is opened read-only",
     "tip_hash": "the hash of the last block (the genesis hash for an empty store), hex",
 }
 
@@ -237,8 +256,8 @@ def register(subparsers: Subparsers) -> None:
         subparsers,
         "store",
         "verify and inspect a block store",
-        "Offline checks of a node's block store against the genesis document.  "
-        "The store must not be open in a running node.",
+        "Read-only checks of a node's block store against the genesis document.  "
+        "Nothing in the store is changed or locked; the node may be running.",
     )
     verify = add_command(
         commands,

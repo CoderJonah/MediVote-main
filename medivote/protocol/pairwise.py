@@ -35,6 +35,13 @@ How the parts are tied together
   into a ballot of their own has a different key image and cannot make new
   proofs, because that takes the encryption randomness.
 * The election key is part of the statement every proof hashes.
+* The encryption randomness of every ciphertext is hedged with the voter's
+  secret key, the position and fresh random bytes
+  (:func:`encryption_hedges`).  With a random number generator that is stuck
+  or known to an attacker, no two positions and no two different bits share
+  randomness, and nobody without the voter's key can recompute it.  What is
+  left: the same voter casting twice in one election with a dead generator
+  produces equal ciphertexts exactly where the two rankings agree.
 * The ring signature (link tag: the election id) signs ``hash_obj`` of the
   ballot without the signature, so nothing can be swapped after signing.
 
@@ -63,7 +70,7 @@ from ..crypto import bitproof, elgamal
 from ..crypto import ring as lsag
 from ..crypto.bitproof import SetMembershipProof
 from ..crypto.elgamal import Ciphertext
-from ..crypto.group import INFINITY, N, Point, base_mul
+from ..crypto.group import INFINITY, N, Point, base_mul, scalar_to_bytes
 from ..crypto.ring import RingSignature
 from ..errors import CryptoError, EncodingError, TallyError, ValidationError
 from ..tally import MAX_BALLOTS, MAX_CANDIDATES, MIN_CANDIDATES, validate_pairwise, validate_ranking
@@ -80,6 +87,7 @@ from .roll import (
 _TAG_BIT = "medivote/pairwise/bit"
 _TAG_TRIPLE = "medivote/pairwise/triple"
 _TAG_DIGEST = "medivote/pairwise/digest"
+_TAG_HEDGE = "medivote/pairwise/hedge"
 _BALLOT_KEYS = frozenset(
     {"bit_proofs", "ciphertexts", "election_id", "ring_index", "signature", "triple_proofs"}
 )
@@ -160,6 +168,28 @@ def _bit_context(election_id: bytes, key_image: Point, i: int, j: int) -> bytes:
 
 def _triple_context(election_id: bytes, key_image: Point, i: int, j: int, k: int) -> bytes:
     return tagged_hash(_TAG_TRIPLE, election_id, key_image.to_bytes(), bytes((i, j, k)))
+
+
+def encryption_hedges(
+    secret: int, election_id: bytes, key_image: Point, n: int, attempt: int = 0
+) -> tuple[bytes, ...]:
+    """Secret hedge material for the ciphertexts of one ballot, one per pair of ``pairs(n)``.
+
+    Each is a tagged hash of the voter's secret key, the context of the bit
+    proof at that position (election id, key image, the pair) and the number
+    of the attempt (casting retries with other randomness in the negligible
+    case that a proof cannot be made).  They go to
+    :func:`medivote.crypto.elgamal.encrypt`, so that no two positions and no
+    two different bits ever share encryption randomness, whatever the random
+    number generator does.  Never publish them.
+    """
+    x = scalar_to_bytes(check_secret(secret))
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or not 0 <= attempt < 256:
+        raise ValidationError("the attempt number must be an integer from 0 to 255")
+    return tuple(
+        tagged_hash(_TAG_HEDGE, x, _bit_context(election_id, key_image, i, j), bytes((attempt,)))
+        for i, j in _pairs(_check_n(n))
+    )
 
 
 def _election_id(config: object) -> bytes:
@@ -350,19 +380,28 @@ def _encrypt_and_prove(
     n: int,
     bits: Sequence[int],
     randomness: Sequence[int] | None = None,
+    hedges: Sequence[bytes] | None = None,
 ) -> tuple[tuple[Ciphertext, ...], tuple[SetMembershipProof, ...], tuple[SetMembershipProof, ...]]:
     """Encrypt ``bits`` (one per pair) and make every proof an honest prover can make.
 
     Raises :class:`CryptoError` if a proof cannot be made: the bits are not
     bits, or a triple of them is cyclic, or (with negligible probability) a
     value needed along the way is the point at infinity.  ``randomness`` fixes
-    the encryption randomness, one scalar per pair, for tests.
+    the encryption randomness, one scalar per pair, for tests; ``hedges``
+    (one per pair, :func:`encryption_hedges`) hedges it instead.
     """
     pair_list, triple_list = _pairs(n), _triples(n)
     if len(bits) != len(pair_list) or (randomness is not None and len(randomness) != len(bits)):
         raise CryptoError("need one bit (and one randomness) per pair")
+    if hedges is not None and (randomness is not None or len(hedges) != len(bits)):
+        raise CryptoError("need one hedge per pair, and no fixed randomness with it")
     encrypted = [
-        elgamal.encrypt(election_key, bit, None if randomness is None else randomness[index])
+        elgamal.encrypt(
+            election_key,
+            bit,
+            None if randomness is None else randomness[index],
+            hedge=None if hedges is None else hedges[index],
+        )
         for index, bit in enumerate(bits)
     ]
     ciphertexts = tuple(ct for ct, _ in encrypted)
@@ -412,13 +451,21 @@ def cast_pairwise_ballot(
     if members is None:
         raise ValidationError("the voter's ring is not a ring this election can have")
     image = lsag.key_image(x, election_id)
-    for _ in range(_MAX_ATTEMPTS):
+    for attempt in range(_MAX_ATTEMPTS):
         try:
+            # Hedged with the voter's key, the position and the attempt: a
+            # stuck generator must not make two ciphertexts share randomness
+            # (their difference would show whether the two bits differ).
             ciphertexts, bit_proofs, triple_proofs = _encrypt_and_prove(
-                election_key, election_id, image, n, bits
+                election_key,
+                election_id,
+                image,
+                n,
+                bits,
+                hedges=encryption_hedges(x, election_id, image, n, attempt),
             )
         except CryptoError:
-            continue  # fresh randomness next time
+            continue  # other randomness next time (the attempt number is hashed in)
         body = _body_obj(election_id, ring_index, ciphertexts, bit_proofs, triple_proofs)
         signature = lsag.sign(_signing_digest(body), members, x, election_id)
         return PairwiseBallot(

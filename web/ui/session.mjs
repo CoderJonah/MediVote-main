@@ -118,6 +118,13 @@ export class VotingSession {
     if (claimedChain !== null && claimedChain !== this.genesis.chainId) {
       throw new FlowError(`This node says it serves chain "${claimedChain}", not the chain of your genesis file.`);
     }
+    // A chain of the same name with another genesis file (other validators): the
+    // node says so itself in `genesis_hash`.  This catches a mistake early and
+    // in plain words; a node that lies here is caught by the block checks.
+    const claimedGenesis = typeof status.genesis_hash === 'string' ? status.genesis_hash : null;
+    if (claimedGenesis !== null && claimedGenesis !== toHex(this.genesis.hash)) {
+      throw new FlowError('This node says its chain started from another genesis file than yours (the hashes differ). Check the address and the file.');
+    }
     this.client = client;
     this.#resetElection();
     return { origin: client.origin, height: Number.isSafeInteger(status.height) ? status.height : null, chainId: claimedChain };
@@ -259,8 +266,16 @@ export class VotingSession {
    * Build the ballot for `ranking` (candidate indices, most preferred first)
    * and return what the review shows.  Nothing is sent.  The ballot is
    * verified here before it is offered for casting.
+   *
+   * No ballot is built unless the election key and the rings were proved to
+   * be the chain's.  A ballot is sealed to the election key and hides among
+   * the keys of its ring, and both come from the node: a node that proves
+   * nothing could hand out a key of its own and read the ranking, or a ring
+   * it made up and learn which voter is casting.  `options.acceptUnverified`
+   * (true) builds the ballot all the same and lists what was taken on trust
+   * in `unverified`; the page does not offer this.
    */
-  async prepare(ranking) {
+  async prepare(ranking, options = {}) {
     const voter = this.#requireKey();
     const election = this.#requireElection();
     const { config } = election;
@@ -268,6 +283,14 @@ export class VotingSession {
     const eligible = this.eligibility();
     if (!eligible.onRoll) throw new FlowError(eligible.reason);
     this.#prepared = null;
+    const unverified = [...election.checks, ...this.ringChecks].filter((item) => item.ok !== true);
+    if (unverified.length > 0 && options?.acceptUnverified !== true) {
+      throw new FlowError(
+        `Your ballot was not built, and nothing was sent. This page could not verify: ${unverified.map((item) => item.what).join('; ')}. ` +
+          'A node that does not prove these could give you an election key of its own and read your ranking, or a list of voters of its own and learn who you are. ' +
+          'Use a node that proves its answers, in a browser that can check the signatures of the validators.',
+      );
+    }
     const ballot = await voter.castBallot(config, election.electionKey, this.rings, ranking);
     const ring = this.rings[ballot.ringIndex];
     const valid =
@@ -292,7 +315,7 @@ export class VotingSession {
       ringSize: ring.length,
       chainId: config.chainId,
       node: this.client.origin,
-      unverified: [...election.checks, ...this.ringChecks].filter((item) => item.ok !== true),
+      unverified,
     };
     this.#prepared = { tx, preview };
     return preview;

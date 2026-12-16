@@ -119,7 +119,7 @@ def test_centre_squeeze_explained_in_full():
         "Counting rule used: head-to-head winner, otherwise instant runoff (its name in the software is condorcet_irv).",
         "854 ballots were counted.",
         "Don wins every head-to-head contest (see the table below), and that decided the election.",
-        "No tie had to be broken under this rule.",
+        f"Nothing under this rule was decided by {SEED_WORDS}.",  # round 4 review: was "No tie had to be broken"
         "Order of finish under this rule: Don, Key, Elle.",
         "Contest     Votes      Result",
         "Elle v Don  342 - 512  Don wins by 170",
@@ -244,7 +244,7 @@ def test_a_tie_lower_down_is_distinguished_from_a_tie_for_the_win():
     explanation = build("borda", 4, FOUR, rankings=rankings)
     assert explanation.facts["tie_broken"] is True and explanation.facts["winner_tie_broken"] is False
     text = explanation.to_text()
-    assert "An exact tie further down the order was broken" in text and "It did not affect who won." in text
+    assert f"An exact tie was broken by {SEED_WORDS}. It did not affect who won." in text  # round 4: not "further down"
     assert "may have decided who won" not in text
 
 
@@ -316,7 +316,10 @@ def test_every_term_of_art_comes_with_its_definition():
             ("exhausted", "A ballot with nobody left on it is exhausted and stops counting."),
             ("tie-break seed", SEED_WORDS),
             ("tie-break order", SEED_WORDS),
-            ("centre squeeze", "first choice of few voters but is preferred to each rival by most of them"),
+            # Round 4 review: the term is defined by where the candidate stands, and claimed only when proved.
+            ("centre squeeze", "stands between"),
+            ("called a centre squeeze;", "on a line that fits every ballot, this is called a centre squeeze; "),
+            ("this is what is called a centre squeeze", "Here every ballot fits one line of the candidates, "),
             ("head-to-head", "Every pair of candidates is compared separately"),
         ]:
             if term in text:
@@ -340,23 +343,35 @@ def agreement(explanation):
 def test_agreement_paragraph_for_each_case_word_for_word():
     squeeze = (
         "No, they are different people. Don wins every head-to-head contest, but the instant runoff eliminated "
-        "Don in round 1, with 214 votes, and went on to elect Key. Yet 556 ballots prefer Don to Key and only 298 "
+        "Don in round 1, with 214 votes, the fewest of the 3 candidates still in the race, and went on to elect Key. "
+        "Yet 556 ballots prefer Don to Key and only 298 "
         "the reverse. This means the counting rule decides this election: a rule that elects the head-to-head "
-        "winner whenever there is one elects Don, and a plain instant runoff elects Key. It can happen when a "
-        "candidate is the first choice of few voters but is preferred to each rival by most of them; it is often "
-        "called a centre squeeze. "
+        "winner whenever there is one elects Don, and a plain instant runoff elects Key. An instant runoff looks "
+        "only at the candidate each ballot currently counts for, so it can eliminate a candidate who would beat "
+        "each of the others one against one. "
     )
-    assert agreement(CASES["centre_squeeze"]) == squeeze + USED.format(
+    # Round 4 review: "centre squeeze" is asserted only where the single-peaked report proves it ...
+    proven = (
+        "Here every ballot fits one line of the candidates, Elle - Don - Key, and Don stands between other "
+        "candidates on it: this is what is called a centre squeeze. "
+    )
+    # ... and otherwise defined, with a plain statement that it was not checked (or not found).
+    not_checked = (
+        "When the candidate passed over stands between the others on a line that fits every ballot, this is "
+        "called a centre squeeze; that was not checked for this explanation. "
+    )
+    assert agreement(CASES["centre_squeeze"]) == squeeze + proven + USED.format(
         "head-to-head winner, otherwise instant runoff", "Don"
     )
-    assert agreement(CASES["centre_squeeze_irv"]) == squeeze + USED.format("instant runoff", "Key")
+    assert agreement(CASES["centre_squeeze_irv"]) == squeeze + proven + USED.format("instant runoff", "Key")
+    squeeze += not_checked if CASES["ranked_pairs_plain"].facts["single_peaked"] is None else proven
     assert agreement(CASES["ranked_pairs_plain"]) == squeeze + USED.format("ranked pairs", "Don")
     # The rule used can elect a third candidate: Borda elects Ben, neither Ada nor Dee.  One vote: singular.
     three_way = agreement(CASES["three_way_borda"])
     assert three_way.startswith(
         "No, they are different people. Ada wins every head-to-head contest, but the instant runoff eliminated "
-        "Ada in round 2, with 1 vote, and went on to elect Dee. Yet 4 ballots prefer Ada to Dee and only 3 the "
-        "reverse. "
+        "Ada in round 2, with 1 vote, the fewest of the 3 candidates still in the race, and went on to elect Dee. "
+        "Yet 4 ballots prefer Ada to Dee and only 3 the reverse. "
     )
     assert three_way.endswith(USED.format("the Borda count", "Ben"))
     same = build("irv", 3, ["A", "B", "C"], rankings=[(0, 1, 2)] * 5 + [(1, 0, 2)] * 2)
@@ -391,11 +406,14 @@ NAME = r"(Q\d)"
 PATTERNS = {
     "different": re.compile(
         rf"^No, they are different people\. {NAME} wins every head-to-head contest, but the instant runoff "
-        rf"eliminated \1 in round (\d+), with (\d+) votes?, and went on to elect {NAME}\. Yet (\d+) ballots? "
+        rf"eliminated \1 in round (\d+), with (\d+) votes?, (?:the fewest|tied for the fewest) of the \d+ "
+        rf"candidates still in the race, and went on to elect {NAME}\. Yet (\d+) ballots? "
         r"prefers? \1 to \4 and only (\d+) the reverse\. This means the counting rule decides this election: a "
         r"rule that elects the head-to-head winner whenever there is one elects \1, and a plain instant runoff "
-        r"elects \4\. It can happen when a candidate is the first choice of few voters but is preferred to each "
-        r"rival by most of them; it is often called a centre squeeze\. $"
+        r"elects \4\. An instant runoff looks only at the candidate each ballot currently counts for, so it can "
+        r"eliminate a candidate who would beat each of the others one against one\. When the candidate passed over "
+        r"stands between the others on a line that fits every ballot, this is called a centre squeeze; that was "
+        r"not checked for this explanation\. $"
     ),
     "same": re.compile(
         rf"^Yes, they are the same person\. {NAME} wins every head-to-head contest and also wins the instant "
@@ -913,7 +931,7 @@ def test_a_comparison_that_contradicts_the_figures_is_refused():
     rankings = [(0, 1, 2)] * 4 + [(1, 0, 2)] * 2 + [(2, 0, 1)] * 2
     borda = build("borda", 3, ["A", "B", "C"], rankings=rankings)
     assert borda.facts["scores"] == [12, 8, 4] and borda.facts["tie_broken"] is False
-    assert "No tie had to be broken under this rule." in lines(borda, "result")
+    assert f"Nothing under this rule was decided by {SEED_WORDS}." in lines(borda, "result")
     assert any(line.startswith("Round 1: B and C tied for the fewest votes (2 each).") for line in lines(borda, "irv"))
 
 
@@ -1086,7 +1104,8 @@ def test_javascript_vectors_are_current():
     if os.environ.get("MEDIVOTE_REGEN_TALLYVIEW") == "1" and wanted != source:
         JS_TEST_FILE.write_text(wanted, encoding="utf-8")
         source = JS_TEST_FILE.read_text(encoding="utf-8")
-    assert source == wanted, "the vectors in web/tests/tallyview.test.mjs are out of date"
+    if source != wanted:  # not ``assert ==``: pytest would spend ten seconds on a diff of two 190 kB strings
+        pytest.fail("the vectors in web/tests/tallyview.test.mjs are out of date")
     # And the block really is JSON that says what Python says.
     body = source.split(BEGIN)[1].split(END)[0]
     rows = [line.strip().rstrip(",") for line in body.splitlines()[1:-1]]

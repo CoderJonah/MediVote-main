@@ -14,6 +14,7 @@ the same promises without anyone remembering to write the test:
 import getpass
 import json
 import os
+import signal
 import sys
 import warnings
 
@@ -38,6 +39,7 @@ from .test_cli_main import (  # noqa: F401  (fixtures)
     prompts,
     run,
 )
+from .test_cli_node import Process, Site as NodeSite, fetch, free_port, until
 
 main_module = sys.modules["medivote.cli.main"]
 
@@ -49,6 +51,7 @@ COMMANDS = {
     ("backup", "key-new"), ("backup", "key-split"), ("backup", "key-recover"),
     ("backup", "create"), ("backup", "list"), ("backup", "verify"), ("backup", "restore"),
     ("tally", "run"), ("tally", "rules"),
+    ("node", "init"), ("node", "run"), ("node", "status"),
 }  # fmt: skip
 
 
@@ -152,24 +155,30 @@ def test_the_package_documentation_says_how_to_add_a_group_and_names_the_helpers
 
 
 def test_the_example_group_in_the_documentation_works_as_written(tmp_path, capsys, monkeypatch, site):
-    """The example in ``medivote/cli/__init__.py`` is copied out of the docstring and run."""
+    """The example in ``medivote/cli/__init__.py`` is copied out of the docstring and run.
+
+    Its group is called ``example`` so that no real group takes its name: a
+    module of the package itself is found before the copy made here, and the
+    example would then be tested against that module's commands.
+    """
     doc = cli_package.__doc__
-    start = doc.index("    # medivote/cli/cmd_node.py")
+    start = doc.index("    # medivote/cli/cmd_example.py")
     end = doc.index("What every command must keep")
     source = "\n".join(line[4:] for line in doc[start:end].splitlines())
+    assert "cmd_example" not in main_module.command_modules() and "example" not in children(build_parser())
     extra = tmp_path / "extra"
     extra.mkdir()
-    (extra / "cmd_node.py").write_text(source, encoding="utf-8")
+    (extra / "cmd_example.py").write_text(source, encoding="utf-8")
     monkeypatch.setattr(cli_package, "__path__", [*cli_package.__path__, str(extra)])
-    monkeypatch.setattr(cli_package, "cmd_node", None, raising=False)
-    monkeypatch.setitem(sys.modules, "medivote.cli.cmd_node", None)
-    monkeypatch.delitem(sys.modules, "medivote.cli.cmd_node")
-    assert "cmd_node" in main_module.command_modules()
-    argv = ["node", "run", "--genesis", site.genesis_file, "--key", site.signer_file, "--password-file", site.pw]
+    monkeypatch.setattr(cli_package, "cmd_example", None, raising=False)
+    monkeypatch.setitem(sys.modules, "medivote.cli.cmd_example", None)
+    monkeypatch.delitem(sys.modules, "medivote.cli.cmd_example")
+    assert "cmd_example" in main_module.command_modules()
+    argv = ["example", "show", "--genesis", site.genesis_file, "--key", site.signer_file, "--password-file", site.pw]
     assert json_object(ok(capsys, *argv, "--chain-id", site.net.genesis.chain_id, "--json")) == {"node": site.signer}
     assert ok(capsys, *argv, "--chain-id", site.net.genesis.chain_id) == f"node: {site.signer}\n"
     fails(capsys, *argv, "--chain-id", "some-other-chain", code=1, match="another chain")
-    text = ok(capsys, "node", "run", "--help")
+    text = ok(capsys, "example", "show", "--help")
     assert "Writes: the block store" in text and "--password-env VAR" in text and "\n  node: the node's public key" in text
 
 
@@ -207,7 +216,9 @@ def test_every_password_option_is_a_file_or_a_named_variable_and_its_help_says_s
             else:
                 assert flag[: -len("-env")] + "-file" in flags
                 assert "environment variable named VAR" in text and "tests and automation only" in text
-    assert seen == 30  # fifteen passwords, two options each; the next test says which
+    # Seventeen passwords, two options each: four in keys, eleven in backup, two in node (init and run).
+    # The next test says which command asks for which.
+    assert seen == 34
 
 
 def test_the_count_of_password_options_is_what_the_commands_need():
@@ -223,6 +234,8 @@ def test_the_count_of_password_options_is_what_the_commands_need():
         ("backup", "list"): ["--key-password", "--signer-password"],
         ("backup", "verify"): ["--key-password", "--signer-password"],
         ("backup", "restore"): ["--key-password", "--signer-password"],
+        ("node", "init"): ["--password"],  # of --key-file, or of the new node key
+        ("node", "run"): ["--password"],  # of the node key in DATA_DIR
     }
     found = {}
     for key, parser in commands().items():
@@ -230,8 +243,8 @@ def test_the_count_of_password_options_is_what_the_commands_need():
         if stems:
             found[key] = stems
     assert {key: found.get(key) for key in expected} == expected
-    assert found == expected  # and no other command takes a password
-    assert sum(len(stems) for stems in expected.values()) == 15
+    assert found == expected  # and no other command takes a password (node status asks a node; it opens no key)
+    assert sum(len(stems) for stems in expected.values()) == 17
 
 
 def test_the_top_level_help_says_where_passwords_come_from(capsys):
@@ -331,9 +344,14 @@ def test_a_secret_typed_where_a_file_name_belongs_is_not_repeated(site, capsys, 
     assert not (tmp_path / "rec.json").exists()
 
     key_hex = site.secrets()[0].hex()
-    for command in (["backup", "list", "--from", *site.dests, "--trusted-signer", site.signer], ["backup", "key-split", "--threshold", "2", "--shares", "3", "--out-dir", tmp_path / "s2"]):
+    for command in (
+        ["backup", "list", "--from", *site.dests, "--trusted-signer", site.signer],
+        ["backup", "key-split", "--threshold", "2", "--shares", "3", "--out-dir", tmp_path / "s2"],
+        ["node", "init", tmp_path / "node-data", "--genesis", site.genesis_file],
+    ):
         out, err = fails(capsys, *command, "--key-file", key_hex, code=1, match="key file named by --key-file")
         assert key_hex not in out + err
+    assert not (tmp_path / "node-data").exists()  # and "node init" made nothing
     out, err = fails(capsys, "keys", "show", typed, code=1, match="key file named by FILE")
     assert typed not in out + err
     code, out, err = run(capsys, "backup", "create", site.data, "--to", *site.dests, *site.key_args, "--signer", typed)
@@ -431,11 +449,50 @@ def test_json_output_has_exactly_the_documented_keys_for_every_command(site, cap
     # The help names the keys inside "result" too; keep that sentence true.
     tally_help = " ".join(commands()[("tally", "run")].format_help().split())
     assert ", ".join(sorted(counted["result"])) in tally_help
+    # The same four keys whatever was asked for: --analyze and --report each fill one, they add none.
+    assert counted["analysis"] is None and counted["explanation"] is None
+    count = ["--rule", "irv", "--candidates", "A,B", "--ballots", ballots, "--seed", "00"]
+    analyzed = cli("tally", "run", *count, "--analyze")
+    assert analyzed["analysis"] is not None and {**analyzed, "analysis": None} == counted
+    reported = cli("tally", "run", *count, "--report")
+    assert reported["explanation"] is not None and {**reported, "explanation": None} == counted
+    # The help names the keys inside those two as well.
+    assert "{" + ", ".join(sorted(analyzed["analysis"])) + "}" in tally_help
+    assert "{" + ", ".join(sorted(reported["explanation"])) + "}" in tally_help
     assert [row["rule"] for row in cli("tally", "rules")["rules"]][0] == "condorcet_irv"
 
+    # node: two data directories, then one real node (its own process on 127.0.0.1, started the way
+    # an operator starts it) that "node status" asks while it runs.
+    node = NodeSite(tmp_path, chain_id="json-node")
+    port = free_port()
+    made = cli(*node.init_args("--p2p-port", "0", "--rpc-port", str(port)))
+    assert made["chain_id"] == "json-node" and made["data_dir"] == str(node.data) and made["web_dir"] is None
+    assert made["node_key"] == node.validator.public_key.hex() and made["validator"] is True
+    assert made["rpc"] == f"127.0.0.1:{port}" and made["genesis_hash"] == node.chain.genesis.hash().hex()
+    other = NodeSite(tmp_path, chain_id="json-other-chain")  # its configuration names the same port
+    cli(*other.init_args("--p2p-port", "0", "--rpc-port", str(port)))
+    process = Process(node, "--json")
+    try:
+        until(lambda: fetch(port, "GET", "/v1/status")[0] == 200, what="the node to answer")
+        asked = cli("node", "status", node.data)
+        assert asked["url"] == f"http://127.0.0.1:{port}" and asked["genesis_matches"] is True
+        assert asked["chain_id"] == "json-node" and asked["genesis_hash"] == made["genesis_hash"]
+        by_url = cli("node", "status", "--url", asked["url"])
+        assert by_url["genesis_matches"] is None and by_url["genesis_hash"] == made["genesis_hash"]
+        # The node is on another chain than this data directory: the same object, and exit status 1.
+        assert cli("node", "status", other.data, expect=1)["genesis_matches"] is False
+        code, node_err = process.stop(signal.SIGTERM)
+    finally:
+        process.proc.kill()
+    # With --json all that "node run" printed, from its start to its clean stop, is the one object.
+    started = check("node", "run", code, "".join(line + "\n" for line in process.seen))
+    assert "Traceback" not in node_err, node_err
+    assert started["rpc"] == asked["url"] and started["node_key"] == made["node_key"] and started["chain_id"] == "json-node"
+    assert started["height"] == 0 and started["validator"] is True and started["web_dir"] is None
+
     assert set(seen) == set(documented) >= COMMANDS  # every command that exists was exercised
-    printed = json.dumps(list(seen.values()))
-    no_secret_in(printed, PASSWORD, OTHER_PASSWORD, KEY_PASSWORD, *site.secrets())
+    printed = json.dumps(list(seen.values())) + node_err
+    no_secret_in(printed, PASSWORD, OTHER_PASSWORD, KEY_PASSWORD, *site.secrets(), node.validator.seed, other.validator.seed)
 
 
 def test_json_is_the_same_bytes_every_time(site, capsys, tmp_path):
@@ -477,6 +534,9 @@ def failing(tmp_path):
         ("backup", "restore"): (["--from", missing, *key, *trusted, "--into", tmp_path / "r", "--genesis", missing / "g.json"], 1),
         ("tally", "run"): (["--rule", "irv", "--candidates", "A,B", "--ballots", missing / "b.txt", "--seed", "00"], 1),
         ("tally", "rules"): (["unexpected"], 2),
+        ("node", "init"): ([tmp_path / "data", "--genesis", missing / "genesis.json", "--password-file", pw], 1),
+        ("node", "run"): ([missing, "--password-file", pw], 1),
+        ("node", "status"): ([missing], 1),
     }
 
 

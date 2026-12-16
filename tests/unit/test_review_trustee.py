@@ -368,9 +368,9 @@ def test_q1_rogue_key_is_stopped_by_the_proof_and_only_by_the_proof(w23):
     for index in (1, 2):
         with pytest.raises(ValidationError):
             w.session(index).receive(transcript, w.shares)
-    # Without the election id ceremony_result checks no proof and the attacker owns the key.
-    # This is the documented obligation: the chain passes the id, always.
-    assert ceremony_result(w.t, w.n, transcript)[0] == target
+    # Summed without the proofs the attacker owns the key.  ceremony_result cannot be asked
+    # to do that any more: the election id is required (see the last tests of this file).
+    assert threshold.joint_public_key(transcript) == target
 
 
 def test_q1_the_last_dealer_fixes_k_bits_of_the_key_for_about_2_to_the_k_point_additions(w23):
@@ -1930,26 +1930,82 @@ def test_q7_the_right_share_written_unreduced_is_a_bad_share(w23):
 # -- Findings that the frozen messages cannot fix (reported as BREAKING NEEDED) ----------
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKING NEEDED: without a commit-then-reveal round the last dealer grinds the key")
-def test_breaking_needed_the_last_dealer_cannot_choose_bits_of_the_election_key(w23):
-    """Wanted: a dealer who commits after seeing the others cannot bias the key.  Today 2**k
-    point additions fix k bits and every check passes (measured in section 1)."""
+def test_fixed_the_last_dealer_cannot_choose_bits_of_the_election_key(w23):
+    """Was a strict xfail ("BREAKING NEEDED: without a commit-then-reveal round the last
+    dealer grinds the key").  Fixed by the hash round: every dealer publishes
+    ``commitment_hash`` of its commitment and a salt before any commitment is visible, and a
+    commitment is accepted only if it opens that hash.  The grinding below still finds a
+    polynomial, and its commitment is still valid on its own; it just is not the one dealer
+    3 is bound to.  (The chain's side: tests/unit/test_election_hardening.py.)"""
     w, bits = w23, 4
+    sessions = [w.session(index, w.polynomials[index - 1]) for index in (1, 2, 3)]
+    assert [s.commitment.coefficients for s in sessions] == [c.coefficients for c in w.commitments]
+    hashes = [s.commit_hash for s in sessions]  # on the chain before the first commitment
+    assert len(set(hashes)) == 3 and all(len(h) == dkg.COMMIT_HASH_BYTES for h in hashes)
+    # dealers 1 and 2 open; dealer 3 looks at them and grinds
     others = w.commitments[0].coefficients[0] + w.commitments[1].coefficients[0]
     polynomial = list(w.polynomials[2])
-    while (others + G * polynomial[0]).x % (1 << bits) != 0:
+    while (others + G * polynomial[0]).x % (1 << bits) != 0 or polynomial[0] == w.polynomials[2][0]:
         polynomial[0] += 1
     grinder = w.session(3, polynomial)
-    transcript = w.commitments[:2] + [grinder.commitment]
-    with pytest.raises(ValidationError):  # what a ceremony with hidden commitments would give
-        ceremony_result(w.t, w.n, transcript, election_id=w.eid)
+    assert verify_commitment_msg(w.eid, w.t, w.n, grinder.commitment)
+    biased = ceremony_result(w.t, w.n, w.commitments[:2] + [grinder.commitment], election_id=w.eid)[0]
+    assert biased.x % (1 << bits) == 0  # the attack itself still "works" on paper ...
+    # ... but its commitment opens nothing dealer 3 published, with either salt,
+    for salt in (grinder.commit_salt, sessions[2].commit_salt):
+        assert not dkg.verify_commitment_opening(w.eid, hashes[2], grinder.commitment, salt)
+    # nor anybody else's hash,
+    for published in hashes[:2]:
+        assert not dkg.verify_commitment_opening(w.eid, published, grinder.commitment, grinder.commit_salt)
+    # while the polynomial it fixed blind does.
+    assert dkg.verify_commitment_opening(w.eid, hashes[2], sessions[2].commitment, sessions[2].commit_salt)
+    # The hash binds every part of the commitment, the salt and the election.
+    honest = sessions[2]
+    assert dkg.commitment_hash(w.eid, honest.commitment, honest.commit_salt) == hashes[2]
+    assert dkg.commitment_hash(OTHER_EID_FOR_HASH, honest.commitment, honest.commit_salt) != hashes[2]
+    assert dkg.commitment_hash(w.eid, honest.commitment, bytes(32)) != hashes[2]
+    forged = replace(honest.commitment, proof=SigmaProof(honest.commitment.proof.c, (honest.commitment.proof.s + 1) % N))
+    assert not dkg.verify_commitment_opening(w.eid, hashes[2], forged, honest.commit_salt)
+    # hostile input: False, never an exception
+    for bad_hash in (b"", hashes[2][:-1], hashes[2] + b"\x00", None, hashes[2].hex()):
+        assert not dkg.verify_commitment_opening(w.eid, bad_hash, honest.commitment, honest.commit_salt)  # type: ignore[arg-type]
+    for bad_salt in (b"", bytes(31), bytes(33), None, "00" * 32, bytearray(32)):
+        assert not dkg.verify_commitment_opening(w.eid, hashes[2], honest.commitment, bad_salt)  # type: ignore[arg-type]
+        with pytest.raises(CryptoError):
+            dkg.commitment_hash(w.eid, honest.commitment, bad_salt)  # type: ignore[arg-type]
+    assert not dkg.verify_commitment_opening(w.eid, hashes[2], "commitment", honest.commit_salt)  # type: ignore[arg-type]
+    assert not dkg.verify_commitment_opening(b"", hashes[2], honest.commitment, honest.commit_salt)
 
 
-@pytest.mark.xfail(strict=True, reason="BREAKING NEEDED: ceremony_result's election_id should be required")
-def test_breaking_needed_ceremony_result_never_skips_the_proofs_of_knowledge(w23):
-    """Wanted: no way to compute an election key from commitments whose proofs were not
-    checked.  Today the keyword is optional and its absence silently disables the check."""
+OTHER_EID_FOR_HASH = hashlib.sha256(b"another election, for the commitment hash").digest()
+
+
+def test_the_commitment_salt_survives_a_restart_and_differs_per_session(w23):
+    w = w23
+    session = w.session(2, w.polynomials[1])
+    again = TrusteeSession.restore(w.eid, w.t, w.keys, 2, w.transport_secrets[1], session.export_secret())
+    assert again.commit_salt == session.commit_salt and again.commit_hash == session.commit_hash
+    assert len(session.commit_salt) == dkg.COMMIT_SALT_BYTES
+    other = w.session(2, [random_scalar() for _ in range(w.t)])  # another polynomial for the same seat
+    assert other.commit_salt != session.commit_salt and other.commit_hash != session.commit_hash
+    assert w.session(1, w.polynomials[1]).commit_salt != session.commit_salt  # another seat, same polynomial
+
+
+def test_fixed_ceremony_result_never_skips_the_proofs_of_knowledge(w23):
+    """Was a strict xfail ("BREAKING NEEDED: ceremony_result's election_id should be
+    required").  The keyword has no default any more, and an election id that is absent or
+    unusable is an error: there is no call that computes a key from unchecked commitments."""
     w = w23
     target, _, rogue = _rogue_commitment(w)
-    with pytest.raises(ValidationError):
-        ceremony_result(w.t, w.n, w.commitments[:-1] + [rogue])
+    transcript = w.commitments[:-1] + [rogue]
+    assert threshold.joint_public_key(transcript) == target  # what skipping the proofs would give
+    with pytest.raises(TypeError):
+        ceremony_result(w.t, w.n, transcript)  # type: ignore[call-arg]
+    for missing in (None, b"", bytes(129), "election", 0, False):
+        with pytest.raises(ValidationError, match="election id"):
+            ceremony_result(w.t, w.n, transcript, election_id=missing)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError, match="election id"):  # the honest transcript too
+            ceremony_result(w.t, w.n, w.commitments, election_id=missing)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="failed verification"):
+        ceremony_result(w.t, w.n, transcript, election_id=w.eid)
+    assert ceremony_result(w.t, w.n, w.commitments, election_id=w.eid)[0] == threshold.joint_public_key(w.commitments)

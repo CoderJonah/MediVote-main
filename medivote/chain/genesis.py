@@ -26,7 +26,7 @@ import os
 import secrets
 import stat
 from dataclasses import dataclass, field
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 from ..codec import MAX_SAFE_INT, canonical_bytes, canonical_loads, from_hex, tagged_hash, to_hex
 from ..crypto.sigs import PUBLIC_KEY_BYTES
@@ -39,6 +39,7 @@ MIN_TX_BYTES_LIMIT = 1024
 MAX_BLOCK_BYTES_LIMIT = 64 * 1024 * 1024
 MAX_BLOCK_TXS_LIMIT = 100_000
 MAX_INTERVAL_MS = 86_400_000
+MAX_BLOCK_COST_LIMIT = 1_000_000_000
 # Room a block needs besides its transactions: the header and a commit signed
 # by every one of 200 validators come to about 46 kB.
 BLOCK_OVERHEAD_BYTES = 65_536
@@ -48,6 +49,7 @@ _TAG_GENESIS = "medivote/genesis"
 _PARAM_KEYS = frozenset(
     {"block_interval_ms", "max_block_bytes", "max_clock_drift_ms", "max_tx_bytes", "max_txs_per_block"}
 )
+_OPTIONAL_PARAM_KEYS = frozenset({"max_block_cost"})  # written only when set: see ChainParams
 _GENESIS_KEYS = frozenset({"admins", "chain_id", "genesis_time_ms", "params", "validators"})
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -59,15 +61,42 @@ def _is_int(value: object, low: int, high: int) -> bool:
 
 @dataclass(frozen=True)
 class ChainParams:
-    """Limits every block must respect, and the timing consensus aims for."""
+    """Limits every block must respect, and the timing consensus aims for.
+
+    ``max_block_cost`` bounds the *work* of a block: the sum of the costs
+    that the application's handlers declare for its transactions
+    (``ChainApp.register(..., cost=...)``; an undeclared cost is 1, and a
+    unit is meant as about a millisecond of checking on one core).  Bytes do
+    not bound work: a ballot with a large ring takes a few kilobytes and
+    about half a second.  The field is optional so that genesis documents
+    written before it existed keep their bytes and their hash:
+
+    * ``None`` (the default) is **not written** by ``to_obj`` and means
+      ``max_txs_per_block`` units, see ``block_cost_limit``.  Every block
+      that was valid when all transactions cost 1 is still valid, and a
+      block of expensive transactions is bounded as soon as their handlers
+      say what they cost.  That reading of an absent field is part of the
+      format and must never change;
+    * a number is written and is the limit.  It may be below
+      ``max_txs_per_block`` (fewer transactions fit) or above it.
+    """
 
     max_block_bytes: int = 4_194_304
     max_txs_per_block: int = 2000
     max_tx_bytes: int = MAX_TX_BYTES
     block_interval_ms: int = 2000
     max_clock_drift_ms: int = 10_000
+    max_block_cost: Optional[int] = None
+
+    @property
+    def block_cost_limit(self) -> int:
+        """The most a block's transactions may cost together: ``max_block_cost``, or
+        ``max_txs_per_block`` where the genesis document does not set it."""
+        return self.max_txs_per_block if self.max_block_cost is None else self.max_block_cost
 
     def __post_init__(self) -> None:
+        if self.max_block_cost is not None and not _is_int(self.max_block_cost, 1, MAX_BLOCK_COST_LIMIT):
+            raise ChainError(f"max_block_cost must be between 1 and {MAX_BLOCK_COST_LIMIT}, or absent")
         if not _is_int(self.max_tx_bytes, MIN_TX_BYTES_LIMIT, MAX_TX_BYTES):
             raise ChainError(f"max_tx_bytes must be between {MIN_TX_BYTES_LIMIT} and {MAX_TX_BYTES}")
         if not _is_int(
@@ -85,18 +114,23 @@ class ChainParams:
             raise ChainError("max_clock_drift_ms out of range")
 
     def to_obj(self) -> dict[str, Any]:
-        return {
+        obj: dict[str, Any] = {
             "block_interval_ms": self.block_interval_ms,
             "max_block_bytes": self.max_block_bytes,
             "max_clock_drift_ms": self.max_clock_drift_ms,
             "max_tx_bytes": self.max_tx_bytes,
             "max_txs_per_block": self.max_txs_per_block,
         }
+        if self.max_block_cost is not None:  # absent, never null: one encoding, and old files keep their hash
+            obj["max_block_cost"] = self.max_block_cost
+        return obj
 
     @classmethod
     def from_obj(cls, obj: Any) -> "ChainParams":
-        if not isinstance(obj, dict) or set(obj) != _PARAM_KEYS:
+        if not isinstance(obj, dict) or set(obj) - _OPTIONAL_PARAM_KEYS != _PARAM_KEYS:
             raise ChainError("malformed chain parameters")
+        if "max_block_cost" in obj and obj["max_block_cost"] is None:
+            raise ChainError("max_block_cost is a number or absent, never null")
         return cls(**obj)
 
 

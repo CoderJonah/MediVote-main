@@ -316,6 +316,10 @@ first choices: typically a candidate placed between two others, who each
 take the first choices on their own side.  This is called the **centre
 squeeze**.  With three candidates (and no exact ties) the two rules differ
 precisely when the head-to-head winner has the fewest first choices.
+(Instant runoff can also pass over a head-to-head winner who is not
+"between" anybody, because the ballots fit no line at all.  The package's
+report therefore uses the words "centre squeeze" only when the ballots prove
+it; see section 8.3.)
 
 **Worked example** (Lippman, city-council example; 854 voters; think of the
 candidates on a line Elle - Don - Key):
@@ -400,7 +404,9 @@ favourite, and instant runoff sometimes does not.**
 
 `medivote.tally.find_single_peaked_axis`, `is_single_peaked` and
 `median_peak` let an auditor check whether a set of opened ballots is
-single-peaked and who the median voter's favourite is.
+single-peaked and who the median voter's favourite is;
+`single_peaked_report` does all of it in one call and checks the theorem
+against the count (section 8.2).
 
 
 ## 5. Ties and the seed
@@ -562,13 +568,37 @@ of them.
 supplied in a different order or container, and when the same tallies are
 run in fresh interpreters with different `PYTHONHASHSEED` values.
 
+**Second independent review** (`tests/unit/test_review_tally.py`).  The
+rules were written a third time by another reviewer, again sharing no code
+with the package (instant runoff by recounting every ballot each round;
+ranked pairs with an explicit graph search for cycles; Schulze strengths
+both by walking every simple path and by reachability at each strength; the
+Smith set by trying every subset), with the documented tie-break.  Winner
+and full ranking of all seven rules, the pairwise matrix, every
+instant-runoff round, all scores and path strengths were compared on 970
+random profiles of 2 to 7 candidates in the default run and 5700 more of 3
+to 10 candidates in the slow run, half of them with truncated and blank
+ballots, most of them small enough to tie; on the edge profiles (no
+ballots, only blank ballots, one ballot, one bullet vote, identical
+ballots, a perfect two-way tie, a full cycle, one bullet vote per
+candidate); and on four profiles of 64 candidates.  One candidate, 65
+candidates and counts that are not integers are refused by `tally`,
+`tie_order`, `compare_rules` and `single_peaked_report`.  The
+two tie flags were checked through the public `tally` function under every
+one of the `n!` tie-break orders (via seeds that produce each order) for
+three and four candidates: a flag that says "the seed did not matter" is
+never wrong, and for Schulze, minimax, Copeland and Borda
+`winner_tie_broken` is exact.  No disagreement was found.  What that review
+found and changed is in section 8 (the wording about the centre squeeze and
+what the single-peaked result says about itself), not in any count.
+
 **Not checked.**  Statements above that a rule "never" does something rest
 on a short argument plus the random profiles, not on a formal proof.
 Properties quoted from the literature without a test here (for example
-independence of clones) are not claimed.  Profiles with more than six
-candidates were not compared with the reference (the brute force is too
-slow); the package's other tests reach 64 candidates only in simple
-cases.  The ordering
+independence of clones) are not claimed.  Random profiles with more than
+ten candidates were not compared with a reference, apart from four
+profiles of 64 candidates (one random with 14 ballots, three simple).  The
+ordering
 of equal victories in ranked pairs is described above as it is implemented;
 it was not compared with Tideman's and Zavist's original paper, which was
 not available.  The two statutes are cited only to show how laws word the
@@ -577,8 +607,184 @@ currency was not verified, and nothing here is a statement of what any law
 requires.  Sources were read through web pages; every figure taken from
 them was recomputed from the ballots before being used.
 
+## 8. Analysis and the plain-words report
+
+Counting gives a winner.  `medivote.tally` also says what the count means,
+in figures and in words.  Nothing in this section decides an election: it
+is all derived from the same ballots, the same seed and the same `tally`
+function.
+
+### 8.1 What there is
+
+| Function (all exported from `medivote.tally`) | What it tells you |
+|---|---|
+| `compare_rules(n, rankings=... or pairwise=..., tie_seed=...)` | the winner under every rule the data supports, the rules grouped by winner, whether they all agree, the Condorcet winner, the Condorcet loser, the Smith set, and whether the default rule's winner is in it |
+| `single_peaked_report(n, rankings)` | whether the ballots that rank every candidate are single-peaked on some line of the candidates, the line, the median voter's first choice, and whether the count agrees with the median voter theorem (8.2) |
+| `winner_agreement(result)` | whether the head-to-head winner is also the instant-runoff winner; if not, the round in which instant runoff eliminated that candidate, with how many votes, among how many candidates |
+| `result_margins(result)`, `margin_summary(...)` | the closest head-to-head contests and the closest instant-runoff elimination |
+| `irv_rounds`, `irv_transfers`, `irv_ties` (of a result) | the instant runoff round by round, strictly checked; where each eliminated candidate's ballots went; every tie for elimination and how it was settled |
+| `tie_report(n, ..., tie_seed=...)` | the order the seed puts the candidates in, the pairs that tie head to head, and the rules under which that order decided something |
+| `explain(result, names, comparison=, single_peaked=, ties=)` | all of the above as an explanation for voters: `.to_text()` is plain text, `.to_obj()` a JSON-ready object that `render_text` (and `web/js/medivote/tallyview.mjs`) turn into the same text |
+
+On the command line:
+
+    medivote tally run --rule condorcet_irv --candidates A,B,C --ballots FILE --seed HEX --analyze
+    medivote tally run --rule condorcet_irv --candidates A,B,C --ballots FILE --seed HEX --report
+
+`--analyze` prints the usual summary and then the analysis, one fact per
+line; `--report` prints the explanation instead.  With `--json` the object
+always has the keys `analysis`, `candidates`, `explanation` and `result`;
+`analysis` (`{agreement, comparison, margins, single_peaked, ties}`) and
+`explanation` are `null` unless asked for.  (These are options of `tally
+run`, not commands `tally analyze` and `tally report`: the command line's
+contract test fixes the list of commands.)
+
+### 8.2 The single-peaked check: what is exact, and its limits
+
+**The verdict is exact for every number of candidates the package allows
+(2 to 64).**  `single_peaked` is `True` exactly when some line of the
+candidates fits every complete ballot.  It is a decision, never the outcome
+of a bounded search, and the result says so: `verdict` is `"exact"`.
+
+* "Single-peaked" is proved by the line itself (`axis`), which anybody can
+  check against the ballots.
+* "Not single-peaked" means the construction in `find_single_peaked_axis`
+  ran into a contradiction.  That construction makes only forced placements
+  (plus one free choice between mirror images), so it is a complete
+  decision procedure, but this half of the verdict rests on the code being
+  right.  The evidence (`tests/unit/test_review_tally.py`): it agrees with
+
+  | Independent decider | Candidates | Profiles (default run + slow run) |
+  |---|---|---|
+  | trying every line with the literal definition (every top-k set of a ballot is one stretch of the line) | 2 to 8 | 912 + 6875 |
+  | an exhaustive backtracking search over lines (a ballot must never rank the middle one of three candidates last) | 2 to 12 | 1222 + 8805 |
+  | the forbidden patterns of Ballester and Haeringer (no three candidates each ranked last of the three by somebody; no two voters and four candidates with `a>b>c`, `d>b` for one and `c>b>a`, `d>b` for the other) | 2 to 32 | 1293 + 8967 |
+  | every pair of rankings of four candidates, and a third of all triples | 4 | all 576 pairs, 4608 triples |
+
+  on profiles built to sit on the boundary (single-peaked, or single-peaked
+  but for one swap or one stray ballot), and with one profile of 64
+  candidates in each direction.  No disagreement was found.  As a further
+  guard, if the search for a best line (below) ever comes across a line
+  that fits every ballot, the report says "single-peaked" with that line
+  whatever the construction said: the package never reports "not
+  single-peaked" while holding a line that fits.
+
+**What is not always exact: the best line of ballots that are not
+single-peaked.**  The report then gives a line that fits as many ballots as
+it could find (`axis`, `fitting_ballots`).  Every line is tried when
+`n!/2` lines times the number of distinct rankings is at most 60,000: that
+always covers up to five candidates and never more than eight
+(`search == "exhaustive"`; the figure is then the true maximum).  Otherwise
+a greedy search is used (`search == "greedy"`,
+`best_axis_is_optimal == False`): the figure is a lower bound and the
+report's text says "a better line may exist".  `search` describes only
+this, never the verdict.
+
+**Limits of the check itself.**
+
+* *Complete ballots only.*  Ballots that leave a candidate out are counted
+  (`ballots - complete_ballots`) and set aside; the verdict, the median
+  voter and the theorem are about the others, and the report says how many
+  were left out.  The reason is that the theorem does not survive
+  truncation: three voters who name only A, only B and only C "fit" the
+  line A - B - C, the middle voter's favourite is B, and B beats nobody
+  (1-1 against each).  With no complete ballot there is nothing to check
+  and the report says that.
+* *An even number of voters.*  There are then two middle voters.  If they
+  share a first choice, that candidate wins every head-to-head contest; if
+  they differ (`median_peak` is `None`, `median_peaks` lists both), those
+  two candidates tie each other exactly and there is no head-to-head
+  winner.  `matches_theorem` says whether the count agrees with whichever
+  applies; it has never come out `False` and a `False` would be reported
+  as a fault in the software, not hidden.
+* *Some line, not a political one.*  The line is found from the ballots.
+  Several lines may fit (the mirror image always does); one is reported.
+  It need not be "left to right" in any sense the candidates would accept.
+* *Ballots as cast.*  The check says nothing about what voters would have
+  ranked had they voted differently, or about strategic voting.
+
+### 8.3 What the report says, and when it says "centre squeeze"
+
+`explain` writes the result, one paragraph on whether the head-to-head
+count and the instant runoff agree, every head-to-head contest, the instant
+runoff round by round with every transfer and every tie, the scores (for
+the scoring rules), what the other rules would have elected, the median
+voter check, and the tie-break order.  Every figure is taken from the
+result after checking it against its own pairwise matrix; a comparison, a
+single-peaked report or a tie report computed from other ballots or another
+seed is refused where the figures can show it.
+
+When instant runoff passes over the head-to-head winner, the paragraph
+states the round, the votes, that they were the fewest (or tied for the
+fewest) of the candidates then standing, and the two head-to-head totals.
+The words **centre squeeze** make a further claim, about where that
+candidate stands, so they are asserted only when the facts prove it
+(`centre_squeeze_line`): a single-peaked report was supplied, no ballot is
+truncated, every ballot fits its line, and the head-to-head winner has a
+candidate on each side of it on that line.  Then the paragraph says "Here
+every ballot fits one line of the candidates, A - B - C, and B stands
+between other candidates on it: this is what is called a centre squeeze."
+Otherwise it gives the definition and says that the median voter check did
+not find that here, or, when no single-peaked report was supplied, that it
+was not checked.  (Before this review the paragraph said "it is often
+called a centre squeeze" in every such case, central or not.)
+
+Two other sentences were made exact in the same review.  Where the seed
+decided nothing, the result section now says "Nothing under this rule was
+decided by the tie-break seed", not "No tie had to be broken": an
+instant-runoff tie settled by the votes of earlier rounds is a tie that was
+broken.  And the statement of the median voter theorem now carries its
+condition for an even number of voters.
+
+### 8.4 Truncated ballots, in one place
+
+| Where | A candidate the ballot leaves out |
+|---|---|
+| pairwise matrix (and so every Condorcet rule) | counts as below every candidate the ballot lists; no preference between two it leaves out (section 2) |
+| instant runoff | the ballot is exhausted once everybody it lists is eliminated, and stops counting; the majority is of the ballots still counting (3.1) |
+| Borda | gets 0 points from that ballot; the listed candidates score as on a complete ballot (3.7) |
+| single-peaked check, median voter | the whole ballot is set aside and the report says how many were (8.2) |
+| the report | the head-to-head section states the convention; exhausted ballots appear in every round and in the transfers |
+
+A blank ballot is a ballot: it is counted in `ballots`, is exhausted from
+the first round, and prefers nobody to anybody.
+
+### 8.5 Ballot modes: which rules work where
+
+An election in the `encrypted_ranking` ballot mode opens each ballot's
+ranking after mixing, so every rule and everything in this section is
+available.
+
+An election in the `pairwise` ballot mode never opens a ballot: only the
+head-to-head totals (the pairwise matrix) are ever decrypted.  Therefore:
+
+* **The default rule `condorcet_irv`, and `irv`, are refused for such an
+  election** when it is created ("the condorcet_irv rule needs the
+  rankings: use encrypted_ranking mode"): an instant runoff cannot be
+  computed from head-to-head totals.  An election in `pairwise` mode must
+  name its rule.
+* **The rules that work there are `ranked_pairs`, `schulze`, `minimax`,
+  `copeland` and `borda`.**  The first four elect the head-to-head winner
+  whenever there is one.  `pairwise` mode does not allow truncated ballots
+  (and allows at most 10 candidates), so the Borda count from the matrix is
+  the usual Borda count there.
+* From a matrix alone the analysis gives everything that does not need the
+  ballots: `compare_rules` lists the two ranking rules as unavailable, there
+  are no instant-runoff rounds, `winner_agreement` reports
+  `"no_runoff_count"`, and there is no single-peaked check or median voter,
+  because both are statements about individual ballots.
+
 
 ## Sources
+
+* Miguel A. Ballester and Guillaume Haeringer, "A characterization of the
+  single-peaked domain", Social Choice and Welfare 36 (2011): the two
+  forbidden patterns used as an independent decider in section 8.2.  Cited
+  from memory in the round 4 review, not re-read (no network); the decider
+  built on it was itself checked against trying every line for up to 8
+  candidates before it was relied on.
+
+The rest:
 
 Read in December 2026 for this review.
 

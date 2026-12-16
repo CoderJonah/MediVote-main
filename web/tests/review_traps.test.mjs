@@ -567,9 +567,10 @@ test('randomness: a generator that returns only zeros, or is stuck, never yields
   }
 });
 
-test('randomness: ballot encryption is NOT hedged: a stuck generator repeats r (documented limit, same as Python)', () => {
-  // There is no secret to hedge encryption randomness with.  This test pins the limit so that nobody
-  // reads the hedging of signatures and proofs as covering ciphertexts too.
+test('randomness: encryption WITHOUT hedge material is not hedged: a stuck generator repeats r (ballots pass a hedge)', () => {
+  // A bare encrypt() has no secret to hedge its randomness with.  This test pins that limit so that
+  // nobody reads the hedging of signatures and proofs as covering every ciphertext.  Casting a ballot
+  // passes hedge material made from the voter's key (voterside_v2.test.mjs tests that path).
   const [first, r1] = withRandom(stuck(0x01), () => elgamal.encrypt(K, 0n));
   const [second, r2] = withRandom(stuck(0x01), () => elgamal.encrypt(K, 1n));
   assert.equal(r1, r2);
@@ -582,6 +583,14 @@ test('randomness: ballot encryption is NOT hedged: a stuck generator repeats r (
   const [x1] = elgamal.encrypt(K, 1n);
   const [x2] = elgamal.encrypt(K, 1n);
   assert.ok(!x1.a.equals(x2.a) && !x1.b.equals(x2.b));
+  // With hedge material the same stuck generator no longer gives the two votes one r.
+  const hedge = new Uint8Array(32).fill(7);
+  const [h0, s0] = withRandom(stuck(0x01), () => elgamal.encrypt(K, 0n, null, hedge));
+  const [h1, s1] = withRandom(stuck(0x01), () => elgamal.encrypt(K, 1n, null, hedge));
+  assert.notEqual(s0, s1);
+  assert.ok(!h1.b.sub(h0.b).equals(G));
+  // and all-zero or all-one bytes are no longer fatal: the draw goes into a hash
+  for (const byte of [0x00, 0xff]) assert.ok(withRandom(stuck(byte), () => elgamal.encrypt(K, 1n, null, hedge))[1] > 0n);
 });
 
 test('randomness: randomBytes validates its length instead of returning nothing or a platform error', () => {

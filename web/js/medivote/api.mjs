@@ -30,8 +30,28 @@
 // as `status` and `ballot_count`.
 //
 // THE NODE'S PATHS AND THE STATE KEYS are in the two tables below and nowhere
-// else.  The exact paths are fixed when the node is merged; an integrator
-// changes them here.
+// else.  The chain routes (`status`, `block`, `submitTx`, `tx`, `state`) are
+// those of medivote/node/rpc.py and are tested against a running node
+// (tests/interop/test_js_node_interop.py).  The election routes answer
+// `{"height": h, "data": view}` with the views of
+// medivote/election/queries.py; `height` is the block whose state the view
+// was read from.
+//
+// What the node sends, and what this client makes of it:
+//
+// * `GET /v1/blocks/<h>` -> `{block, commit}`: the hex of `Block.encode()`
+//   (canonical JSON of `{header, last_commit, txs}`) and the hex of the
+//   commit's canonical JSON.  Both are decoded strictly here.
+// * `GET /v1/txs/<id>` -> `{height, index, proof, tx}`: `proof` is the list
+//   of hex hashes of the audit path under the header's `tx_root`.
+// * `GET /v1/state?key=` -> `{height, key, proof, state_root, value}`:
+//   `proof` is a `StateProof` object under the `state_root` of block
+//   `height`, or `null` with `value` `null` when the state has no such key
+//   (which cannot be proved).  `state_root` and `value` are the node's words
+//   and are not used: the root comes from the verified header and the value
+//   from the proof.
+// * An error is `{"error": {"code", "message"}}` with an HTTP status of 400
+//   and above; `not_found` with 404 for what the chain does not have.
 //
 // Ed25519 comes from Web Crypto (`crypto.subtle`, algorithm "Ed25519").  A
 // browser without it cannot check commits: `verifyCommit` then answers
@@ -54,9 +74,19 @@ export const PATHS = Object.freeze({
   submitTx: () => '/v1/txs',
   tx: (txIdHex) => `/v1/txs/${txIdHex}`,
   state: (key) => `/v1/state?key=${encodeURIComponent(key)}`,
+  elections: () => '/v1/elections',
   election: (idHex) => `/v1/elections/${idHex}`,
+  ceremony: (idHex) => `/v1/elections/${idHex}/ceremony`,
+  roll: (idHex) => `/v1/elections/${idHex}/roll`,
   ring: (idHex, index) => `/v1/elections/${idHex}/rings/${index}`,
+  ballots: (idHex, start, limit) => `/v1/elections/${idHex}/ballots?start=${start}&limit=${limit}`,
+  decryption: (idHex, start, limit) => `/v1/elections/${idHex}/decryption?start=${start}&limit=${limit}`,
+  positions: (idHex, first, limit) => `/v1/elections/${idHex}/positions?first=${first}&limit=${limit}`,
+  result: (idHex) => `/v1/elections/${idHex}/result`,
 });
+
+/** Most entries one page of ballots, decryption batches or positions may ask for. */
+export const MAX_PAGE = 1000;
 
 /** The state keys this client asks proofs for (medivote/election/schema.py). */
 export const STATE_KEYS = Object.freeze({
@@ -97,6 +127,9 @@ const HEADER_KEYS = [
 ];
 const COMMIT_KEYS = ['block_hash', 'height', 'round', 'signatures'];
 const STATE_PROOF_KEYS = ['index', 'key', 'path', 'size', 'value'];
+const BLOCK_KEYS = ['header', 'last_commit', 'txs'];
+const VIEW_KEYS = ['data', 'height'];
+const MAX_BLOCK_TXS = 100000;
 const MAX_PROOF_PATH = 64;
 
 /** The node answered with an error, or with something that is not an answer. */
@@ -424,6 +457,22 @@ function pointField(hex, message) {
   return point;
 }
 
+/** The canonical JSON value inside a hex string the node sent, or ChainError. */
+function canonicalHex(hex, what) {
+  if (typeof hex !== 'string' || hex.length > 2 * MAX_RESPONSE_BYTES) throw new ChainError(`the node sent no ${what}`);
+  try {
+    return canonicalLoads(fromHex(hex), MAX_RESPONSE_BYTES);
+  } catch (error) {
+    if (error instanceof EncodingError) throw new ChainError(`the node sent a malformed ${what}`);
+    throw error;
+  }
+}
+
+function requirePage(first, limit) {
+  if (!isInt(first, 0, Number.MAX_SAFE_INTEGER)) throw new ApiError('a page starts at a non-negative integer');
+  if (!isInt(limit, 1, MAX_PAGE)) throw new ApiError(`a page holds between 1 and ${MAX_PAGE} entries`);
+}
+
 function requireId(value, what) {
   if (typeof value !== 'string' || !HEX64.test(value)) throw new ApiError(`${what} must be 64 lower-case hex characters`);
   return value;
@@ -507,10 +556,14 @@ export class NodeClient {
 
   async #fetchHeader(height) {
     const data = await this.request(PATHS.block(height));
-    if (!isPlainObject(data.block)) throw new ChainError('the node sent no block');
-    const header = Header.fromObj(data.block.header);
+    // The node sends the hex of the block's canonical bytes and of its
+    // commit's canonical bytes (medivote/node/rpc.py).
+    const block = canonicalHex(data.block, 'block');
+    if (!hasExactKeys(block, BLOCK_KEYS)) throw new ChainError('the node sent a malformed block');
+    if (!Array.isArray(block.txs) || block.txs.length > MAX_BLOCK_TXS) throw new ChainError('the node sent a malformed block');
+    const header = Header.fromObj(block.header);
     if (header.height !== height) throw new ChainError('the node sent another block than the one asked for');
-    const txCount = Array.isArray(data.block.txs) ? data.block.txs.length : null;
+    const txCount = block.txs.length;
     const what = `block ${height} is signed by the validators of the genesis file`;
     let result;
     if (this.genesis === null) {
@@ -518,7 +571,7 @@ export class NodeClient {
     } else if (data.commit === null || data.commit === undefined) {
       result = check(what, null, 'the node sent no commit for this block');
     } else {
-      const ok = await verifyCommit(decodeCommit(data.commit), header, this.genesis);
+      const ok = await verifyCommit(decodeCommit(canonicalHex(data.commit, 'commit')), header, this.genesis);
       const detail =
         ok === null
           ? 'this browser has no Ed25519 in Web Crypto'
@@ -534,8 +587,11 @@ export class NodeClient {
    * A proof for one state key, checked against a block header:
    * `{value, height, checks}` where `value` is the decoded JSON value, or
    * `{value: null, checks}` with one unverified check when the node offers no
-   * proof.  Expects `GET /v1/state?key=` to answer `{height, proof}`, the
-   * proof being under the `state_root` of block `height`.
+   * proof (`absent: true` when the node says the chain has no such entry).
+   * `GET /v1/state?key=` answers `{height, key, proof, state_root, value}`,
+   * the proof being under the `state_root` of block `height`.  Only `height`,
+   * `key` and `proof` are used: the value is the one inside the proof, and
+   * the root is the one in the header, which is checked against its commit.
    */
   async state(key) {
     const what = `state entry ${key.length > 60 ? key.slice(0, 57) + '...' : key}`;
@@ -546,8 +602,21 @@ export class NodeClient {
       if (!(error instanceof ApiError)) throw error;
       return { value: null, height: null, checks: [check(what, null, `the node gave no proof (${error.message})`)] };
     }
+    if (data.key !== undefined && data.key !== key) throw new ChainError('the node answered for another state key');
+    if (data.proof === null || data.proof === undefined) {
+      // The state has no such entry, says the node.  A Merkle proof cannot
+      // show absence, so this is the node's word and nothing more.
+      const height = isInt(data.height, 0, Number.MAX_SAFE_INTEGER) ? data.height : null;
+      return {
+        value: null,
+        height,
+        absent: true,
+        checks: [check(what, null, 'the node says the chain has no such entry (absence cannot be proved)')],
+      };
+    }
     const proof = decodeStateProof(data.proof);
     if (proof.key !== key) throw new ChainError('the node sent a proof for another state key');
+    if (!isInt(data.height, 1, Number.MAX_SAFE_INTEGER)) throw new ChainError('the node sent a state proof without a block height');
     const { header, checks } = await this.header(data.height);
     const ok = verifyStateProof(proof, header.stateRoot);
     return {
@@ -621,7 +690,8 @@ export class NodeClient {
    */
   async election(idHex) {
     requireId(idHex, 'an election id');
-    const data = await this.request(PATHS.election(idHex));
+    const { data, height: viewHeight } = await this.view(PATHS.election(idHex));
+    if (data.election_id !== undefined && data.election_id !== idHex) throw new ChainError('the node answered for another election');
     let config;
     try {
       config = ElectionConfig.fromObj(data.config);
@@ -655,21 +725,7 @@ export class NodeClient {
       }
     }
     const result = isPlainObject(data.result) ? data.result : null;
-    if (result !== null) {
-      const proved = await this.state(STATE_KEYS.result(idHex));
-      const what = 'the result is the one recorded on the chain';
-      if (proved.value === null) {
-        checks.push(check(what, null, proved.checks[0].detail));
-      } else {
-        let same = false;
-        try {
-          same = bytesEqual(canonicalBytes(proved.value), canonicalBytes(result));
-        } catch (error) {
-          if (!(error instanceof EncodingError)) throw error;
-        }
-        checks.push(check(what, same ? combine(proved.checks) : false, same ? describe(proved.checks) : 'the proved state entry holds another result'));
-      }
-    }
+    if (result !== null) checks.push(await this.#resultCheck(idHex, result));
     const ringSizes = data.ring_sizes ?? [];
     if (!Array.isArray(ringSizes) || !ringSizes.every((size) => isInt(size, 2, 1024))) throw new ChainError('the node sent malformed ring sizes');
     return {
@@ -679,9 +735,91 @@ export class NodeClient {
       electionKey,
       ringSizes: Array.from(ringSizes),
       ballotCount: isInt(data.ballot_count, 0, Number.MAX_SAFE_INTEGER) ? data.ballot_count : null,
+      rollCount: isInt(data.roll_count, 0, Number.MAX_SAFE_INTEGER) ? data.roll_count : null,
+      rollSealed: data.roll_sealed === true,
+      failure: isPlainObject(data.failure) ? data.failure : null,
+      viewHeight,
       result,
       checks,
     };
+  }
+
+  /**
+   * One election route's answer, unwrapped: `{height, data}`.  Every election
+   * route answers `{"height": h, "data": view}`; anything else is refused
+   * with ChainError.  Nothing in a view is verified by this call.
+   */
+  async view(path) {
+    const answer = await this.request(path);
+    if (!hasExactKeys(answer, VIEW_KEYS)) throw new ChainError('the node did not answer with {height, data}');
+    if (!isInt(answer.height, 0, Number.MAX_SAFE_INTEGER)) throw new ChainError('the node sent a malformed height');
+    if (!isPlainObject(answer.data) && !Array.isArray(answer.data)) throw new ChainError('the node sent no data');
+    return { height: answer.height, data: answer.data };
+  }
+
+  /** `GET /v1/elections`: the node's list of elections, `{height, elections}`.  Not verified. */
+  async elections() {
+    const { height, data } = await this.view(PATHS.elections());
+    if (!Array.isArray(data) || !data.every(isPlainObject)) throw new ChainError('the node sent a malformed list of elections');
+    return { height, elections: data };
+  }
+
+  /**
+   * One of the other views of an election, as the node says it:
+   * `{height, data, checks}` with one unverified check.  `kind` is
+   * `ceremony`, `roll`, `ballots`, `decryption` or `positions`; the last
+   * three take `first` and `limit`.
+   */
+  async electionView(kind, idHex, first = 0, limit = 100) {
+    requireId(idHex, 'an election id');
+    let path;
+    if (kind === 'ceremony' || kind === 'roll') {
+      path = PATHS[kind](idHex);
+    } else if (kind === 'ballots' || kind === 'decryption' || kind === 'positions') {
+      requirePage(first, limit);
+      path = PATHS[kind](idHex, first, limit);
+    } else {
+      throw new ApiError('no such view of an election');
+    }
+    const { height, data } = await this.view(path);
+    if (!isPlainObject(data)) throw new ChainError('the node sent a malformed view');
+    if (data.election_id !== undefined && data.election_id !== idHex) throw new ChainError('the node answered for another election');
+    return { height, data, checks: [check(`the ${kind} view of the election`, null, "these are the node's own words")] };
+  }
+
+  /**
+   * `GET /v1/elections/<id>/result`: `{status, result, failure, height,
+   * checks}`.  The result is compared with the proved state entry
+   * `election/<id>/result`; `status` and `failure` are the node's words.
+   */
+  async result(idHex) {
+    requireId(idHex, 'an election id');
+    const { height, data } = await this.view(PATHS.result(idHex));
+    if (!isPlainObject(data)) throw new ChainError('the node sent a malformed result view');
+    if (data.election_id !== undefined && data.election_id !== idHex) throw new ChainError('the node answered for another election');
+    const result = isPlainObject(data.result) ? data.result : null;
+    const checks = [];
+    if (result !== null) checks.push(await this.#resultCheck(idHex, result));
+    return {
+      status: typeof data.status === 'string' ? data.status.slice(0, 32) : null,
+      failure: isPlainObject(data.failure) ? data.failure : null,
+      result,
+      height,
+      checks,
+    };
+  }
+
+  async #resultCheck(idHex, result) {
+    const proved = await this.state(STATE_KEYS.result(idHex));
+    const what = 'the result is the one recorded on the chain';
+    if (proved.value === null) return check(what, null, proved.checks[0].detail);
+    let same = false;
+    try {
+      same = bytesEqual(canonicalBytes(proved.value), canonicalBytes(result));
+    } catch (error) {
+      if (!(error instanceof EncodingError)) throw error;
+    }
+    return check(what, same ? combine(proved.checks) : false, same ? describe(proved.checks) : 'the proved state entry holds another result');
   }
 
   /**
@@ -691,15 +829,19 @@ export class NodeClient {
   async ring(idHex, index, expectedSize = null) {
     requireId(idHex, 'an election id');
     if (!isInt(index, 0, 2 ** 40 - 1)) throw new ApiError('a ring index is a non-negative integer');
-    const data = await this.request(PATHS.ring(idHex, index));
-    if (!Array.isArray(data.keys) || data.keys.length < 2 || data.keys.length > 1024) throw new ChainError('the node sent a malformed ring');
-    if (expectedSize !== null && data.keys.length !== expectedSize) throw new ChainError('the ring has another size than the node announced');
-    const keys = data.keys.map((hex) => pointField(hex, 'the node sent a malformed ring key'));
+    const { data } = await this.view(PATHS.ring(idHex, index));
+    const members = data.members; // queries.ring_json: {election_id, index, members}
+    if (!Array.isArray(members) || members.length < 2 || members.length > 1024) throw new ChainError('the node sent a malformed ring');
+    if ((data.index !== undefined && data.index !== index) || (data.election_id !== undefined && data.election_id !== idHex)) {
+      throw new ChainError('the node answered with another ring');
+    }
+    if (expectedSize !== null && members.length !== expectedSize) throw new ChainError('the ring has another size than the node announced');
+    const keys = members.map((hex) => pointField(hex, 'the node sent a malformed ring key'));
     const proved = await this.state(STATE_KEYS.ring(idHex, index));
     const what = `ring ${index} (the voters your ballot hides among) is the one on the chain`;
     if (proved.value === null) return { keys, checks: [check(what, null, proved.checks[0].detail)] };
     const same =
-      Array.isArray(proved.value) && proved.value.length === data.keys.length && proved.value.every((hex, i) => hex === data.keys[i]);
+      Array.isArray(proved.value) && proved.value.length === members.length && proved.value.every((hex, i) => hex === members[i]);
     return { keys, checks: [check(what, same ? combine(proved.checks) : false, same ? describe(proved.checks) : 'the proved state entry holds other keys')] };
   }
 

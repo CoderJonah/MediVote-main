@@ -69,12 +69,26 @@ would report the theorem as broken when nothing is wrong.
 
 Is the test exact, and what does it cost
 ----------------------------------------
-``single_peaked`` is exact, not a heuristic: it is True exactly when some
-axis fits every complete ballot.  The axis is constructed by
-:func:`medivote.tally.find_single_peaked_axis` and checked before it is
-returned; "no axis" is tested against trying every axis for up to six
-candidates in tests/unit/test_tally_analysis.py (and for that function in
-tests/unit/test_tally_median.py).
+``single_peaked`` is exact for every number of candidates the package allows
+(2 to 64), not a heuristic: it is True exactly when some axis fits every
+complete ballot, and the result says so (``verdict == "exact"``).  What can
+be approximate is something else: the *best* axis of a profile that is not
+single-peaked (``search``, below).
+
+* "Single-peaked" is proved by the axis itself, which is constructed by
+  :func:`medivote.tally.find_single_peaked_axis` and checked against every
+  ballot before it is returned.
+* "Not single-peaked" is the construction running into a contradiction.
+  The construction is a complete decision procedure (it makes only forced
+  placements, plus one free choice between mirror images), so this is a
+  proof too, but one that rests on the code being right.  The evidence:
+  tests/unit/test_review_tally.py compares it with trying every axis (up to
+  8 candidates), with an exhaustive backtracking search over axes (up to 12)
+  and with the forbidden-substructure characterisation of Ballester and
+  Haeringer (up to 32), on profiles built to sit on the boundary, and for
+  four candidates on every pair of rankings.  In addition, whenever the
+  search below comes across an axis that fits every ballot, the report says
+  "single-peaked" with that axis, whatever the construction said.
 
 With ``n`` candidates (at most 64), ``b`` ballots and ``d`` distinct
 complete rankings among them, :func:`single_peaked_report` takes
@@ -127,6 +141,7 @@ SOURCE_PAIRWISE = "pairwise"
 SEARCH_EXACT = "exact"  # single-peaked: the axis was constructed, nothing to search
 SEARCH_EXHAUSTIVE = "exhaustive"
 SEARCH_GREEDY = "greedy"
+VERDICT_EXACT = "exact"  # ``single_peaked`` itself is always a decision, whatever ``search`` says
 PREDICTION_NONE = "none"
 PREDICTION_WINNER = "condorcet_winner"
 PREDICTION_NO_WINNER = "no_condorcet_winner"
@@ -411,6 +426,15 @@ class SinglePeakedReport:
       see the module docstring; set only when single-peaked with at least one
       ballot (``()``, ``None``, ``"none"``, ``None`` otherwise).
     * ``condorcet_winner`` - of the complete ballots.
+    * ``verdict`` - always ``"exact"``: ``single_peaked`` is a decision, for
+      every number of candidates the package allows, never the outcome of a
+      bounded search.  ``True`` is proved by ``axis`` (anybody can check a
+      line against the ballots); ``False`` means the construction in
+      :func:`medivote.tally.find_single_peaked_axis`, which is a complete
+      decision procedure, found a contradiction, and no line the search
+      below came across fits every ballot either.  Only ``fitting_ballots``
+      and ``axis`` of a profile that is *not* single-peaked depend on
+      ``search``.
     """
 
     n_candidates: int
@@ -453,6 +477,16 @@ class SinglePeakedReport:
         if self.matches_theorem is not None:
             _flag(self.matches_theorem, "matches_theorem")
 
+    @property
+    def verdict(self) -> str:
+        """How far ``single_peaked`` can be trusted: always :data:`VERDICT_EXACT` (see the class docstring)."""
+        return VERDICT_EXACT
+
+    @property
+    def best_axis_is_optimal(self) -> bool:
+        """False only after a greedy search: ``fitting_ballots`` is then a lower bound on the best possible."""
+        return self.search != SEARCH_GREEDY
+
     def to_obj(self) -> dict[str, Any]:
         return {
             "axes_tried": self.axes_tried,
@@ -469,6 +503,7 @@ class SinglePeakedReport:
             "prediction": self.prediction,
             "search": self.search,
             "single_peaked": self.single_peaked,
+            "verdict": self.verdict,
         }
 
 
@@ -537,6 +572,12 @@ def single_peaked_report(n: int, rankings: Sequence[Sequence[int]]) -> SinglePea
     axis = find_single_peaked_axis(complete, count)
     if axis is None:
         best, fit, search, tried = _best_axis(grouped, count)
+        if fit == len(complete):
+            # The construction said "no line" and the search then found one that fits every ballot.
+            # No such profile is known (tests/unit/test_review_tally.py compares the construction with
+            # three independent deciders); should one exist, the line is the proof and it wins.
+            axis = best
+    if axis is None:
         return SinglePeakedReport(
             n_candidates=count,
             ballots=len(supplied),

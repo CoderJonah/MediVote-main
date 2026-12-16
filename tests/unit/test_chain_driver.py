@@ -1904,3 +1904,496 @@ def test_long_run_with_loss_crashes_and_partitions(simnet, toy4, seed):
     fresh = net.check()
     assert fresh.state.get("counter/alpha") == 30 and fresh.state.get("counter/beta") == 30
     assert sum(len(n.boots) - 1 for n in net.nodes) >= 2
+
+
+# ==================================================================================
+# a sign guard that knows less than the validator signed
+# ==================================================================================
+
+
+def guard_files(root, name="node"):
+    directory = root / name / "guard"
+    return sorted(p for p in directory.iterdir() if p.name.startswith("signguard-"))
+
+
+def log_files(root, name="node"):
+    directory = root / name / "guard"
+    return sorted(p for p in directory.iterdir() if p.name.startswith("wal-"))
+
+
+def note(signed, messages):
+    for message in messages:
+        signed.setdefault(slot_of(message), set()).add(content_of(message))
+    return signed
+
+
+def signs_at_height_four(bench, toy4, chain):
+    """A validator that followed three blocks and has signed in round 0 of height 4."""
+    me = proposer_key(toy4, 4)
+    driver = bench.driver(toy4, key=me)
+    for block, commit in chain[:3]:
+        driver.on_block(block, commit)
+    sent = broadcasts(driver.start())
+    assert [slot_of(m)[1:] for m in sent] == [("proposal", 4, 0), (PREVOTE, 4, 0)]
+    assert driver.signing_blocked is None
+    bench.close(driver)
+    return me, sent
+
+
+def test_a_validator_that_lost_its_guard_directory_sits_out_the_height_it_may_have_signed(bench, toy4):
+    chain = reference_chain(toy4, 5)
+    me, sent = signs_at_height_four(bench, toy4, chain)
+    shutil.rmtree(bench.root / "node" / "guard")
+    bench.clock.now += 7  # another time: a block built now would be another block
+
+    driver = bench.driver(toy4, key=me)
+    assert driver.height == 3 and driver.halted is None
+    reason = driver.signing_blocked
+    assert reason is not None and "sign guard record" in reason and "height 4" in reason and "height 5" in reason
+    assert "\n" not in reason and reason.count(". ") == 0  # one sentence
+    after = broadcasts(driver.start())
+    assert log_files(bench.root) == []  # no log for a height it does not sign at
+    # The other three go on to round 1, whose proposer offers a block of its own.
+    others = [k for k in toy4.keys if k is not me]
+    other_proposer = key_of(toy4, toy4.validators.proposer(4, 1))
+    ref = toy4.app()
+    for earlier, _ in chain[:3]:
+        ref.apply_block(earlier)
+    block = toy4.build(ref, [toy4.bump("c", 4)], prev=chain[2], proposer=other_proposer.public_key)
+    actions = []
+    for message in (
+        [proposal_for(toy4, block, round_=1, key=other_proposer)]
+        + votes_for(toy4, PREVOTE, block, others, round_=1)
+        + votes_for(toy4, PRECOMMIT, block, others, round_=1)
+    ):
+        actions += driver.on_message(message)
+    after += broadcasts(actions)
+    assert after == []  # nothing signed at height 4, whatever arrived
+    # ... but it follows: three of four validators finalise the block and it has it
+    assert driver.height == 4 and len(decisions(actions)) == 1
+    # from the next height on it is a validator again
+    assert driver.signing_blocked is None
+    timer = new_height_timer(actions)
+    bench.clock.now += timer.delay_ms
+    started = driver.on_timeout(timer.timeout)
+    waiting = [a.timeout for a in started if isinstance(a, ScheduleTimeout)]  # for the proposer of height 5
+    later = broadcasts(started) + [m for t in waiting for m in broadcasts(driver.on_timeout(t))]
+    assert later and all(m.height == 5 for m in later)
+    assert driver.last_signed.height == 5
+    signed = note(note({}, sent), later)
+    assert all(len(contents) == 1 for contents in signed.values())
+
+    # the same after another restart: the record of height 5 is on disk now
+    bench.close(driver)
+    again = bench.driver(toy4, key=me)
+    assert again.signing_blocked is None and again.last_signed.height == 5
+
+
+def test_the_lost_guard_rule_holds_without_a_write_ahead_log(bench, toy4):
+    chain = reference_chain(toy4, 5)
+    me = proposer_key(toy4, 4)
+    first = bench.driver(toy4, key=me, use_wal=False)
+    for block, commit in chain[:3]:
+        first.on_block(block, commit)
+    assert broadcasts(first.start())
+    bench.close(first)
+    shutil.rmtree(bench.root / "node" / "guard")
+    second = bench.driver(toy4, key=me, use_wal=False)
+    assert second.signing_blocked is not None and broadcasts(second.start()) == []
+
+
+def test_a_node_without_a_key_or_outside_the_validator_set_is_never_said_to_be_blocked(bench, toy4):
+    chain = reference_chain(toy4, 3)
+    for name, key in (("observer", None), ("stranger", toy4.stranger)):
+        driver = bench.driver(toy4, key=key, name=name)
+        for block, commit in chain:
+            driver.on_block(block, commit)
+        bench.close(driver)
+        driver = bench.driver(toy4, key=key, name=name)
+        assert driver.height == 3 and driver.signing_blocked is None and driver.last_signed is None
+        assert broadcasts(driver.start()) == []
+
+
+def test_a_guard_file_that_is_lost_is_rebuilt_from_the_log_of_the_height(bench, toy4):
+    """The record and the lock file are gone, the write-ahead log is not: the log says exactly
+    what was signed, so the validator neither sits the height out nor signs anything else."""
+    chain = reference_chain(toy4, 5)
+    me, sent = signs_at_height_four(bench, toy4, chain)
+    for path in guard_files(bench.root):
+        path.unlink()
+    bench.clock.now += 7
+    driver = bench.driver(toy4, key=me)
+    assert driver.signing_blocked is None
+    record = driver.last_signed
+    assert (record.height, record.round, record.step) == (4, 0, PREVOTE)
+    again = broadcasts(driver.start())
+    assert [content_of(m) for m in again] == [content_of(m) for m in sent]
+    signed = note(note({}, sent), again)
+    assert all(len(contents) == 1 for contents in signed.values())
+
+
+def test_a_guard_and_a_log_that_disagree_stop_the_validator_from_starting(bench, toy4):
+    from medivote.chain.consensus import SignGuard
+
+    chain = reference_chain(toy4, 5)
+    me, sent = signs_at_height_four(bench, toy4, chain)
+    record, lock = guard_files(bench.root)
+    record.unlink()
+    lock.unlink()
+    forged = SignGuard(record)
+    assert forged.authorize(4, 0, PREVOTE, bytes(32))  # the slot the log has, another message
+    forged.close()
+    with pytest.raises(StorageError, match="disagree"):
+        bench.driver(toy4, key=me)
+
+
+def test_a_validator_started_twice_before_it_signs_is_not_taken_for_one_that_lost_its_guard(bench, toy1):
+    """Building a driver creates the lock file of the guard and the log of height 1.  Neither
+    is a sign that anything was signed: a chain must survive its validators being restarted
+    before the first block."""
+    first = bench.driver(toy1)
+    assert first.last_signed is None and first.signing_blocked is None
+    bench.close(first)
+    assert len(guard_files(bench.root)) == 1 and len(log_files(bench.root)) == 1  # a lock file, a log
+    second = bench.driver(toy1)
+    assert second.signing_blocked is None
+    run = Solo(second, bench.clock, toy1).grow(2)
+    assert run.driver.height == 2
+
+
+def test_logs_without_their_guard_over_an_empty_store_refuse_to_start(bench, toy1):
+    first = bench.driver(toy1)
+    bench.close(first)
+    first.close()
+    (lock,) = guard_files(bench.root)
+    lock.unlink()  # the guard's files are gone; the log of height 1 (which shows no signature) is not
+    for _ in range(2):  # and trying does not change what the next start finds
+        with pytest.raises(StorageError, match="without its sign guard"):
+            bench.driver(toy1)
+        bench.stores[-1].close()
+        assert guard_files(bench.root) == [] and len(log_files(bench.root)) == 1
+    for path in log_files(bench.root):  # the operator: this validator has never signed
+        path.unlink()
+    driver = bench.driver(toy1)
+    assert driver.signing_blocked is None and broadcasts(driver.start())
+
+
+def test_logs_without_their_guard_far_above_the_block_store_refuse_to_start(bench, toy1):
+    """The block store was put back to an older state and the guard's files are gone, but its
+    logs show that the validator was five heights further: one height of silence is not enough."""
+    run = solo(bench, toy1, height=2)
+    bench.close(run.driver)
+    saved = bench.root / "saved"
+    shutil.copytree(bench.root / "node" / "store", saved)
+    run = Solo(bench.driver(toy1), bench.clock, toy1).grow(5)
+    bench.close(run.driver)
+    run.driver.close()
+    shutil.rmtree(bench.root / "node" / "store")
+    shutil.copytree(saved, bench.root / "node" / "store")
+    for path in guard_files(bench.root):
+        path.unlink()
+    with pytest.raises(StorageError, match="up to height 6 .* ends at height 2"):
+        bench.driver(toy1)
+    assert guard_files(bench.root) == []
+
+
+def test_last_signed_is_the_guard_record_and_cannot_be_set(bench, toy4):
+    from medivote.chain.consensus import SignGuard, SignRecord
+
+    me = proposer_key(toy4, 1)
+    driver = bench.driver(toy4, key=me)
+    assert driver.last_signed is None
+    sent = broadcasts(driver.start())
+    record = driver.last_signed
+    assert isinstance(record, SignRecord)
+    assert (record.height, record.round, record.step) == (1, 0, PREVOTE) == slot_of(sent[-1])[2:] + (PREVOTE,)
+    (path,) = [p for p in guard_files(bench.root) if p.name.endswith(".json")]
+    assert SignGuard(path).last == record  # what the node's tests used to read from the file
+    with pytest.raises(AttributeError):
+        driver.last_signed = None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        record.height = 0
+    bench.close(driver)
+    assert bench.driver(toy4, key=me).last_signed == record  # also after a restart
+    assert bench.driver(toy4, key=None, name="observer").last_signed is None
+    unguarded = bench.driver(toy4, key=me, guard=False, name="unguarded")
+    unguarded.start()
+    assert unguarded.last_signed.height == 1  # kept in memory when there is no guard directory
+
+
+def backup_manager(root):
+    from medivote.backup.destinations import LocalDirectoryDestination
+    from medivote.backup.manager import BackupManager
+
+    from .test_chain_app import toy_key
+
+    signer = toy_key("backup-signer")
+    for name in ("copies-a", "copies-b", "work"):
+        (root / name).mkdir()
+    return BackupManager(
+        destinations=[LocalDirectoryDestination(n, root / f"copies-{n}") for n in ("a", "b")],
+        key=bytes(range(32)),
+        signer=signer,
+        trusted_signers=[signer.public_key],
+        work_dir=root / "work",
+    )
+
+
+def test_a_validator_restored_from_a_backup_follows_and_signs_nothing_until_it_is_allowed(bench, toy1):
+    from medivote.backup.chain import allow_signing_after_restore, backup_node, restore_node
+
+    # The validator of a one-validator chain is backed up at height 3 and goes on to height 6.
+    run = solo(bench, toy1, height=3)
+    manager = backup_manager(bench.root)
+    backup_node(manager, bench.root / "node", genesis=toy1.genesis, store_dir="store")
+    run.grow(6)
+    original = run.driver
+    signed = {}
+    final = {h: (original.store.get_block(h), original.store.get_commit(h)) for h in range(4, 7)}
+    for block, commit in final.values():  # what the lost validator signed after the backup
+        for sig in commit.signatures:
+            signed.setdefault(block.header.height, set()).add(block.hash())
+    bench.close(original)
+    original.close()
+
+    # The machine is lost and the backup is restored: a chain of three blocks, and a guard as old.
+    restore_node(manager, bench.root / "restored", toy1.genesis, store_dir="store")
+    bench.clock.now += 7
+    driver = bench.driver(toy1, name="restored")
+    assert driver.height == 3 and driver.last_signed.height == 3
+    reason = driver.signing_blocked
+    assert reason is not None and "restored from a backup" in reason and "allow_signing_after_restore" in reason
+    assert "\n" not in reason and reason.count(". ") == 0
+    sent = broadcasts(driver.start())
+    for height in (4, 5):  # it follows the chain ...
+        actions = driver.on_block(*final[height])
+        assert driver.height == height and driver.signing_blocked is not None
+        sent += broadcasts(actions) + broadcasts(driver.on_timeout(new_height_timer(actions).timeout))
+    assert sent == []  # ... and signs nothing, at heights it signed at before or at new ones
+    assert driver.last_signed.height == 3
+    bench.close(driver)
+    driver.close()
+
+    # The operator: the network (here the lost validator itself) got to height 6, so 7 may be signed at.
+    allow_signing_after_restore(bench.root / "restored", 7)
+    driver = bench.driver(toy1, name="restored")
+    assert driver.height == 5
+    reason = driver.signing_blocked
+    assert reason is not None and "through height 7" in reason and "from height 8" in reason
+    sent = broadcasts(driver.start())
+    actions = driver.on_block(*final[6])
+    sent += broadcasts(actions)
+    assert driver.core.height == 7 and driver.signing_blocked is not None
+    sent += broadcasts(driver.on_timeout(new_height_timer(actions).timeout))
+    assert sent == [] and driver.height == 6  # height 7 is still within what it was told
+    # (Nobody else can finalise height 7 on a chain of one validator: the next test has four.)
+
+
+def test_after_the_allowed_height_a_restored_validator_signs_again_and_never_below_it(bench, toy4):
+    """Four validators, so that the chain goes on without the restored one."""
+    from medivote.backup.chain import backup_node, restore_node
+
+    chain = reference_chain(toy4, 7)
+    me, before = signs_at_height_four(bench, toy4, chain)
+    manager = backup_manager(bench.root)
+    backup_node(manager, bench.root / "node", genesis=toy4.genesis, store_dir="store")
+    restore_node(manager, bench.root / "restored", toy4.genesis, store_dir="store", signed_through=6)
+    bench.clock.now += 7
+
+    driver = bench.driver(toy4, key=me, name="restored")
+    assert driver.height == 3 and "through height 6" in driver.signing_blocked
+    sent = broadcasts(driver.start())  # the log of height 4 came back with the backup: not even that is sent again
+    for height in (4, 5, 6):
+        assert driver.signing_blocked is not None
+        actions = driver.on_block(*chain[height - 1])
+        sent += broadcasts(actions)
+        if height < 6:
+            sent += broadcasts(driver.on_timeout(new_height_timer(actions).timeout))
+    assert sent == [] and driver.height == 6
+    assert driver.signing_blocked is None  # height 7 is above what the operator named
+    sent = broadcasts(driver.on_timeout(new_height_timer(actions).timeout))
+    block = chain[6][0]
+    others = [k for k in toy4.keys if k is not me]
+    for message in [proposal_for(toy4, block)] + votes_for(toy4, PREVOTE, block, others):
+        sent += broadcasts(driver.on_message(message))
+    assert sent and all(m.height == 7 for m in sent)
+    assert driver.last_signed.height == 7
+    assert log_files(bench.root, "restored") and all("7" in p.name[-8:] or "8" in p.name[-8:] for p in log_files(bench.root, "restored"))
+
+
+# ==================================================================================
+# the work limit of a block
+# ==================================================================================
+
+
+def test_a_proposer_fills_its_block_up_to_the_work_limit_and_validators_refuse_more(bench):
+    from .test_chain_app import generous_app, heavy_tx, work_app, work_toy
+
+    toy = work_toy(limit=100)
+    me = proposer_key(toy, 1)
+    driver = bench.driver(toy, key=me, app=work_app(toy))
+    heavy = [heavy_tx(toy, n) for n in range(5)]  # 40 each
+    cheap = [toy.bump(counter, 1) for counter in ("c", "d")]
+    for tx in heavy + cheap:
+        driver.submit_tx(tx)
+    with pytest.raises(ValidationError, match="more than a whole block"):
+        driver.submit_tx(heavy_tx(toy, 9, cost=101))
+    block = Block.decode(driver.make_value(1, 0), max_bytes=toy.genesis.params.max_block_bytes)
+    assert list(block.txs) == heavy[:2] + cheap  # 82 of 100: the cheap ones were not kept out
+    assert driver.app.block_cost(block.txs) == 82 and len(driver.mempool) == 7
+    assert driver.validate_value(1, 0, block.encode())
+
+    # A proposer that packs in more: every other rule is kept, and no validator votes for it.
+    greedy = toy.build(generous_app(toy), heavy[:3], time_ms=START, proposer=me.public_key)
+    assert len(greedy.txs) == 3 and driver.value_id(greedy.encode()) == greedy.hash()
+    assert not driver.validate_value(1, 0, greedy.encode())
+    with pytest.raises(ChainError, match="max_block_cost"):
+        driver.on_block(greedy, toy.commit_for(greedy))
+    assert driver.height == 0 and driver.halted is None
+
+
+def test_revalidation_after_a_block_is_bounded_by_work_not_only_by_number(bench):
+    from .test_chain_app import heavy_tx, work_toy
+
+    toy = work_toy(limit=100)  # so a quarter of a block is 25
+    checked = []
+
+    def heavy(state, ctx):
+        checked.append(ctx.tx.payload["n"])
+
+    def app():
+        made = toy.app()
+        made.register("heavy", heavy, signed=False, cost=lambda tx: tx.payload["cost"])
+        return made
+
+    driver = bench.driver(toy, key=None, app=app())
+    for n, cost in enumerate([40, 40, 10, 10, 10, 1, 1]):
+        driver.submit_tx(heavy_tx(toy, n, cost=cost))
+    chain = reference_chain(toy, 3)
+    for expected, (block, commit) in zip(([0], [1], [2, 3]), chain):
+        checked.clear()
+        driver.on_block(block, commit)
+        assert checked == expected  # one however dear it is, then only what fits into 25
+    assert len(driver.mempool) == 7 and driver.stale_dropped == 0
+    # sixteen cheap ones are still all looked at (the bound by number)
+    cheap = bench.driver(toy, key=None, app=app(), name="cheap")
+    for n in range(20):
+        cheap.submit_tx(heavy_tx(toy, n, cost=1))
+    checked.clear()
+    cheap.on_block(*chain[0])
+    assert checked == list(range(16))
+
+
+def test_a_check_budget_bounds_what_submit_tx_validates_between_two_blocks(bench):
+    from .test_chain_app import heavy_tx, work_toy
+
+    toy = work_toy(limit=100)
+    ran = []
+
+    def heavy(state, ctx):
+        ran.append(ctx.tx.payload["n"])
+        if ctx.tx.payload["n"] >= 100:
+            raise ValidationError("no such ring")
+
+    app = toy.app()
+    app.register("heavy", heavy, signed=False, cost=lambda tx: tx.payload["cost"])
+    driver = bench.driver(toy, key=None, app=app, check_budget=50)
+    driver.submit_tx(heavy_tx(toy, 0, cost=90))  # the first is always looked at
+    with pytest.raises(MempoolFull, match="before the next block"):
+        driver.submit_tx(heavy_tx(toy, 1, cost=1))
+    assert ran == [0] and len(driver.mempool) == 1
+    assert driver.mempool.rejected_reason(heavy_tx(toy, 1, cost=1)) is None  # not judged, so not remembered
+
+    chain = reference_chain(toy, 2)
+    driver.on_block(*chain[0])  # a block: the budget is new
+    ran.clear()
+    with pytest.raises(ValidationError, match="no such ring"):
+        driver.submit_tx(heavy_tx(toy, 100, cost=30))  # invalid, and it cost its work all the same
+    driver.submit_tx(heavy_tx(toy, 2, cost=20))  # 50: exactly the budget
+    with pytest.raises(MempoolFull):
+        driver.submit_tx(heavy_tx(toy, 3, cost=1))
+    driver.submit_tx(heavy_tx(toy, 2, cost=20))  # already queued: no work, no refusal
+    with pytest.raises(ValidationError, match="rejected recently"):
+        driver.submit_tx(heavy_tx(toy, 100, cost=30))  # known to be bad: no work either
+    assert ran == [100, 2]
+
+    bench.clock.now += INTERVAL  # no block, but a block interval has passed
+    driver.submit_tx(heavy_tx(toy, 3, cost=1))
+    assert ran == [100, 2, 3]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "10"])
+def test_a_check_budget_is_a_positive_integer_or_none(bench, toy4, bad):
+    with pytest.raises(ChainError, match="check_budget"):
+        bench.driver(toy4, check_budget=bad)
+
+
+def test_one_proposer_cannot_make_a_node_forget_how_the_blocks_of_the_others_were_proposed(bench, toy4):
+    """``header.proposer`` of a block that is new in round R must be the proposer of round R.
+    The driver knows "new" from the proposal, in a bounded memory; a validator that floods it
+    with proposals for rounds of its own must not push the others out."""
+    flooder = proposer_key(toy4, 1, 0)
+    honest = proposer_key(toy4, 1, 1)
+    me = next(k for k in toy4.keys if k not in (flooder, honest))
+    driver = bench.driver(toy4, key=me)
+    driver.start()
+    ref = toy4.app()
+    n = len(toy4.keys)
+    for i in range(driver_module._PROPOSAL_NOTES_KEPT + 8):
+        block = toy4.build(ref, [], time_ms=START + i, proposer=flooder.public_key)
+        driver.on_message(proposal_for(toy4, block, round_=n * i, key=flooder))  # its own rounds, ever further ahead
+    assert len(driver._proposal_rounds) == driver_module._PROPOSAL_NOTES_KEPT // n  # its share, no more
+
+    # Round 1: its proposer offers, as new, a block that names the flooder as its builder.
+    wrong = toy4.build(ref, [toy4.bump("c", 1)], time_ms=START, proposer=flooder.public_key)
+    right = toy4.build(ref, [toy4.bump("c", 1)], time_ms=START + 1, proposer=honest.public_key)
+    driver.on_message(proposal_for(toy4, wrong, round_=1, key=honest))
+    assert not driver.validate_value(1, 1, wrong.encode())  # judged by the strict rule: refused
+    assert driver.validate_value(1, 1, right.encode())
+
+
+def test_the_operator_can_let_a_lone_validator_that_lost_its_guard_sign_again(bench, toy1):
+    """Nobody else can finalise the height a lone validator sits out.  The way out is the
+    operator's word, in a restore marker, that it signed nothing above the height named."""
+    from medivote.chain.consensus.signguard import RestoreMarker, write_restore_marker
+
+    run = solo(bench, toy1, height=3)
+    bench.close(run.driver)
+    run.driver.close()
+    shutil.rmtree(bench.root / "node" / "guard")
+    stuck = bench.driver(toy1)
+    assert "height 4" in stuck.signing_blocked and broadcasts(stuck.start()) == []
+    assert stuck.on_timeout(Timeout(4, 0, "propose")) == [] and stuck.height == 3  # and nothing ever will
+    bench.close(stuck)
+    stuck.close()
+
+    write_restore_marker(bench.root / "node" / "guard", RestoreMarker(restored_height=2, signed_through=3))
+    driver = bench.driver(toy1)
+    assert driver.signing_blocked is None
+    run = Solo(driver, bench.clock, toy1).grow(5)
+    assert run.driver.height == 5 and run.driver.last_signed.height == 5
+
+
+def test_a_guard_file_put_back_from_an_old_copy_is_noticed_by_the_commits_it_signed(bench, toy1):
+    """No restore marker and no log that knows better: the guard says height 2, and the block
+    store holds blocks 3 to 5 with this validator's signature in their commits."""
+    run = solo(bench, toy1, height=2)
+    (record,) = [p for p in guard_files(bench.root) if p.name.endswith(".json")]
+    old_copy = record.read_bytes()
+    run.grow(5)
+    assert run.driver.last_signed.height == 5
+    bench.close(run.driver)
+    run.driver.close()
+
+    fine = bench.driver(toy1)  # the control: with its own record it goes on
+    assert fine.signing_blocked is None
+    bench.close(fine)
+    fine.close()
+
+    record.write_bytes(old_copy)
+    driver = bench.driver(toy1)
+    assert driver.last_signed.height == 2
+    reason = driver.signing_blocked
+    assert reason is not None and "old copy" in reason and "block 5" in reason and "height 6" in reason
+    assert "\n" not in reason and reason.count(". ") == 0
+    assert broadcasts(driver.start()) == []  # it had the key to sign height 6 a second time

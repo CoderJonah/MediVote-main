@@ -12,14 +12,14 @@ object and adds the group and its commands.  Nothing else has to change:
 ``medivote.cli.main.build_parser`` finds every ``cmd_*`` module in this
 package by name and calls its ``register``.  The whole of a group::
 
-    # medivote/cli/cmd_node.py
+    # medivote/cli/cmd_example.py
     import argparse
 
     from .common import EXIT_OK, CliError, Subparsers, add_command, add_group, add_password_option
     from .common import emit, load_genesis, load_signing_key, password_from_args
 
 
-    def _run(args: argparse.Namespace) -> int:
+    def _show(args: argparse.Namespace) -> int:
         genesis = load_genesis(args.genesis)                       # CliError (exit 1) if it is not one
         password = password_from_args(args, f"Password for {args.key}")
         key = load_signing_key(args.key, password, ("node",))      # never print or log key.seed
@@ -30,17 +30,17 @@ package by name and calls its ``register``.  The whole of a group::
 
 
     def register(subparsers: Subparsers) -> None:
-        commands = add_group(subparsers, "node", "run a node")
-        run = add_command(
-            commands, "run", _run, "run a node until it is stopped",
+        commands = add_group(subparsers, "example", "an example of a command group")
+        show = add_command(
+            commands, "show", _show, "show the public key of a node's key file",
             writes="the block store and the write-ahead log under DATA_DIR.",
             refuses="a data directory that belongs to another chain.",
             json_keys={"node": "the node's public key, hex"},      # adds --json and documents it
         )
-        run.add_argument("--genesis", required=True, metavar="FILE")
-        run.add_argument("--chain-id", required=True, metavar="ID")
-        run.add_argument("--key", required=True, metavar="KEYFILE")
-        add_password_option(run)                                   # --password-file / --password-env
+        show.add_argument("--genesis", required=True, metavar="FILE")
+        show.add_argument("--chain-id", required=True, metavar="ID")
+        show.add_argument("--key", required=True, metavar="KEYFILE")
+        add_password_option(show)                                  # --password-file / --password-env
 
 What every command must keep, and the helper in ``medivote.cli.common`` for it
 -----------------------------------------------------------------------------
@@ -61,6 +61,9 @@ What every command must keep, and the helper in ``medivote.cli.common`` for it
   whose keys the command documented in ``json_keys``), ``emit_json``;
   ``safe_text`` for every string that comes from a file.
 * Input: ``parse_public_key``, ``load_genesis``.
+* A new output file: ``write_new_file`` (exclusive create: it never replaces
+  or writes through what is at the path, and leaves the whole file or none).
+  Never "check that it does not exist, then write".
 * ``--help`` says what a command does, what it writes and what it refuses:
   ``add_command`` requires ``writes=`` and ``refuses=``.
 """

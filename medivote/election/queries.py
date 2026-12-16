@@ -29,8 +29,9 @@ from typing import Any, Iterator, Optional
 
 from ..chain.state import StateView
 from ..crypto.group import Point
-from ..crypto.threshold import DkgCommitment
+from ..crypto.threshold import DkgCommitment, PartialDecryption
 from ..errors import ValidationError
+from ..protocol import beacon
 from ..protocol.ballot import RankedBallot
 from ..protocol.decryption import DecryptionBatch
 from ..protocol.dkg import DkgComplaint, DkgShares
@@ -55,12 +56,18 @@ from .schema import (
     k_dec,
     k_dkg_commit,
     k_dkg_complaint,
+    k_dkg_hash,
+    k_dkg_keys,
+    k_dkg_proof,
     k_dkg_ready,
+    k_dkg_salt,
     k_dkg_shares,
     k_image,
     k_key,
     k_result,
     k_rings,
+    k_seed,
+    k_seed_share,
     load_config,
     load_meta,
     load_ring,
@@ -83,8 +90,12 @@ class DkgTranscript:
 
     ``commitments`` and ``shares`` are in trustee index order and hold only
     what has been published so far; ``ready`` lists the trustees that have
-    declared their shares good; ``complaint`` is the complaint that aborted
-    the ceremony, if one did; ``complete`` says the election key exists.
+    proven that they hold their share; ``complaint`` is the complaint that
+    aborted the ceremony, if one did; ``complete`` says the election key
+    exists.  ``hashes`` maps a trustee index to the commitment hash it
+    published first, ``salts`` to the salt it opened that hash with and
+    ``proofs`` to its proof of its share; each holds only what is on the
+    chain so far.
     """
 
     commitments: tuple[DkgCommitment, ...]
@@ -92,6 +103,9 @@ class DkgTranscript:
     ready: tuple[int, ...]
     complaint: Optional[DkgComplaint]
     complete: bool
+    hashes: tuple[tuple[int, bytes], ...] = ()
+    salts: tuple[tuple[int, bytes], ...] = ()
+    proofs: tuple[PartialDecryption, ...] = ()
 
 
 def list_elections(view: StateView) -> tuple[bytes, ...]:
@@ -139,14 +153,58 @@ def get_verification_keys(view: StateView, election_id: bytes) -> tuple[Point, .
     return tuple(point_from_hex(item) for item in stored["verification_keys"])
 
 
+def get_roll_digest(view: StateView, election_id: bytes) -> Optional[bytes]:
+    """The digest the roll was sealed with, or ``None`` before it is sealed."""
+    meta = load_meta(view, election_id)
+    if meta is None or not meta["roll_sealed"] or not is_hex(meta["roll_digest"], 64):
+        return None
+    return bytes.fromhex(meta["roll_digest"])
+
+
+def get_ring_seed(view: StateView, election_id: bytes) -> Optional[bytes]:
+    """The 32-byte ring seed the trustees produced, or ``None`` while there is none.
+
+    The rings are ``protocol.roll.assign_rings(election_id, roll, ring_size, seed=<this>)``.
+    """
+    meta = load_meta(view, election_id)
+    if meta is None or not is_hex(meta.get("ring_seed"), 64):
+        return None
+    return bytes.fromhex(meta["ring_seed"])
+
+
+def get_ring_seed_base(view: StateView, election_id: bytes) -> Optional[Point]:
+    """The point each trustee multiplies by its share for the ring seed; ``None`` before the roll is sealed."""
+    digest = get_roll_digest(view, election_id)
+    return None if digest is None else beacon.ring_seed_base(election_id, digest)
+
+
+def get_ring_seed_shares(view: StateView, election_id: bytes) -> tuple[PartialDecryption, ...]:
+    """The accepted parts of the ring seed, in trustee index order."""
+    config = load_config(view, election_id)
+    if config is None:
+        return ()
+    out: list[PartialDecryption] = []
+    for index in range(1, len(config.trustees) + 1):
+        stored = view.get(k_seed_share(election_id, index))
+        if stored is not None:
+            out.append(beacon.decode_partial(stored))
+    return tuple(out)
+
+
+def get_deadlines(view: StateView, election_id: bytes) -> Optional[dict[str, Optional[int]]]:
+    """The block heights at which the election fails if a step is missing: ``schema.deadline_heights``."""
+    meta = load_meta(view, election_id)
+    return None if meta is None else schema.deadline_heights(meta)
+
+
 def ring_sizes(view: StateView, election_id: bytes) -> tuple[int, ...]:
-    """The size of every ring; empty until the roll is sealed."""
+    """The size of every ring; empty until the ring seed exists."""
     stored = view.get(k_rings(election_id))
     return () if stored is None else tuple(stored)
 
 
 def ring_count(view: StateView, election_id: bytes) -> int:
-    """The number of rings; 0 until the roll is sealed."""
+    """The number of rings; 0 until the ring seed exists."""
     return len(ring_sizes(view, election_id))
 
 
@@ -243,6 +301,9 @@ def get_dkg_transcript(view: StateView, election_id: bytes) -> Optional[DkgTrans
     commitments: list[DkgCommitment] = []
     shares: list[DkgShares] = []
     ready: list[int] = []
+    hashes: list[tuple[int, bytes]] = []
+    salts: list[tuple[int, bytes]] = []
+    proofs: list[PartialDecryption] = []
     for index in range(1, len(config.trustees) + 1):
         stored = view.get(k_dkg_commit(election_id, index))
         if stored is not None:
@@ -252,6 +313,15 @@ def get_dkg_transcript(view: StateView, election_id: bytes) -> Optional[DkgTrans
             shares.append(DkgShares.from_obj(stored))
         if view.has(k_dkg_ready(election_id, index)):
             ready.append(index)
+        stored = view.get(k_dkg_hash(election_id, index))
+        if isinstance(stored, str) and is_hex(stored, 64):
+            hashes.append((index, bytes.fromhex(stored)))
+        stored = view.get(k_dkg_salt(election_id, index))
+        if isinstance(stored, str) and is_hex(stored, 64):
+            salts.append((index, bytes.fromhex(stored)))
+        stored = view.get(k_dkg_proof(election_id, index))
+        if stored is not None:
+            proofs.append(beacon.decode_partial(stored))
     complaint = view.get(k_dkg_complaint(election_id))
     return DkgTranscript(
         commitments=tuple(commitments),
@@ -259,6 +329,9 @@ def get_dkg_transcript(view: StateView, election_id: bytes) -> Optional[DkgTrans
         ready=tuple(ready),
         complaint=None if complaint is None else DkgComplaint.from_obj(complaint),
         complete=bool(meta["dkg_complete"]),
+        hashes=tuple(hashes),
+        salts=tuple(salts),
+        proofs=tuple(proofs),
     )
 
 
@@ -312,7 +385,16 @@ def summary(view: StateView, election_id: bytes, time_ms: int) -> Optional[dict[
 
     ``status`` is the status at ``time_ms`` (:func:`get_status`) and
     ``stored_status`` what the state records; ``election_key`` is hex or
-    ``None``; ``result`` is the stored result or ``None``.
+    ``None``; ``result`` is the stored result or ``None``.  ``roll_digest``
+    is the digest the roll was sealed with (hex, ``None`` before);
+    ``ring_seed`` the seed the rings were assigned with (hex, ``None`` until
+    the trustees have produced it: there are no rings before);
+    ``ring_seed_shares`` how many trustees have published their part of it;
+    ``ceremony_hashes`` how many have published their commitment hash;
+    ``deadlines`` the block heights at which the election fails if the
+    ceremony, the ring seed or the decryption is still missing (``None`` for
+    a step that is done or not due yet) and ``deadline_blocks`` the three
+    limits themselves.
     """
     if not is_int(time_ms, 0, 2**53 - 1):
         raise ValidationError("time_ms must be a non-negative integer")
@@ -323,17 +405,23 @@ def summary(view: StateView, election_id: bytes, time_ms: int) -> Optional[dict[
     return {
         "ballot_count": int(meta["ballots"]),
         "ceremony_complete": bool(meta["dkg_complete"]),
+        "ceremony_hashes": int(meta["dkg_hashes"]),
         "closed_height": meta["closed_height"],
         "config": config.to_obj(),
         "created_height": meta["created_height"],
+        "deadline_blocks": dict(meta["deadlines"]),
+        "deadlines": schema.deadline_heights(meta),
         "decryption": {"combined": int(meta["combined"]), "positions": int(meta["positions"])},
         "election_id": election_id.hex(),
         "election_key": None if key is None else key["election_key"],
         "failure": meta["failure"],
         "finished_height": meta["finished_height"],
         "result": get_result(view, election_id),
+        "ring_seed": meta["ring_seed"],
+        "ring_seed_shares": int(meta["ring_seed_shares"]),
         "ring_sizes": list(ring_sizes(view, election_id)),
         "roll_count": int(meta["roll_count"]),
+        "roll_digest": meta["roll_digest"] if meta["roll_sealed"] else None,
         "roll_sealed": bool(meta["roll_sealed"]),
         "status": status_at(config, meta, time_ms),
         "stored_status": meta["status"],
@@ -418,12 +506,25 @@ def ceremony_json(view: StateView, election_id: bytes) -> Optional[dict[str, Any
     ceremony is complete, its ``verification_key``.  ``complaint`` is the
     complaint that aborted the ceremony, if one did; ``failure`` the
     election's failure record.
+
+    The commit-then-reveal round and the proofs of the shares: each entry
+    also has ``commitment_hash`` (what the trustee published first, hex),
+    ``salt`` (what it opened the hash with, hex), ``ready_proof`` (the stored
+    ``{"index", "point", "proof"}``) and ``pending_verification_key`` (the
+    key that proof is verified against: known as soon as all commitments
+    are, before the ceremony is complete); all ``None`` until they exist.
+    ``hashes`` counts the commitment hashes; ``share_proof_base`` is the
+    fixed base of the proofs (hex); ``pending_election_key`` is the key the
+    commitments give, before every trustee has proven its share
+    (``election_key`` stays ``None`` until then).
     """
     config, meta = load_config(view, election_id), load_meta(view, election_id)
     if config is None or meta is None:
         return None
     key = view.get(k_key(election_id))
     verification = [] if key is None else list(key["verification_keys"])
+    pending = view.get(k_dkg_keys(election_id))
+    pending_keys = [] if pending is None else list(pending["verification_keys"])
     trustees: list[dict[str, Any]] = []
     for index, trustee in enumerate(config.trustees, start=1):
         ready_height = view.get(k_dkg_ready(election_id, index))
@@ -431,9 +532,13 @@ def ceremony_json(view: StateView, election_id: bytes) -> Optional[dict[str, Any
         entry.update(
             {
                 "commitment": view.get(k_dkg_commit(election_id, index)),
+                "commitment_hash": view.get(k_dkg_hash(election_id, index)),
                 "index": index,
+                "pending_verification_key": pending_keys[index - 1] if pending_keys else None,
                 "ready": ready_height is not None,
                 "ready_height": ready_height,
+                "ready_proof": view.get(k_dkg_proof(election_id, index)),
+                "salt": view.get(k_dkg_salt(election_id, index)),
                 "shares": view.get(k_dkg_shares(election_id, index)),
                 "verification_key": verification[index - 1] if verification else None,
             }
@@ -446,7 +551,10 @@ def ceremony_json(view: StateView, election_id: bytes) -> Optional[dict[str, Any
         "election_id": election_id.hex(),
         "election_key": None if key is None else key["election_key"],
         "failure": meta["failure"],
+        "hashes": int(meta["dkg_hashes"]),
+        "pending_election_key": None if pending is None else pending["election_key"],
         "ready": int(meta["dkg_ready"]),
+        "share_proof_base": beacon.share_proof_base(election_id).to_hex(),
         "shares": int(meta["dkg_shares"]),
         "threshold": config.threshold,
         "trustees": trustees,
@@ -454,15 +562,24 @@ def ceremony_json(view: StateView, election_id: bytes) -> Optional[dict[str, Any
 
 
 def roll_json(view: StateView, election_id: bytes, *, include_keys: bool = True) -> Optional[dict[str, Any]]:
-    """The roll: its keys, its digest and, once sealed, the ring every key was assigned to.
+    """The roll: its keys, its digest, the ring seed and, once that exists, the ring of every key.
 
     ``keys`` are the 33-byte encodings in hex, in order of x-coordinate.
     ``digest`` is ``protocol.roll.roll_digest`` of the keys on the chain now:
     what a ``roll_seal`` must carry, together with ``count``; once the roll is
     sealed it is the digest it was sealed with.  ``rings`` is empty until
-    then; afterwards ``rings[i]`` lists the members of ring ``i`` in the
-    sealed order, which is what a ballot's ``ring_index`` names and what a
-    ring signature is verified against.  With ``include_keys=False`` both
+    the trustees have produced the ring seed (sealing alone assigns no
+    rings); afterwards ``rings[i]`` lists the members of ring ``i`` in the
+    assigned order, which is what a ballot's ``ring_index`` names and what a
+    ring signature is verified against.  ``ring_seed`` is that seed (hex,
+    ``None`` before): the rings are ``assign_rings(election_id, keys,
+    ring_size, seed=ring_seed)``.  ``ring_seed_base`` is the point every
+    trustee multiplies by its share (hex, ``None`` before the roll is
+    sealed), ``ring_seed_point`` the combined point the seed is the hash of,
+    ``ring_seed_used`` the trustees whose parts were combined,
+    ``ring_seed_height`` the height at which the seed was fixed, and
+    ``ring_seed_shares`` every accepted part (``{"index", "point",
+    "proof"}``) in trustee order.  With ``include_keys=False`` both
     ``keys`` and ``rings`` are left empty (``ring_sizes`` still says how the
     roll was split; :func:`ring_json` returns one ring).  The worst case is
     20,000 keys: about 1.4 MB for each of the two lists.
@@ -480,11 +597,26 @@ def roll_json(view: StateView, election_id: bytes, *, include_keys: bool = True)
     if include_keys:
         for index in range(len(sizes)):
             rings.append(list(view.get(schema.k_ring(election_id, index)) or ()))
+    seed = view.get(k_seed(election_id))
+    seed_base: Optional[str] = None
+    if sealed and is_hex(digest, 64):
+        seed_base = beacon.ring_seed_base(election_id, bytes.fromhex(digest)).to_hex()
+    seed_shares: list[Any] = []
+    for index in range(1, len(config.trustees) + 1):
+        stored = view.get(k_seed_share(election_id, index))
+        if stored is not None:
+            seed_shares.append(stored)
     return {
         "count": int(meta["roll_count"]),
         "digest": digest,
         "election_id": election_id.hex(),
         "keys": keys if include_keys else [],
+        "ring_seed": meta["ring_seed"],
+        "ring_seed_base": seed_base,
+        "ring_seed_height": None if seed is None else seed["height"],
+        "ring_seed_point": None if seed is None else seed["point"],
+        "ring_seed_shares": seed_shares,
+        "ring_seed_used": [] if seed is None else list(seed["used"]),
         "ring_size": config.ring_size,
         "ring_sizes": sizes,
         "rings": rings,
@@ -642,13 +774,16 @@ def result_json(view: StateView, election_id: bytes) -> Optional[dict[str, Any]]
 
     ``status`` is the stored status; ``failure`` is ``None`` or the failure
     record of a failed election; ``closed_height`` and ``finished_height``
-    say when.  docs/TRANSACTIONS.md lists the fields of ``result``.
+    say when.  ``decryption_deadline_height`` is the height at which a closed
+    election fails if its decryption is not complete (``None`` otherwise).
+    docs/TRANSACTIONS.md lists the fields of ``result``.
     """
     meta = load_meta(view, election_id)
     if meta is None:
         return None
     return {
         "closed_height": meta["closed_height"],
+        "decryption_deadline_height": schema.deadline_heights(meta)["decryption"],
         "election_id": election_id.hex(),
         "failure": meta["failure"],
         "finished_height": meta["finished_height"],

@@ -14,6 +14,7 @@ from medivote.chain.state import State
 from medivote.codec import canonical_bytes
 from medivote.election import queries, schema, txs
 from medivote.errors import ValidationError
+from medivote.protocol import beacon
 from medivote.protocol.decryption import DecryptionBatch, make_batch
 from medivote.protocol.roll import assign_rings, roll_digest
 from medivote.tally import pairwise_matrix, tally
@@ -132,18 +133,35 @@ def test_views_through_a_whole_election(mode):
     assert info == queries.summary(world.state, eid, world.now)
     assert info["config"] == config.to_obj() and info["status"] == "setup" and info["election_key"] is None
     assert (info["created_height"], info["closed_height"], info["finished_height"]) == (1, None, None)
+    assert (info["roll_digest"], info["ring_seed"], info["ring_seed_shares"], info["ceremony_hashes"]) == (None, None, 0, 0)
+    assert info["deadline_blocks"] == {
+        "ceremony": schema.CEREMONY_DEADLINE_BLOCKS,
+        "decryption": schema.DECRYPTION_DEADLINE_BLOCKS,
+        "ring_seed": schema.RING_SEED_DEADLINE_BLOCKS,
+    }
+    assert info["deadlines"] == {"ceremony": 1 + schema.CEREMONY_DEADLINE_BLOCKS, "decryption": None, "ring_seed": None}
     ceremony = seen["ceremony"]
+    assert ceremony["hashes"] == 0 and ceremony["pending_election_key"] is None
+    assert ceremony["share_proof_base"] == beacon.share_proof_base(eid).to_hex()
     assert ceremony["complete"] is False and ceremony["election_key"] is None and ceremony["threshold"] == 2
     assert [t["index"] for t in ceremony["trustees"]] == [1, 2, 3]
     for entry, trustee in zip(ceremony["trustees"], config.trustees):
         assert {k: entry[k] for k in ("name", "sign_key", "transport_key")} == trustee.to_obj()
         assert entry["commitment"] is None and entry["shares"] is None and entry["verification_key"] is None
         assert entry["ready"] is False and entry["ready_height"] is None
+        assert entry["commitment_hash"] is None and entry["salt"] is None and entry["ready_proof"] is None
+        assert entry["pending_verification_key"] is None
     assert seen["roll"] == {
         "count": 0,
         "digest": roll_digest([]).hex(),
         "election_id": eid.hex(),
         "keys": [],
+        "ring_seed": None,
+        "ring_seed_base": None,
+        "ring_seed_height": None,
+        "ring_seed_point": None,
+        "ring_seed_shares": [],
+        "ring_seed_used": [],
         "ring_size": 2,
         "ring_sizes": [],
         "rings": [],
@@ -153,6 +171,7 @@ def test_views_through_a_whole_election(mode):
     assert seen["decryption"]["batches"] == [] and seen["positions"]["items"] == []
     assert seen["result"] == {
         "closed_height": None,
+        "decryption_deadline_height": None,
         "election_id": eid.hex(),
         "failure": None,
         "finished_height": None,
@@ -162,12 +181,32 @@ def test_views_through_a_whole_election(mode):
 
     # -- the key ceremony --------------------------------------------------------
     world.make_sessions()
+    world.block([world.tx_precommit(1), world.tx_precommit(3)])
+    ceremony = plain(election.ceremony_json(world.state, eid))
+    assert ceremony["hashes"] == 2
+    assert [t["commitment_hash"] for t in ceremony["trustees"]] == [
+        world.sessions[0].commit_hash.hex(),
+        None,
+        world.sessions[2].commit_hash.hex(),
+    ]
+    assert election.election_json(world.state, eid, world.now)["ceremony_hashes"] == 2
+    world.block([world.tx_precommit(2)])
     world.block([world.tx_commit(1), world.tx_commit(3)])
     ceremony = plain(election.ceremony_json(world.state, eid))
     assert [t["commitment"] is not None for t in ceremony["trustees"]] == [True, False, True]
     assert ceremony["trustees"][2]["commitment"] == world.sessions[2].commitment.to_obj()
+    assert [t["salt"] for t in ceremony["trustees"]] == [
+        world.sessions[0].commit_salt.hex(),
+        None,
+        world.sessions[2].commit_salt.hex(),
+    ]
     assert (ceremony["commitments"], ceremony["shares"], ceremony["ready"]) == (2, 0, 0)
+    assert ceremony["pending_election_key"] is None
     world.block([world.tx_commit(2)])
+    ceremony = plain(election.ceremony_json(world.state, eid))
+    pending = world.state.get(schema.k_dkg_keys(eid))
+    assert ceremony["pending_election_key"] == pending["election_key"] and ceremony["election_key"] is None
+    assert [t["pending_verification_key"] for t in ceremony["trustees"]] == pending["verification_keys"]
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
     world.receive_all()
     world.block([world.tx_ready(2)])
@@ -175,7 +214,18 @@ def test_views_through_a_whole_election(mode):
     assert [t["shares"] for t in ceremony["trustees"]] == [s.shares().to_obj() for s in world.sessions]
     assert [t["ready"] for t in ceremony["trustees"]] == [False, True, False]
     assert ceremony["trustees"][1]["ready_height"] == world.app.height
+    assert ceremony["trustees"][1]["ready_proof"] == world.state.get(schema.k_dkg_proof(eid, 2))
+    assert beacon.verify_ready_proof(
+        eid,
+        [schema.point_from_hex(t["pending_verification_key"]) for t in ceremony["trustees"]],
+        beacon.decode_partial(ceremony["trustees"][1]["ready_proof"]),
+    )
+    assert ceremony["trustees"][0]["ready_proof"] is None
     assert ceremony["complete"] is False and ceremony["election_key"] is None
+    transcript = queries.get_dkg_transcript(world.state, eid)
+    assert dict(transcript.hashes) == {i: world.sessions[i - 1].commit_hash for i in (1, 2, 3)}
+    assert dict(transcript.salts) == {i: world.sessions[i - 1].commit_salt for i in (1, 2, 3)}
+    assert [proof.index for proof in transcript.proofs] == [2]
     world.block([world.tx_ready(1), world.tx_ready(3)])
     ceremony = plain(election.ceremony_json(world.state, eid))
     key = queries.get_election_key(world.state, eid)
@@ -184,7 +234,8 @@ def test_views_through_a_whole_election(mode):
         k.to_hex() for k in queries.get_verification_keys(world.state, eid)
     ]
     assert ceremony["complaint"] is None and ceremony["failure"] is None
-    assert election.election_json(world.state, eid, world.now)["ceremony_complete"] is True
+    info = election.election_json(world.state, eid, world.now)
+    assert info["ceremony_complete"] is True and info["deadlines"]["ceremony"] is None
 
     # -- the roll: the registrar seals from what roll_json says -----------------
     world.block([world.tx_roll_add(world.voters[:3])])
@@ -197,7 +248,31 @@ def test_views_through_a_whole_election(mode):
     assert election.ring_json(world.state, eid, 0) is None
     world.block([txs.roll_seal(CHAIN, eid, bytes.fromhex(roll["digest"]), roll["count"], world.registrar)])
     sealed = plain(election.roll_json(world.state, eid))
-    expected_rings = assign_rings(eid, publics, 2)
+    # sealed, and no rings yet: they wait for the trustees' ring seed
+    assert sealed["sealed"] is True and sealed["digest"] == roll["digest"] and sealed["keys"] == roll["keys"]
+    assert sealed["rings"] == [] and sealed["ring_sizes"] == [] and sealed["ring_seed"] is None
+    base = beacon.ring_seed_base(eid, bytes.fromhex(roll["digest"]))
+    assert sealed["ring_seed_base"] == base.to_hex() == queries.get_ring_seed_base(world.state, eid).to_hex()
+    assert sealed["ring_seed_shares"] == [] and sealed["ring_seed_used"] == [] and sealed["ring_seed_point"] is None
+    info = election.election_json(world.state, eid, world.now)
+    assert info["status"] == "setup" and info["roll_digest"] == roll["digest"] and info["ring_seed"] is None
+    assert info["deadlines"]["ring_seed"] == world.app.height + schema.RING_SEED_DEADLINE_BLOCKS
+    assert election.ring_json(world.state, eid, 0) is None
+    world.block([world.tx_seed_share(3)])
+    partly = plain(election.roll_json(world.state, eid))
+    assert partly["ring_seed"] is None and partly["rings"] == []
+    assert partly["ring_seed_shares"] == [world.state.get(schema.k_seed_share(eid, 3))]
+    assert [share.index for share in queries.get_ring_seed_shares(world.state, eid)] == [3]
+    world.block([world.tx_seed_share(1)])
+    sealed = plain(election.roll_json(world.state, eid))
+    seed = world.expected_ring_seed()
+    assert sealed["ring_seed"] == seed.hex() == queries.get_ring_seed(world.state, eid).hex()
+    assert sealed["ring_seed_point"] == (base * world.joint_secret()).to_hex()
+    assert sealed["ring_seed_used"] == [1, 3] and sealed["ring_seed_height"] == world.app.height
+    assert [share["index"] for share in sealed["ring_seed_shares"]] == [1, 3]
+    info = election.election_json(world.state, eid, world.now)
+    assert info["ring_seed"] == seed.hex() and info["ring_seed_shares"] == 2 and info["deadlines"]["ring_seed"] is None
+    expected_rings = assign_rings(eid, publics, 2, seed=seed)
     assert sealed["sealed"] is True and sealed["digest"] == roll["digest"] and sealed["keys"] == roll["keys"]
     assert sealed["rings"] == [[member.to_hex() for member in ring] for ring in expected_rings]
     assert sealed["ring_sizes"] == [2, 3] == [len(ring) for ring in sealed["rings"]]
@@ -323,7 +398,7 @@ def test_views_of_a_failed_election_and_of_several():
     assert [row["status"] for row in rows] == ["failed", "failed"]
     outcome = plain(election.result_json(world.state, world.eid))
     assert outcome["status"] == "failed" and outcome["result"] is None
-    assert outcome["failure"] == {"dkg_complete": False, "reason": "not_ready", "roll_sealed": False}
+    assert outcome["failure"] == {"dkg_complete": False, "reason": "not_ready", "ring_seed": False, "roll_sealed": False}
     assert outcome["finished_height"] == world.app.height and outcome["closed_height"] is None
     info = plain(election.election_json(world.state, world.eid, world.now))
     assert info["failure"] == outcome["failure"] and info["status"] == info["stored_status"] == "failed"
@@ -350,7 +425,7 @@ def test_install_registers_every_type_and_one_hook():
     app = ChainApp(world.genesis)
     assert app.tx_types == ()
     election.install(app)
-    assert app.tx_types == tuple(sorted(schema.TX_TYPES)) and len(schema.TX_TYPES) == 9
+    assert app.tx_types == tuple(sorted(schema.TX_TYPES)) and len(schema.TX_TYPES) == 11
     assert app._hooks == [election.end_block]
     with pytest.raises(ValidationError, match="already has a handler"):
         election.install(app)  # installing twice is a mistake the chain refuses

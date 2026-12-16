@@ -34,6 +34,23 @@ verify it.  The answer is ``"valid"``, ``"undecodable"`` (decoding refused
 it), or ``"invalid"`` (it decoded, but names a ring the election does not have
 or does not verify).
 
+The tool also writes ``tests/vectors/voterside_v2.json`` (``--v2-out``), which
+is deterministic from the first byte to the last:
+
+``hedge``
+    Hedged encryption randomness (:func:`medivote.crypto.elgamal.encrypt` and
+    :func:`medivote.crypto.kem.seal` with ``hedge``) and whole ballots of both
+    kinds, made while the random number generator is *stuck* on one byte.
+    The JavaScript port, with its generator stuck on the same byte, must
+    produce the same bytes.  While they are made, a draw that is not hedged
+    (``secrets.randbelow``) is an error.
+``text``
+    Election definitions that differ from a valid one only in the title or
+    the candidate names, with the verdict of the Python rules.
+``rings``
+    Seeded ring assignments, the ids of roll keys, and rolls that hold a key
+    and its negation (refused).
+
 Every secret in the file is a test key derived from a public label with
 :func:`medivote.crypto.group.hash_to_scalar`.  None of them protects anything.
 """
@@ -41,12 +58,16 @@ Every secret in the file is a test key derived from a public label with
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import functools
 import json
+import secrets
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 _REPOSITORY = str(Path(__file__).resolve().parent.parent)
 if _REPOSITORY not in sys.path:  # run as a script: make the repository importable
@@ -81,22 +102,31 @@ from medivote.protocol.ballot import (  # noqa: E402
     cast_ranked_ballot,
     encode_ranking,
     open_ranked_ballot,
+    seal_hedge,
     verify_ranked_ballot,
 )
 from medivote.protocol.election import ElectionConfig, TrusteeInfo  # noqa: E402
-from medivote.protocol.pairwise import PairwiseBallot, cast_pairwise_ballot, verify_pairwise_ballot  # noqa: E402
+from medivote.protocol.pairwise import (  # noqa: E402
+    PairwiseBallot,
+    cast_pairwise_ballot,
+    encryption_hedges,
+    verify_pairwise_ballot,
+)
 from medivote.protocol.roll import (  # noqa: E402
     RollEntry,
     assign_rings,
     prove_possession,
     ring_of,
     roll_digest,
+    roll_key_id,
     verify_possession,
 )
 
 VERSION = 1
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = ROOT / "tests" / "vectors" / "ballot_v1.json"
+V2_VERSION = 2
+V2_PATH = ROOT / "tests" / "vectors" / "voterside_v2.json"
 
 Json = dict[str, Any]
 
@@ -1002,18 +1032,358 @@ def check(path: Path) -> list[str]:
     return problems
 
 
+# -- the second file: hedged randomness, text rules, seeded rings ----------------------
+
+
+@contextlib.contextmanager
+def stuck_generator(byte: int) -> Iterator[None]:
+    """Make ``secrets.token_bytes`` return only ``byte``; any unhedged draw is an error.
+
+    ``secrets.randbelow`` is what :func:`medivote.crypto.group.random_scalar`
+    draws from.  Nothing a voter does while casting may use it bare: every
+    scalar has to come through a tagged hash that also takes a secret.
+    """
+
+    def unhedged(_: int) -> int:
+        raise AssertionError("an unhedged random draw was made while casting")
+
+    with (
+        mock.patch.object(secrets, "token_bytes", lambda count=32: bytes([byte]) * count),
+        mock.patch.object(secrets, "randbelow", unhedged),
+    ):
+        yield
+
+
+#: What the broken generator is stuck on.  0x00 and 0xff are not even scalars
+#: when repeated 32 times, which the hedged derivation must not care about.
+STUCK_BYTES = (0x00, 0x5A, 0xFF)
+
+#: (election, voter, ranking) of the ballots made with a stuck generator.
+STUCK_BALLOTS: tuple[tuple[str, int, tuple[int, ...]], ...] = (
+    ("ranked4", 0, (2, 0, 3, 1)),
+    ("ranked4", 0, (2, 0, 1, 3)),
+    ("ranked5_truncation", 3, (4, 1)),
+    ("ranked5_truncation", 3, ()),
+    ("pairwise4", 1, (3, 1, 0, 2)),
+    ("pairwise4", 1, (3, 1, 2, 0)),
+    ("pairwise3", 2, (1, 2, 0)),
+)
+
+
+def _stuck_ballot(name: str, voter: int, ranking: tuple[int, ...], byte: int) -> Json:
+    fixture = fixtures()[name]
+    secret = fixture.secrets[voter]
+    cast = cast_pairwise_ballot if fixture.pairwise else cast_ranked_ballot
+    with stuck_generator(byte):
+        ballot = cast(fixture.config, fixture.election_key, fixture.rings, secret, ranking)
+    obj = ballot.to_obj()
+    assert judge(fixture, obj) == VALID
+    case: Json = {"election": name, "voter": voter, "ranking": list(ranking), "stuck": byte, "ballot": obj}
+    image = lsag.key_image(secret, fixture.election_id)
+    if fixture.pairwise:
+        n = fixture.config.n_candidates
+        case["hedges"] = [h.hex() for h in encryption_hedges(secret, fixture.election_id, image, n)]
+        case["hedges_second_attempt"] = [
+            h.hex() for h in encryption_hedges(secret, fixture.election_id, image, n, 1)
+        ]
+    else:
+        case["hedges"] = [seal_hedge(secret, ballot_context(fixture.election_id, image)).hex()]
+    return case
+
+
+def hedge_vectors() -> Json:
+    key = base_mul(vector_key("hedge/key"))
+    other_key = base_mul(vector_key("hedge/key", 1))
+    hedge = tagged_hash("vectors/hedge", b"slot 0")
+    other_hedge = tagged_hash("vectors/hedge", b"slot 1")
+    long_hedge = bytes(range(256)) * 4
+    encryptions = []
+    for byte in STUCK_BYTES:
+        for which, k in (("key", key), ("other key", other_key)):
+            for label, h in (("slot 0", hedge), ("slot 1", other_hedge), ("1024 bytes", long_hedge)):
+                for message in (0, 1, 2, N - 1, -1, N + 1):
+                    with stuck_generator(byte):
+                        ct, r = elgamal.encrypt(k, message, hedge=h)
+                        assert r == elgamal.hedged_randomness(h, k, message)
+                    encryptions.append(
+                        {
+                            "stuck": byte,
+                            "why": f"{which}, {label}",
+                            "key": k.to_hex(),
+                            "hedge": h.hex(),
+                            "message": str(message),
+                            "randomness": scalar_to_hex(r),
+                            "ciphertext": ct.to_obj(),
+                        }
+                    )
+    # The property the whole thing exists for: under one stuck generator no
+    # two different (key, slot, message mod N) share their randomness.
+    by_input: dict[tuple[Any, ...], str] = {}
+    for item in encryptions:
+        by_input.setdefault(
+            (item["stuck"], item["key"], item["hedge"], int(item["message"]) % N), item["randomness"]
+        )
+    for byte in STUCK_BYTES:
+        used = [r for (stuck, *_), r in by_input.items() if stuck == byte]
+        assert len(set(used)) == len(used)
+
+    boxes = []
+    for byte in STUCK_BYTES:
+        for plaintext, context, h in (
+            (b"", b"", hedge),
+            (b"\x00\x02\x01\x00\x00\x00", b"ballot context", hedge),
+            (b"\x00\x02\x00\x01\x00\x00", b"ballot context", hedge),
+            (b"\x00\x02\x01\x00\x00\x00", b"another context", hedge),
+            (b"\x00\x02\x01\x00\x00\x00", b"ballot context", other_hedge),
+            (bytes(range(200)), bytes(32), long_hedge),
+        ):
+            with stuck_generator(byte):
+                box = kem.seal(key, plaintext, context, hedge=h)
+            assert kem.open_box(vector_key("hedge/key"), box, context) == plaintext
+            boxes.append(
+                {
+                    "stuck": byte,
+                    "recipient": key.to_hex(),
+                    "plaintext": plaintext.hex(),
+                    "context": context.hex(),
+                    "hedge": h.hex(),
+                    "box": box.to_obj(),
+                }
+            )
+    for byte in STUCK_BYTES:
+        ephemerals = [item["box"]["ephemeral"] for item in boxes if item["stuck"] == byte]
+        assert len(set(ephemerals)) == len(ephemerals)
+
+    cases = [
+        _stuck_ballot(name, voter, ranking, byte)
+        for name, voter, ranking in STUCK_BALLOTS
+        for byte in STUCK_BYTES
+    ]
+    # Within a pairwise ballot no two ciphertexts share their randomness (the
+    # first components would be equal), stuck generator or not.
+    for case in cases:
+        if "ciphertexts" in case["ballot"]:
+            firsts = [ct["a"] for ct in case["ballot"]["ciphertexts"]]
+            assert len(set(firsts)) == len(firsts)
+    return {"stuck_bytes": list(STUCK_BYTES), "encryptions": encryptions, "boxes": boxes, "ballots": cases}
+
+
+def _judge_config(obj: Json) -> str | None:
+    """The election id of the definition ``obj`` as hex, or ``None`` when Python refuses it."""
+    try:
+        config = ElectionConfig.from_obj(obj)
+        config.validate()
+        return config.election_id.hex()
+    except MediVoteError:
+        return None
+
+
+def text_vectors() -> Json:
+    base = fixtures()["ranked4"].config.to_obj()
+    titles = [
+        "plain",
+        "soft­hyphen",
+        "grapheme͏joiner",
+        "hangulᅟfiller",
+        "hangulᅠfiller",
+        "khmer឴vowel",
+        "khmer឵vowel",
+        "mongolian᠋selector",
+        "mongolian᠏selector",
+        "mongolian᠐digit",
+        "invisible⁡apply",
+        "invisible⁤plus",
+        "deprecated⁪control",
+        "deprecated⁯control",
+        "hangulㅤfiller",
+        "halfwidthﾠfiller",
+        "non﷐character",
+        "non﷯character",
+        "arabicﷰligature",
+        "special￰",
+        "annotation￻",
+        "object￼replacement",
+        "replacement�character",
+        "non￾character",
+        "non￿character",
+        "plane one\U0001fffenon",
+        "plane one\U0001ffffnon",
+        "plane sixteen\U0010fffenon",
+        "plane sixteen\U0010ffffnon",
+        "plane sixteen\U0010fffdprivate",
+        "shorthand\U0001bca0control",
+        "shorthand\U0001bca3control",
+        "shorthand\U0001bca4after",
+        "musical\U0001d173control",
+        "musical\U0001d17acontrol",
+        "musical\U0001d17bafter",
+        "tag\U000e0001character",
+        "tag\U000e007fcharacter",
+        "selector\U000e0100supplement",
+        "selector\U000e0fffend",
+        "after\U000e1000tags",
+        "before\U000dfffdtags",
+        "braille ⠀ inside",
+        "⠀braille first",
+        "braille last⠀",
+        "zero‌width non-joiner inside",
+        "zero‍width joiner inside",
+        "‌non-joiner first",
+        "‍joiner first",
+        "non-joiner last‌",
+        "joiner last‍",
+        "emoji ❤️ presentation",
+        "selector last ❤️",
+        "️selector first",
+        "︀selector first",
+        "selector︀inside",
+        "after selectors︐inside",
+        "family \U0001f468‍\U0001f469‍\U0001f467",
+        "lone \ud800 surrogate",
+        "word⁠joiner",
+        "zero​width space",
+        "byte order﻿mark",
+        "right‮to left",
+        " leading space",
+        "trailing space ",
+        "　ideographic first",
+    ]
+    title_cases = []
+    for title in titles:
+        obj = copy.deepcopy(base)
+        obj["title"] = title
+        title_cases.append({"title": title, "election_id": _judge_config(obj)})
+    candidate_sets = [
+        ("distinct names", ["Alice", "Bob"]),
+        ("equal names", ["Alice", "Alice"]),
+        ("twins: a zero width joiner inside one", ["Alice", "Ali‍ce"]),
+        ("twins: a zero width non-joiner inside one", ["Alice", "Ali‌ce", "Bob"]),
+        ("twins: a variation selector inside one", ["Alice", "Bob", "Alic️e"]),
+        ("twins: a variation selector at the end of one", ["Alice", "Alice️"]),
+        ("twins: different invisible characters in each", ["Ali‌ce", "Ali‍ce"]),
+        ("twins: the same emoji with and without its presentation selector", ["❤", "❤️"]),
+        ("not twins: the invisible character is the only difference from a third name", ["Al‍ice", "Alicia"]),
+        ("not twins: another normalisation form (known limit)", ["é", "é"]),
+        ("not twins: a look-alike letter of another script (known limit)", ["Alice", "Аlice"]),
+        ("a soft hyphen inside a name", ["Alice", "Al­ice"]),
+        ("a tag character inside a name", ["Alice", "Bob\U000e0041"]),
+        ("a joiner at the start of a name", ["‍Alice", "Bob"]),
+        ("a joiner at the end of a name", ["Alice‍", "Bob"]),
+        ("a blank Braille pattern as a whole name", ["Alice", "⠀"]),
+        ("a Hangul filler as a whole name", ["Alice", "ㅤ"]),
+    ]
+    candidate_cases = []
+    for why, names in candidate_sets:
+        obj = copy.deepcopy(base)
+        obj["candidates"] = names
+        candidate_cases.append({"why": why, "candidates": names, "election_id": _judge_config(obj)})
+    trustee_names = ["", "Trustee", "Tru­stee", "Tru‍stee", "‍Trustee", "Trustee⠀", "Tr\U000e0020ustee"]
+    trustee_cases = []
+    for name in trustee_names:
+        obj = copy.deepcopy(base)
+        obj["trustees"][0]["name"] = name
+        trustee_cases.append({"name": name, "election_id": _judge_config(obj)})
+    assert any(case["election_id"] for case in title_cases) and not all(case["election_id"] for case in title_cases)
+    return {"base": base, "titles": title_cases, "candidates": candidate_cases, "trustee_names": trustee_cases}
+
+
+def ring_vectors() -> Json:
+    election_id = fixtures()["ranked4"].election_id
+    other = fixtures()["pairwise4"].election_id
+    keys = [base_mul(vector_key("roll", i)) for i in range(23)]
+    seeds = [bytes(32), bytes([0xA5]) * 32, tagged_hash("vectors/ring-seed", b"1")]
+    seeded = []
+    for election in (election_id, other):
+        for count, ring_size in ((2, 2), (5, 2), (9, 4), (10, 4), (23, 5), (23, 16)):
+            roll = keys[:count]
+            plain = assign_rings(election, roll, ring_size)
+            for seed in seeds:
+                rings = assign_rings(election, roll, ring_size, seed=seed)
+                assert rings == assign_rings(election, list(reversed(roll)), ring_size, seed=seed)
+                seeded.append(
+                    {
+                        "election_id": election.hex(),
+                        "ring_size": ring_size,
+                        "seed": seed.hex(),
+                        "roll": [key.to_hex() for key in roll],
+                        "rings": [[key.to_hex() for key in ring] for ring in rings],
+                        "same_as_unseeded": rings == plain,
+                    }
+                )
+    assert not all(case["same_as_unseeded"] for case in seeded)
+    negations = []
+    for why, roll in (
+        ("a key and its negation", [keys[0], -keys[0]]),
+        ("a key and its negation among others", [keys[0], keys[1], keys[2], -keys[1], keys[3]]),
+        ("the negation first", [-keys[4], keys[5], keys[4]]),
+        ("no negation (control)", [keys[0], keys[1], -keys[2]]),
+    ):
+        try:
+            assign_rings(election_id, roll, 2)
+            refused = False
+        except ValidationError:
+            refused = True
+        negations.append({"why": why, "roll": [key.to_hex() for key in roll], "refused": refused})
+    assert [case["refused"] for case in negations] == [True, True, True, False]
+    key_ids = [
+        {"key": key.to_hex(), "negation": (-key).to_hex(), "id": roll_key_id(key).hex()}
+        for key in keys[:4]
+    ]
+    assert all(roll_key_id(key) == roll_key_id(-key) for key in keys[:4])
+    return {"seeded": seeded, "negations": negations, "key_ids": key_ids}
+
+
+@functools.lru_cache(maxsize=1)
+def build_v2_text() -> str:
+    """The whole second vectors file as text.  Deterministic: nothing in it is random."""
+    return dumps(
+        {
+            "format": "medivote-voterside-vectors",
+            "version": V2_VERSION,
+            "generator": "tools/gen_ballot_vectors.py",
+            "note": "Test data.  Every secret here is derived from a public label and protects nothing.",
+            "hedge": hedge_vectors(),
+            "text": text_vectors(),
+            "rings": ring_vectors(),
+        }
+    )
+
+
+def write_v2(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(build_v2_text(), encoding="ascii")
+
+
+def check_v2(path: Path) -> list[str]:
+    """What is wrong with the second vectors file at ``path``; empty when it is current."""
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, ValueError) as exc:
+        return [f"cannot read {path}: {exc}"]
+    if text != build_v2_text():
+        return [f"{path} is stale: run python3 tools/gen_ballot_vectors.py"]
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--out", type=Path, default=DEFAULT_PATH, help="file to write or check")
     parser.add_argument("--check", action="store_true", help="verify the file instead of writing it")
+    parser.add_argument(
+        "--v2-out", type=Path, default=V2_PATH, help="the second (fully deterministic) file to write or check"
+    )
+    parser.add_argument("--only-v2", action="store_true", help="leave the first file alone")
     args = parser.parse_args(argv)
     if args.check:
-        problems = check(args.out)
+        problems = ([] if args.only_v2 else check(args.out)) + check_v2(args.v2_out)
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
-    write(args.out)
-    print(f"wrote {args.out}")
+    if not args.only_v2:
+        write(args.out)
+        print(f"wrote {args.out}")
+    write_v2(args.v2_out)
+    print(f"wrote {args.v2_out}")
     return 0
 
 

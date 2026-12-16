@@ -22,26 +22,70 @@
 //   clear.
 // * A homomorphic result may have the point at infinity as a component.  Such
 //   a value is fine to compute with but has no wire encoding: `toObj` throws.
-// * Encryption randomness comes straight from `randomScalar` and is NOT
-//   hedged, here or in the Python reference: there is no secret to hedge it
-//   with, and deriving it from the message would make equal votes look
-//   equal.  A generator that repeats therefore repeats `r`, and two
+// * Randomness.  Without `hedge`, `encrypt` takes `r` straight from
+//   `randomScalar`: a generator that repeats then repeats `r`, and two
 //   ciphertexts with the same `r` under one key show the difference of their
-//   messages (`b1 - b2 = (m1 - m2) * G`).  A generator that returns only
-//   zeros is refused; one that is stuck on another value is not detected.
-//   Ballot secrecy depends on the platform generator working.
+//   messages (`b1 - b2 = (m1 - m2) * G`).  A caller that holds a secret (a
+//   voter casting a ballot) passes `hedge`: secret bytes that also name the
+//   slot the ciphertext is for.  `r` is then a tagged hash of the hedge, 32
+//   fresh random bytes, the key and the message (`hedgedRandomness`, the
+//   same derivation as the Python reference, bit for bit).  With a healthy
+//   generator `r` is as unpredictable as before; with a stuck or known one
+//   it is still unknown to anyone without the hedge, and two different
+//   messages or slots never share it.  What a dead generator still costs:
+//   the same message in the same slot under the same hedge encrypts to the
+//   same ciphertext, so repeats can be seen as repeats.
 // * The arithmetic is not constant time (see group.mjs), and `decrypt` takes
 //   a time that depends on the message: only use it on values that are about
 //   to be published anyway.
 
 import { hasExactKeys } from './codec.mjs';
 import { CryptoError } from './errors.mjs';
-import { G, N, Point, modN, multiMul, randomScalar } from './group.mjs';
+import { G, N, Point, hashToScalar, modN, multiMul, randomScalar, scalarToBytes } from './group.mjs';
+import { isBytes } from './hash.mjs';
+import { deriveNonce } from './sigma.mjs';
+
+/** Fewest bytes of hedge material `encrypt` accepts. */
+export const MIN_HEDGE_BYTES = 32;
+/** Most bytes of hedge material (it is hashed, so more adds nothing). */
+export const MAX_HEDGE_BYTES = 1024;
+
+const TAG_HEDGE = 'elgamal/hedge';
+const NONCE_RANDOMNESS = 'elgamal/randomness';
 
 function checkKey(key) {
   if (!Point.isPoint(key) || key.isInfinity) {
     throw new CryptoError('an encryption key must be a point other than infinity');
   }
+}
+
+/** `hedge` as a fresh Uint8Array if it is 32 to 1024 bytes, else CryptoError. */
+export function checkHedge(hedge) {
+  if (!isBytes(hedge)) throw new CryptoError('hedge material must be bytes');
+  if (hedge.length < MIN_HEDGE_BYTES || hedge.length > MAX_HEDGE_BYTES) {
+    throw new CryptoError(`hedge material must be ${MIN_HEDGE_BYTES} to ${MAX_HEDGE_BYTES} bytes`);
+  }
+  return Uint8Array.from(hedge);
+}
+
+/**
+ * Encryption randomness that survives a broken random number generator.
+ *
+ * A scalar in [1, N-1]: the tagged hash (through `sigma.deriveNonce`) of a
+ * scalar made from `hedge`, 32 fresh random bytes, the key and the message.
+ * `hedge` must be secret, and must differ between the slots a caller
+ * encrypts for.  Exactly `medivote.crypto.elgamal.hedged_randomness`.
+ */
+export function hedgedRandomness(hedge, key, message) {
+  const material = checkHedge(hedge);
+  checkKey(key);
+  if (typeof message !== 'bigint') throw new CryptoError('message must be a BigInt');
+  return deriveNonce(
+    hashToScalar(TAG_HEDGE, material),
+    NONCE_RANDOMNESS,
+    key.toBytes(),
+    scalarToBytes(modN(message)),
+  );
 }
 
 /** Fresh randomness, or the caller's reduced modulo N; never zero. */
@@ -119,11 +163,23 @@ export class Ciphertext {
  * Returns `[ciphertext, randomness]` with the randomness reduced to
  * [1, N-1]; the caller needs it to prove statements about the ciphertext and
  * must keep it secret.
+ *
+ * `hedge` (32 to 1024 secret bytes naming the slot, see "Randomness" above)
+ * makes the randomness `hedgedRandomness` instead of a bare draw from the
+ * platform generator.  It cannot be combined with `randomness`.
  */
-export function encrypt(key, message, randomness = null) {
+export function encrypt(key, message, randomness = null, hedge = null) {
   checkKey(key);
   if (typeof message !== 'bigint') throw new CryptoError('message must be a BigInt');
-  const r = pickRandomness(randomness);
+  let r;
+  if (hedge !== null && hedge !== undefined) {
+    if (randomness !== null && randomness !== undefined) {
+      throw new CryptoError('give fixed randomness or hedge material, not both');
+    }
+    r = hedgedRandomness(hedge, key, message);
+  } else {
+    r = pickRandomness(randomness);
+  }
   return [new Ciphertext(G.mul(r), multiMul([[modN(message), G], [r, key]])), r];
 }
 

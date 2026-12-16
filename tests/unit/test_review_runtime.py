@@ -1861,7 +1861,9 @@ def test_the_driver_votes_for_a_block_that_is_carried_forward_under_its_first_pr
 
 
 def test_the_notes_on_proposals_are_bounded(bench, toy4, monkeypatch):
-    monkeypatch.setattr(driver_module, "_PROPOSAL_NOTES_KEPT", 3)
+    # Round 4: the bound is now also per proposer (an equal share of the whole for each of the
+    # four validators), so the whole is 12 here where it was 3, and one proposer still gets 3.
+    monkeypatch.setattr(driver_module, "_PROPOSAL_NOTES_KEPT", 12)
     driver, p0, p1, others = round_one(bench, toy4)
     app = toy4.app()
     for n in range(6):  # an equivocating proposer signs block after block for its round
@@ -1869,6 +1871,11 @@ def test_the_notes_on_proposals_are_bounded(bench, toy4, monkeypatch):
         driver.on_message(proposal_for(toy4, block))
     assert len(driver._proposal_rounds) == 3
     assert driver.proposal_evidence and driver.halted is None
+    # and the whole is still a bound, whatever the shares
+    monkeypatch.setattr(driver_module, "_PROPOSAL_NOTES_KEPT", 3)
+    block = toy4.build(app, [toy4.bump("late", 1)], time_ms=START, proposer=toy4.validators.proposer(1, 1))
+    driver.on_message(proposal_for(toy4, block, round_=1))
+    assert len(driver._proposal_rounds) == 3
 
 
 def test_the_timer_of_the_next_height_may_be_fed_back_late_and_nothing_is_lost(bench, toy4):

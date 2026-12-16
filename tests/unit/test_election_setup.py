@@ -15,8 +15,16 @@ from medivote.crypto.group import N, base_mul, scalar_to_bytes
 from medivote.crypto.sigma import SigmaProof
 from medivote.election import handlers, queries, schema, txs
 from medivote.errors import ValidationError
-from medivote.protocol.dkg import DkgShares, TrusteeSession, ceremony_result, make_complaint, share_context
-from medivote.protocol.roll import roll_digest
+from medivote.protocol import beacon
+from medivote.protocol.dkg import (
+    DkgShares,
+    TrusteeSession,
+    ceremony_result,
+    commitment_hash,
+    make_complaint,
+    share_context,
+)
+from medivote.protocol.roll import assign_rings, roll_digest
 from medivote.protocol.voter import VoterKey
 
 from .test_election_support import CHAIN, World, scalar
@@ -45,10 +53,15 @@ def created():
 
 
 @pytest.fixture(scope="module")
+def hashed():
+    """Every trustee's commitment hash is on the chain, nothing else."""
+    return World(label="setup-hashed").create().precommit()
+
+
+@pytest.fixture(scope="module")
 def committed():
-    """Every trustee's commitment is on the chain, nothing else."""
-    world = World(label="setup-committed").create()
-    world.make_sessions()
+    """Every trustee's hash and commitment are on the chain, nothing else."""
+    world = World(label="setup-committed").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     return world
 
@@ -56,11 +69,11 @@ def committed():
 @pytest.fixture(scope="module")
 def dealt():
     """Commitments and shares of every trustee and a roll of five keys; nobody ready, nothing sealed."""
-    world = World(label="setup-dealt").create()
-    world.make_sessions()
+    world = World(label="setup-dealt").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
     world.block([world.tx_roll_add()])
+    assert world.receive_all() == [[], [], []]
     return world
 
 
@@ -131,9 +144,11 @@ def test_at_most_so_many_elections_in_progress(monkeypatch):
 @pytest.mark.parametrize(
     "build",
     [
-        lambda w, eid: txs.dkg_commit(CHAIN, eid, w.sessions[0].commitment, w.trustee_keys[0]),
+        lambda w, eid: txs.dkg_precommit(CHAIN, eid, w.sessions[0].commit_hash, w.trustee_keys[0]),
+        lambda w, eid: txs.dkg_commit(CHAIN, eid, w.sessions[0].commitment, w.sessions[0].commit_salt, w.trustee_keys[0]),
         lambda w, eid: txs.dkg_shares(CHAIN, eid, w.sessions[0].shares(), w.trustee_keys[0]),
-        lambda w, eid: txs.dkg_ready(CHAIN, eid, w.trustee_keys[0]),
+        lambda w, eid: txs.dkg_ready(CHAIN, eid, w.ready_proof(1), w.trustee_keys[0]),
+        lambda w, eid: txs.ring_seed_share(CHAIN, eid, w.ready_proof(1), w.trustee_keys[0]),
         lambda w, eid: txs.roll_add(CHAIN, eid, [w.voters[0].registration(eid)], w.registrar),
         lambda w, eid: txs.roll_seal(CHAIN, eid, bytes(32), 2, w.registrar),
         lambda w, eid: unsigned_tx(CHAIN, schema.TX_BALLOT_CAST, {"ballot": {}, "election_id": eid.hex()}),
@@ -145,50 +160,70 @@ def test_unknown_election(created, build):
 
 @pytest.mark.parametrize("bad", ["", "00", "AB" * 32, "zz" * 32, 5, None, ["00" * 32]])
 def test_election_id_must_be_64_hex_digits(created, bad):
-    tx = signed_tx(CHAIN, schema.TX_DKG_READY, {"election_id": bad}, created.trustee_keys[0])
+    payload = {"election_id": bad, "proof": created.ready_proof(1).to_obj()}
+    tx = signed_tx(CHAIN, schema.TX_DKG_READY, payload, created.trustee_keys[0])
+    rejected(created, tx, "election_id must be")
+    payload = {"commitment_hash": "00" * 32, "election_id": bad}
+    tx = signed_tx(CHAIN, schema.TX_DKG_PRECOMMIT, payload, created.trustee_keys[0])
     rejected(created, tx, "election_id must be")
 
 
 # -- dkg_commit ------------------------------------------------------------------------
 
 
-def test_commit_wrong_signer(created):
-    world = created
+def test_commit_wrong_signer(hashed):
+    world = hashed
     accepted(world, world.tx_commit(1))
     for signer in (world.stranger, world.registrar, world.admin):
         rejected(world, world.tx_commit(1, signer=signer), "not a trustee")
     rejected(world, world.tx_commit(1, signer=world.trustee_keys[1]), "its own commitment")
 
 
-def test_commit_must_verify(created):
-    world = created
-    keys = [t.transport_key for t in world.config.trustees]
-    elsewhere = TrusteeSession(bytes(32), 2, keys, 1, world.transport_secrets[0])
-    rejected(world, world.tx_commit(1, commitment=elsewhere.commitment), "does not verify")
-    longer = TrusteeSession(world.eid, 3, keys, 1, world.transport_secrets[0])
-    rejected(world, world.tx_commit(1, commitment=longer.commitment), "does not verify")
-    good = world.sessions[0].commitment
-    forged = dataclasses.replace(good, proof=SigmaProof(good.proof.c, (good.proof.s + 1) % N))
-    rejected(world, world.tx_commit(1, commitment=forged), "does not verify")
-    swapped = dataclasses.replace(good, coefficients=tuple(reversed(good.coefficients)))
-    rejected(world, world.tx_commit(1, commitment=swapped), "does not verify")
+def test_commit_must_verify():
+    """A commitment that opens its hash is still refused when its proof of knowledge fails."""
+    base = World(label="setup-commit-verify")
+    keys = [t.transport_key for t in base.config.trustees]
+    base.make_sessions()
+    good = base.sessions[0].commitment
+    bad = {
+        "elsewhere": TrusteeSession(bytes(32), 2, keys, 1, base.transport_secrets[0]).commitment,
+        "longer": TrusteeSession(base.eid, 3, keys, 1, base.transport_secrets[0]).commitment,
+        "forged": dataclasses.replace(good, proof=SigmaProof(good.proof.c, (good.proof.s + 1) % N)),
+        "swapped": dataclasses.replace(good, coefficients=tuple(reversed(good.coefficients))),
+    }
+    salt = bytes(range(32))
+    for name, commitment in bad.items():
+        world = World(label="setup-commit-verify").create()
+        world.make_sessions()
+        hashes = [world.tx_precommit(1, commitment_hash=commitment_hash(world.eid, commitment, salt))]
+        world.block(hashes + [world.tx_precommit(2), world.tx_precommit(3)])
+        rejected(world, world.tx_commit(1, commitment=commitment, salt=salt), "does not verify")
+        accepted(world, world.tx_commit(2))
 
 
-def test_commit_decodes_strictly(created):
-    world = created
+def test_commit_decodes_strictly(hashed):
+    world = hashed
     obj = world.sessions[0].commitment.to_obj()
+    eid, salt = world.eid.hex(), world.sessions[0].commit_salt.hex()
+    accepted(world, signed_tx(CHAIN, schema.TX_DKG_COMMIT, {"commitment": obj, "election_id": eid, "salt": salt}, world.trustee_keys[0]))
     for payload in (
-        {"commitment": obj},
-        {"commitment": obj, "election_id": world.eid.hex(), "x": 1},
-        {"commitment": {**obj, "index": True}, "election_id": world.eid.hex()},
-        {"commitment": {**obj, "coefficients": []}, "election_id": world.eid.hex()},
-        {"commitment": [obj], "election_id": world.eid.hex()},
+        {"commitment": obj, "salt": salt},
+        {"commitment": obj, "election_id": eid},  # the payload before the hash round
+        {"commitment": obj, "election_id": eid, "salt": salt, "x": 1},
+        {"commitment": {**obj, "index": True}, "election_id": eid, "salt": salt},
+        {"commitment": {**obj, "coefficients": []}, "election_id": eid, "salt": salt},
+        {"commitment": [obj], "election_id": eid, "salt": salt},
+        {"commitment": obj, "election_id": eid, "salt": salt[:-2]},
+        {"commitment": obj, "election_id": eid, "salt": salt.upper()},
+        {"commitment": obj, "election_id": eid, "salt": 7},
+        {"commitment": obj, "election_id": eid, "salt": None},
     ):
         rejected(world, signed_tx(CHAIN, schema.TX_DKG_COMMIT, payload, world.trustee_keys[0]), None)
 
 
 def test_ceremony_steps_need_the_earlier_ones(created):
     world = created
+    rejected(world, world.tx_commit(1), "commitment hash must be on the chain first")
     rejected(world, world.tx_shares(1), "commitment before its shares")
     rejected(world, world.tx_ready(1), "must be on the chain first")
     complaint = make_complaint(world.eid, 2, 1, world.transport_secrets[1], world.sessions[0].shares().boxes[0])
@@ -240,8 +275,7 @@ def test_ready_wrong_signer(dealt):
 
 
 def test_ceremony_completes_when_every_trustee_is_ready():
-    world = World(label="setup-ready").create()
-    world.make_sessions()
+    world = World(label="setup-ready").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
     assert world.receive_all() == [[], [], []]
@@ -260,6 +294,7 @@ def test_ceremony_completes_when_every_trustee_is_ready():
     # the ceremony is over: nothing of it is accepted again
     complaint = make_complaint(world.eid, 2, 1, world.transport_secrets[1], world.sessions[0].shares().boxes[0])
     for tx in (
+        world.tx_precommit(1),
         world.tx_commit(1),
         world.tx_shares(1),
         world.tx_ready(1),
@@ -273,8 +308,7 @@ def test_ceremony_completes_when_every_trustee_is_ready():
 
 def bad_share_world(label):
     """Trustee 1 seals a wrong share to trustee 2 (and a good one to trustee 3)."""
-    world = World(label=label).create()
-    world.make_sessions()
+    world = World(label=label).create().precommit()
     honest = world.sessions[0].shares()
     wrong = kem.seal(world.config.trustees[1].transport_key, scalar_to_bytes(12345), share_context(world.eid, 1, 2))
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
@@ -306,8 +340,7 @@ def test_complaint_against_a_cheating_dealer_aborts_the_election():
 
 
 def test_false_complaint_aborts_the_election_too():
-    world = World(label="setup-false-complaint").create()
-    world.make_sessions()
+    world = World(label="setup-false-complaint").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
     box = world.sessions[0].shares().boxes[1]  # dealer 1's good share for trustee 3
@@ -335,10 +368,10 @@ def test_complaint_that_cannot_be_judged_is_invalid(dealt):
 
 
 def test_no_complaint_after_declaring_the_shares_good():
-    world = World(label="setup-ready-then-complain").create()
-    world.make_sessions()
+    world = World(label="setup-ready-then-complain").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
+    world.receive_all()
     world.block([world.tx_ready(2)])
     complaint = make_complaint(world.eid, 2, 1, world.transport_secrets[1], world.sessions[0].shares().boxes[0])
     rejected(world, txs.dkg_complaint(CHAIN, world.eid, complaint, world.trustee_keys[1]), "already declared")
@@ -417,18 +450,22 @@ def test_roll_needs_two_voters():
     accepted(world, world.tx_roll_seal())
 
 
-def test_sealing_stores_the_rings_and_closes_the_roll():
+def test_sealing_closes_the_roll_and_assigns_no_rings():
     world = World(label="setup-seal", n_voters=7, ring_size=2).create()
     world.block([world.tx_roll_add(world.voters[:4])])
     world.block([world.tx_roll_add(world.voters[4:])])
     seal = world.tx_roll_seal()
     world.block([seal])
-    from medivote.protocol.roll import assign_rings
-
-    expected = assign_rings(world.eid, [v.public for v in world.voters], 2)
-    assert queries.get_rings(world.state, world.eid) == expected
-    assert queries.ring_sizes(world.state, world.eid) == (2, 2, 3)
-    assert queries.ring_count(world.state, world.eid) == 3
+    meta = world.meta()
+    assert meta["roll_sealed"] and meta["roll_digest"] == roll_digest([v.public for v in world.voters]).hex()
+    assert queries.get_roll_digest(world.state, world.eid) == roll_digest([v.public for v in world.voters])
+    # Sealing fixes the roll.  Who shares a ring with whom is not decided here, or the
+    # registrar could choose it: there are no rings until the trustees make the seed.
+    assert queries.get_rings(world.state, world.eid) == ()
+    assert queries.ring_sizes(world.state, world.eid) == ()
+    assert queries.ring_count(world.state, world.eid) == 0
+    assert meta["ring_seed"] is None and meta["ring_count"] == 0 and meta["seed_start_height"] is None
+    assert not world.state.has(schema.k_rings(world.eid)) and not world.state.has(schema.k_ring(world.eid, 0))
     rejected(world, seal, "already sealed")  # the replay
     rejected(world, world.tx_roll_add([VoterKey(scalar("late"))]), "the roll is sealed")
     assert world.status() == "setup"  # no election key yet
@@ -455,21 +492,24 @@ def test_setup_ends_at_the_opening_time(dealt):
     assert queries.get_status(world.state, world.eid, opens) == "failed"  # what the next block will record
 
 
-def test_commit_and_shares_also_end_at_the_opening_time(created, committed):
+def test_commit_and_shares_also_end_at_the_opening_time(created, hashed, committed):
     opens = created.config.opens_at_ms
-    accepted(created, created.tx_commit(1), time_ms=opens - 1)
-    rejected(created, created.tx_commit(1), "setup phase ended", time_ms=opens)
+    accepted(created, created.tx_precommit(1), time_ms=opens - 1)
+    rejected(created, created.tx_precommit(1), "setup phase ended", time_ms=opens)
+    accepted(hashed, hashed.tx_commit(1), time_ms=opens - 1)
+    rejected(hashed, hashed.tx_commit(1), "setup phase ended", time_ms=opens)
     accepted(committed, committed.tx_shares(1), time_ms=opens - 1)
     rejected(committed, committed.tx_shares(1), "setup phase ended", time_ms=opens)
 
 
-@pytest.mark.parametrize("ceremony, roll", [(False, True), (True, False), (False, False)])
+@pytest.mark.parametrize("ceremony, roll", [(False, True), (True, False), (False, False), (True, True)])
 def test_election_that_is_not_ready_at_its_opening_time_fails(ceremony, roll):
+    """(True, True): the ceremony is complete and the roll sealed, but there is no ring seed."""
     world = World(label=f"setup-late-{ceremony}-{roll}").create()
     if ceremony:
         world.run_dkg()
     else:
-        world.make_sessions()
+        world.precommit()
         world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_roll_add()])
     if roll:
@@ -479,7 +519,7 @@ def test_election_that_is_not_ready_at_its_opening_time_fails(ceremony, roll):
     world.block(time_ms=world.config.opens_at_ms)
     assert world.status() == "failed"
     meta = world.meta()
-    assert meta["failure"] == {"dkg_complete": ceremony, "reason": "not_ready", "roll_sealed": roll}
+    assert meta["failure"] == {"dkg_complete": ceremony, "reason": "not_ready", "ring_seed": False, "roll_sealed": roll}
     assert meta["finished_height"] == world.app.height
     assert not world.state.has(schema.k_active(world.eid))
     for tx in (world.tx_shares(1), world.tx_ready(1), world.tx_roll_seal()):

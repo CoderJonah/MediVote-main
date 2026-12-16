@@ -22,6 +22,14 @@ How the parts are tied together
 * The election key is bound by the box's proof of knowledge, which hashes the
   recipient key.
 
+Randomness
+----------
+Everything random in a ballot is hedged with the voter's secret key: the
+box's ephemeral scalar (:func:`seal_hedge`), its proof and the ring signature
+(:func:`medivote.crypto.sigma.derive_nonce`).  A generator that is stuck or
+known to an attacker therefore exposes neither the ranking nor the key.  It
+still costs this: casting the same ranking twice gives the same ballot.
+
 Secrecy of the length
 ---------------------
 A ranking is encoded as one byte per candidate, most preferred first, and
@@ -54,7 +62,7 @@ from typing import Any
 from ..codec import from_hex, hash_obj, tagged_hash, to_hex
 from ..crypto import kem
 from ..crypto import ring as lsag
-from ..crypto.group import Point, base_mul
+from ..crypto.group import Point, base_mul, scalar_to_bytes
 from ..crypto.kem import SealedBox
 from ..crypto.ring import RingSignature
 from ..crypto.sigma import SigmaProof
@@ -72,6 +80,7 @@ from .roll import (
 
 _TAG_CONTEXT = "medivote/ballot/context"
 _TAG_DIGEST = "medivote/ballot/ranked/digest"
+_TAG_HEDGE = "medivote/ballot/ranked/hedge"
 _BALLOT_KEYS = frozenset({"box", "election_id", "ring_index", "signature"})
 
 
@@ -131,6 +140,17 @@ def ballot_context(election_id: bytes, key_image: Point) -> bytes:
     if not is_usable_point(key_image):
         raise ValidationError("a key image must be a group element other than infinity")
     return tagged_hash(_TAG_CONTEXT, check_election_id(election_id), key_image.to_bytes())
+
+
+def seal_hedge(secret: int, context: bytes) -> bytes:
+    """Secret hedge material for the box of the ballot sealed under ``context``.
+
+    A tagged hash of the voter's secret key and the ballot's context (which
+    names the election and the key image).  It goes to
+    :func:`medivote.crypto.kem.seal` so that the box's ephemeral scalar does
+    not depend on the random number generator alone.  Never publish it.
+    """
+    return tagged_hash(_TAG_HEDGE, scalar_to_bytes(check_secret(secret)), context)
 
 
 # -- shared checks -----------------------------------------------------------------
@@ -285,8 +305,12 @@ def cast_ranked_ballot(
     if members is None:
         raise ValidationError("the voter's ring is not a ring this election can have")
     image = lsag.key_image(x, election_id)
+    context = ballot_context(election_id, image)
+    # The ranking is sealed with randomness hedged by the voter's own key: a
+    # stuck or predictable generator must not let anyone test rankings
+    # against the box.
     box = kem.seal(
-        key, encode_ranking(choice, config.n_candidates), ballot_context(election_id, image)
+        key, encode_ranking(choice, config.n_candidates), context, hedge=seal_hedge(x, context)
     )
     signature = lsag.sign(_signing_digest(election_id, ring_index, box), members, x, election_id)
     return RankedBallot(

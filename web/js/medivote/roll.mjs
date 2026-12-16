@@ -11,13 +11,24 @@
 // the rings from the election id and the whole roll:
 //
 // * the keys are ordered by `taggedHash("medivote/roll/order", electionId,
-//   roll digest, key)`;
+//   roll digest, key)`, or, when the election fixes a 32-byte ring seed, by
+//   `taggedHash("medivote/roll/order/seeded", electionId, roll digest, seed,
+//   key)`.  Without a seed whoever fixes the last key of the roll can steer
+//   who shares a ring with whom; with a seed nobody could predict when the
+//   roll was sealed they cannot.  Everybody must use the same seed: another
+//   seed gives other rings, and a ballot signed for a ring of one assignment
+//   does not verify against a ring of the other;
 // * consecutive runs of `ringSize` keys become rings; a final run shorter
 //   than `minRingMembers` is merged into the ring before it;
 // * inside a ring the members are sorted by their encoding.
 //
-// The result is a pure function of the election id, the set of keys and the
-// ring size.  A page that is given the whole roll can recompute its rings;
+// A roll must not hold a key and its negation: the holder of `x` can sign as
+// `x` and as `N - x`, with two different key images, and would vote twice
+// with one secret.  `P` and `-P` share their x coordinate (`rollKeyId`), and
+// `assignRings` refuses a roll in which two keys share it.
+//
+// The result is a pure function of the election id, the set of keys, the
+// ring size and the seed.  A page that is given the whole roll can recompute its rings;
 // a page that is given only its own ring trusts the node for the ring's
 // composition (a wrong ring makes the ballot invalid, it does not reveal the
 // vote, but a ring padded with the node's own keys would shrink the voter's
@@ -45,6 +56,9 @@ export const MAX_RING_INDEX = 2 ** 40 - 1;
 const TAG_POSSESSION = 'medivote/roll/possession';
 const TAG_DIGEST = 'medivote/roll/digest';
 const TAG_ORDER = 'medivote/roll/order';
+const TAG_ORDER_SEEDED = 'medivote/roll/order/seeded';
+/** Length of the seed `assignRings` accepts. */
+export const RING_SEED_BYTES = 32;
 
 // -- small checks shared by the ballot modules ---------------------------------
 
@@ -157,7 +171,7 @@ export class RollEntry {
   /** `{"proof": {"c": hex64, "s": hex64}, "public": hex66}`. */
   toObj() {
     try {
-      if (!isUsablePoint(this.public) || !(this.proof instanceof SigmaProof)) {
+      if (!isUsablePoint(this.public) || !SigmaProof.isSigmaProof(this.proof)) {
         throw new CryptoError('not a roll entry');
       }
       return { proof: this.proof.toDict(), public: this.public.toHex() };
@@ -216,28 +230,68 @@ export function rollDigest(keys) {
 }
 
 /**
+ * The 32-byte x coordinate of a roll key: equal for `P` and `-P` only.
+ * Whoever adds keys to a roll must refuse a key whose id is already there.
+ * Throws ValidationError for anything that is not a usable point.
+ */
+export function rollKeyId(publicKey) {
+  if (!isUsablePoint(publicKey)) {
+    throw new ValidationError('a roll key must be a group element other than infinity');
+  }
+  return publicKey.toBytes().slice(1);
+}
+
+/**
+ * Return `seed` if it is `null` (or `undefined`, returned as `null`) or
+ * exactly RING_SEED_BYTES bytes in a Uint8Array.  Throws ValidationError for
+ * anything else: a seed of the wrong length is refused rather than hashed,
+ * so that a truncated or empty seed can never stand in for a real one.
+ */
+export function checkRingSeed(seed) {
+  if (seed === null || seed === undefined) return null;
+  if (!isBytes(seed) || seed.length !== RING_SEED_BYTES) {
+    throw new ValidationError(`a ring seed is exactly ${RING_SEED_BYTES} bytes (or null)`);
+  }
+  return seed;
+}
+
+/**
  * Split a sealed roll into rings (see the top of this file for the rule).
  *
- * `keys` must be an Array of at least two distinct usable points.  Every key
- * ends up in exactly one ring.  Deterministic, and independent of the order
- * of `keys`.  Returns an array of arrays of points.  Throws ValidationError
- * for invalid arguments.
+ * `keys` must be an Array of at least two distinct usable points, no two of
+ * them with the same x coordinate (a key and its negation).  Every key ends
+ * up in exactly one ring.  Deterministic, and independent of the order of
+ * `keys`.  `seed` is `null` or exactly 32 bytes (see the top of this file).
+ * Returns an array of arrays of points.  Throws ValidationError for invalid
+ * arguments, a seed of another type or length included.
  */
-export function assignRings(electionId, keys, ringSize) {
+export function assignRings(electionId, keys, ringSize, seed = null) {
   const election = checkElectionId(electionId);
   const size = checkRingSize(ringSize);
+  const chosen = checkRingSeed(seed);
   if (!Array.isArray(keys)) throw new ValidationError('the roll must be an array of keys');
   const encoded = encodings(keys);
   if (encoded.length < MIN_ROLL_KEYS) throw new ValidationError(`a roll needs at least ${MIN_ROLL_KEYS} keys`);
   const byEncoding = new Map();
   encoded.forEach((encoding, index) => byEncoding.set(toHex(encoding), keys[index]));
   if (byEncoding.size !== encoded.length) throw new ValidationError('roll keys must be distinct');
+  // An encoding is one sign byte and the x coordinate: P and -P differ in the
+  // sign byte only.  Sealing such a roll would give one secret two votes.
+  if (new Set(encoded.map((encoding) => toHex(encoding.subarray(1)))).size !== encoded.length) {
+    throw new ValidationError(
+      'two roll keys share an x-coordinate (a key and its negation): one secret key would get two votes',
+    );
+  }
   const digest = digestOf(encoded);
+  const place = (encoding) =>
+    chosen === null
+      ? taggedHash(TAG_ORDER, election, digest, encoding)
+      : taggedHash(TAG_ORDER_SEEDED, election, digest, chosen, encoding);
   // The hash decides the order; the encoding only breaks a hash collision.
   const ordered = encoded
     .map((encoding) => {
       const hex = toHex(encoding);
-      return { hex, sortKey: toHex(taggedHash(TAG_ORDER, election, digest, encoding)) + hex };
+      return { hex, sortKey: toHex(place(encoding)) + hex };
     })
     .sort((a, b) => compare(a.sortKey, b.sortKey))
     .map((item) => item.hex);

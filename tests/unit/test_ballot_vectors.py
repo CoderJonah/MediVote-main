@@ -149,8 +149,9 @@ def test_a_ballot_in_the_wrong_transaction_is_reported(committed: Json) -> None:
 
 
 def test_ballot_transactions_are_what_the_chain_module_builds(committed: Json) -> None:
-    """Once ``medivote.election.txs`` is in the tree: the vectors' transactions are its ``ballot_cast``."""
-    txs = pytest.importorskip("medivote.election.txs", reason="the election transaction module is not merged yet")
+    """The vectors' transactions are what ``medivote.election.txs.ballot_cast`` builds."""
+    from medivote.election import txs
+
     for case in committed["ballots"]["cases"]:
         fixture = gen.fixtures()[case["election"]]
         built = txs.ballot_cast(fixture.config.chain_id, gen.decode_ballot(fixture, case["ballot"]))
@@ -166,3 +167,55 @@ def test_regenerating_gives_new_ballots_that_pass(tmp_path: Path) -> None:
     fresh = json.loads(path.read_text(encoding="ascii"))
     committed_text = gen.DEFAULT_PATH.read_text(encoding="ascii")
     assert fresh["ballots"]["cases"][0]["ballot"]["signature"]["c0"] not in committed_text
+
+
+# -- the second file: hedged randomness, text rules, seeded rings ---------------------
+
+
+def test_second_vectors_file_is_exactly_what_the_generator_makes() -> None:
+    """``voterside_v2.json`` holds nothing random: the committed bytes are the generator's bytes."""
+    assert gen.check_v2(gen.V2_PATH) == []
+    assert gen.V2_PATH.read_text(encoding="ascii") == gen.build_v2_text()
+
+
+def test_second_vectors_file_check_reports_a_stale_or_missing_file(tmp_path: Path) -> None:
+    stale = tmp_path / "voterside_v2.json"
+    assert any("cannot read" in problem for problem in gen.check_v2(stale))
+    stale.write_text(gen.build_v2_text().replace('"version": 2', '"version": 3'), encoding="ascii")
+    assert any("stale" in problem for problem in gen.check_v2(stale))
+    assert gen.main(["--check", "--only-v2", "--v2-out", str(stale)]) == 1
+    assert gen.main(["--only-v2", "--v2-out", str(stale)]) == 0
+    assert gen.check_v2(stale) == []
+
+
+def test_second_vectors_file_covers_what_the_javascript_port_is_held_to() -> None:
+    document: Json = json.loads(gen.V2_PATH.read_text(encoding="ascii"))
+    hedge, text, rings = document["hedge"], document["text"], document["rings"]
+    assert hedge["stuck_bytes"] == [0x00, 0x5A, 0xFF]
+    for byte in hedge["stuck_bytes"]:
+        kinds = {("box" in case["ballot"]) for case in hedge["ballots"] if case["stuck"] == byte}
+        assert kinds == {True, False}
+    # Under one stuck byte no two different inputs share encryption randomness.
+    for byte in hedge["stuck_bytes"]:
+        seen: dict[str, tuple[str, str, int]] = {}
+        for item in hedge["encryptions"]:
+            if item["stuck"] != byte:
+                continue
+            key = (item["key"], item["hedge"], int(item["message"]) % gen.N)
+            assert seen.setdefault(item["randomness"], key) == key
+    verdicts = {bool(case["election_id"]) for case in text["titles"]}
+    assert verdicts == {True, False}
+    twins = [case for case in text["candidates"] if case["why"].startswith("twins")]
+    assert len(twins) >= 5 and not any(case["election_id"] for case in twins)
+    assert any(not case["same_as_unseeded"] for case in rings["seeded"])
+    assert [case["refused"] for case in rings["negations"]] == [True, True, True, False]
+
+
+def test_stuck_generator_in_the_tool_refuses_an_unhedged_draw() -> None:
+    from medivote.crypto import elgamal
+    from medivote.crypto.group import base_mul
+
+    with gen.stuck_generator(0x01):
+        with pytest.raises(AssertionError, match="unhedged"):
+            elgamal.encrypt(base_mul(5), 1)  # no hedge: a bare draw
+        assert elgamal.encrypt(base_mul(5), 1, hedge=bytes(32))[1] > 0

@@ -69,11 +69,11 @@ def hammer(world, tx, signer=None, time_ms=None):
 
 @pytest.fixture(scope="module")
 def dealt():
-    world = World(label="hostile-dealt").create()
-    world.make_sessions()
+    world = World(label="hostile-dealt").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
     world.block([world.tx_roll_add(world.voters[:4])])
+    world.receive_all()
     return world
 
 
@@ -86,6 +86,9 @@ def test_hostile_election_create():
 def test_hostile_ceremony_messages(dealt):
     fresh = World(label="hostile-fresh").create()
     fresh.make_sessions()
+    refused, total = hammer(fresh, fresh.tx_precommit(1), fresh.trustee_keys[0])
+    assert refused == total - 1  # one variant is another 32-byte hash: nothing can tell it from a real one yet
+    fresh.precommit()
     refused, total = hammer(fresh, fresh.tx_commit(1), fresh.trustee_keys[0])
     assert refused == total
     fresh.block([fresh.tx_commit(i) for i in (1, 2, 3)])
@@ -104,6 +107,12 @@ def test_hostile_roll_messages(dealt):
     refused, total = hammer(world, world.tx_roll_add(world.voters[4:]), world.registrar)
     assert refused == total
     refused, total = hammer(world, world.tx_roll_seal(), world.registrar)
+    assert refused == total
+
+
+def test_hostile_ring_seed_shares():
+    world = World(label="hostile-seed").create().run_dkg().run_roll(seed=False)
+    refused, total = hammer(world, world.tx_seed_share(2), world.trustee_keys[1])
     assert refused == total
 
 
@@ -138,6 +147,8 @@ def test_wrong_kind_of_transaction_for_every_type(dealt):
     complaint = make_complaint(world.eid, 2, 1, world.transport_secrets[1], world.sessions[0].shares().boxes[0])
     samples = [
         world.tx_create(),
+        world.tx_precommit(1),
+        world.tx_seed_share(1, partial=world.ready_proof(1)),
         world.tx_commit(1),
         world.tx_shares(1),
         txs.dkg_complaint(CHAIN, world.eid, complaint, world.trustee_keys[1]),
@@ -157,7 +168,7 @@ def test_wrong_kind_of_transaction_for_every_type(dealt):
                 else [signed_tx(CHAIN, tx_type, payload, signer) for signer in signers]
             )
             for candidate in candidates:
-                # dkg_ready's payload is a subset of nobody's; everything else has its own key set
+                # every type has its own key set, so no payload passes for another type
                 with pytest.raises(ValidationError) as caught:
                     world.app.check_tx(candidate)
                 assert "handler failed" not in str(caught.value)

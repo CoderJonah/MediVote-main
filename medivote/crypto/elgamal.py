@@ -32,6 +32,18 @@ Security notes
   cooperate; the tally should treat it as an error rather than decrypt it.
 * The key ``G`` (secret key 1) is accepted like any other point.  Whoever
   fixes the election key must make sure it comes out of the key ceremony.
+* Randomness.  Without ``hedge``, :func:`encrypt` takes ``r`` straight from
+  the system generator: a generator that repeats then repeats ``r``, and two
+  ciphertexts with one ``r`` under one key show the difference of their
+  messages (``b1 - b2 = (m1 - m2) * G``).  A caller that holds a secret (a
+  voter casting a ballot) passes ``hedge``: secret bytes that also name the
+  slot the ciphertext is for.  ``r`` is then a tagged hash of the hedge, 32
+  fresh random bytes, the key and the message (:func:`hedged_randomness`).
+  With a healthy generator ``r`` is as unpredictable as before; with a stuck
+  or known one it is still unknown to anyone without the hedge, and two
+  different messages or slots never share it.  What a dead generator still
+  costs: the same message in the same slot under the same hedge encrypts to
+  the same ciphertext, so repeats can be seen as repeats.
 * The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 """
 
@@ -42,7 +54,16 @@ from typing import Any, Iterable
 
 from ..errors import CryptoError
 from . import dlog
-from .group import G, N, Point, multi_mul, random_scalar
+from .group import G, N, Point, hash_to_scalar, multi_mul, random_scalar, scalar_to_bytes
+from .sigma import derive_nonce
+
+#: Fewest bytes of hedge material :func:`encrypt` accepts.
+MIN_HEDGE_BYTES = 32
+#: Most bytes of hedge material (it is hashed, so more adds nothing).
+MAX_HEDGE_BYTES = 1024
+
+_TAG_HEDGE = "elgamal/hedge"
+_NONCE_RANDOMNESS = "elgamal/randomness"
 
 
 def _is_int(value: object) -> bool:
@@ -52,6 +73,39 @@ def _is_int(value: object) -> bool:
 def _check_key(key: Point) -> None:
     if not isinstance(key, Point) or key.is_infinity:
         raise CryptoError("an encryption key must be a point other than infinity")
+
+
+def check_hedge(hedge: object) -> bytes:
+    """``hedge`` as ``bytes`` if it is 32 to 1024 bytes, else :class:`CryptoError`."""
+    if not isinstance(hedge, (bytes, bytearray)):
+        raise CryptoError("hedge material must be bytes")
+    if not MIN_HEDGE_BYTES <= len(hedge) <= MAX_HEDGE_BYTES:
+        raise CryptoError(
+            f"hedge material must be {MIN_HEDGE_BYTES} to {MAX_HEDGE_BYTES} bytes"
+        )
+    return bytes(hedge)
+
+
+def hedged_randomness(hedge: bytes, key: Point, message: int) -> int:
+    """Encryption randomness that survives a broken random number generator.
+
+    A scalar in ``[1, N-1]``: the tagged hash (through
+    :func:`medivote.crypto.sigma.derive_nonce`) of a scalar made from
+    ``hedge``, 32 fresh random bytes, the key and the message.  ``hedge`` must
+    be secret, and must differ between the slots a caller encrypts for (it is
+    the only thing that tells two equal messages under one key apart when the
+    generator is stuck).  The JavaScript port derives exactly the same value.
+    """
+    material = check_hedge(hedge)
+    _check_key(key)
+    if not _is_int(message):
+        raise CryptoError("message must be an integer")
+    return derive_nonce(
+        hash_to_scalar(_TAG_HEDGE, material),
+        _NONCE_RANDOMNESS,
+        key.to_bytes(),
+        scalar_to_bytes(message % N),
+    )
 
 
 def _pick_randomness(randomness: int | None) -> int:
@@ -112,17 +166,29 @@ class Ciphertext:
         return Ciphertext(self.a * k, self.b * k)
 
 
-def encrypt(key: Point, message: int, randomness: int | None = None) -> tuple[Ciphertext, int]:
+def encrypt(
+    key: Point, message: int, randomness: int | None = None, *, hedge: bytes | None = None
+) -> tuple[Ciphertext, int]:
     """Encrypt ``message`` (reduced modulo N) under ``key``.
 
     Returns the ciphertext and the randomness used, reduced to ``[1, N-1]``;
     the caller needs it to prove statements about the ciphertext and must
     keep it secret.
+
+    ``hedge`` (32 to 1024 secret bytes naming the slot, see "Randomness" in
+    the module docstring) makes the randomness :func:`hedged_randomness`
+    instead of a bare draw from the system generator.  It cannot be combined
+    with ``randomness``: a caller that fixes ``r`` has nothing left to hedge.
     """
     _check_key(key)
     if not _is_int(message):
         raise CryptoError("message must be an integer")
-    r = _pick_randomness(randomness)
+    if hedge is not None:
+        if randomness is not None:
+            raise CryptoError("give fixed randomness or hedge material, not both")
+        r = hedged_randomness(hedge, key, message)
+    else:
+        r = _pick_randomness(randomness)
     return Ciphertext(G * r, multi_mul([(message % N, G), (r, key)])), r
 
 

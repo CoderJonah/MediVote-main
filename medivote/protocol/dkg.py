@@ -9,10 +9,16 @@ with complaints that anyone can judge from public data alone.
 
 The ceremony, for trustees ``1..n`` with threshold ``t``
 -------------------------------------------------------
-1. **Commit.**  Trustee ``i`` picks a random polynomial ``f_i`` of degree
-   ``t - 1`` and publishes a :class:`DkgCommitment`: the points ``a_k * G`` for
-   its coefficients and a proof of knowledge of ``a_0`` bound to the election.
-   The chain accepts it only if :func:`verify_commitment_msg` is true.
+0. **Hash.**  Trustee ``i`` picks a random polynomial ``f_i`` of degree
+   ``t - 1``, builds its :class:`DkgCommitment` and publishes only
+   :func:`commitment_hash` of it and a 32-byte salt.  Nothing else of the
+   ceremony is accepted until all ``n`` hashes are on the chain, so every
+   polynomial is fixed before anybody has seen anybody else's.
+1. **Commit.**  Trustee ``i`` publishes the :class:`DkgCommitment` itself (the
+   points ``a_k * G`` for its coefficients and a proof of knowledge of ``a_0``
+   bound to the election) and the salt.  The chain accepts it only if it
+   opens the hash this trustee published (:func:`verify_commitment_opening`)
+   and :func:`verify_commitment_msg` is true.
 2. **Share.**  Trustee ``i`` publishes one :class:`DkgShares` message: for every
    other trustee ``j`` the 32-byte share ``f_i(j)`` sealed to ``j``'s transport
    key under :func:`share_context` ``(election, i, j)``.  The chain accepts it
@@ -26,6 +32,11 @@ The ceremony, for trustees ``1..n`` with threshold ``t``
 4. **Result.**  With no complaint, the election key and every trustee's
    verification key follow from the commitments (:func:`ceremony_result`) and
    each trustee holds its share of the key (:meth:`TrusteeSession.final_share`).
+5. **Proof of the share.**  Each trustee publishes
+   :meth:`TrusteeSession.ready_proof`: its share times a fixed public base,
+   with a proof against its verification key
+   (:func:`medivote.protocol.beacon.verify_ready_proof`).  The key is used
+   only when all ``n`` trustees have done so.
 
 Everything except :class:`TrusteeSession` is a pure function of public data.
 
@@ -46,8 +57,21 @@ knows.  Each numbered check below is necessary; the reason follows it.
    open no box, can never complain and never has a final share (a loss of
    availability, not of secrecy; see check 9).
 
+**Hashes** (one transaction from each trustee ``i``).
+
+0a. The sender is a trustee with no accepted hash yet.  The hash is 32 bytes
+    and is stored as it is: it cannot be checked until it is opened.
+
 **Commitments** (one transaction from each trustee ``i``).
 
+0b. All ``n`` hashes are accepted, and
+    ``verify_commitment_opening(election_id, hash of this trustee, commitment, salt)``
+    is true.  This is what makes the ceremony commit-then-reveal: a dealer
+    who waits for the others' commitments can no longer answer them with a
+    polynomial chosen to suit (to fix bits of the election key, or to cancel
+    the others' higher coefficients).  The hash covers the election id, so a
+    hash cannot be carried to another election, and the commitment's index,
+    so copying another trustee's hash leaves the copier unable to open it.
 1. The sender is trustee ``commitment.index`` and has no accepted commitment
    yet.  The proof of knowledge binds a commitment to an index, not to a
    person: anyone can make a valid commitment under any index.
@@ -101,15 +125,17 @@ knows.  Each numbered check below is necessary; the reason follows it.
    verdict, and after a complaint period that every honest trustee can meet:
    the key and the verification keys are
    ``ceremony_result(threshold, n, commitments, election_id=election_id)``,
-   computed once and stored.  Always pass ``election_id``: without it
-   :func:`ceremony_result` checks no proof of knowledge.
-9. Silence is not consent.  This module has no "my share is good" message, so
-   the chain cannot tell a satisfied trustee from an absent one.  A trustee
-   that never ran :meth:`TrusteeSession.receive` has no final share; if more
-   than ``n - threshold`` trustees are in that state when voting opens, no
-   ballot can ever be decrypted.  Before the key is used the chain should
-   have positive evidence from every trustee that it holds its share; this
-   module defines no message for that.
+   computed once and stored.  ``election_id`` is required: every proof of
+   knowledge is checked every time.
+9. Silence is not consent, and neither is a bare "ready".  A trustee that
+   never ran :meth:`TrusteeSession.receive` has no final share; if more than
+   ``n - threshold`` trustees are in that state when voting opens, no ballot
+   can ever be decrypted.  Before the key is used the chain has, from every
+   trustee, :meth:`TrusteeSession.ready_proof`: the trustee's share times
+   ``beacon.share_proof_base(election_id)`` with a proof against its
+   verification key from check 8, verified with
+   ``beacon.verify_ready_proof``.  Only somebody who holds the share can make
+   it.
 
 What a trustee's own software must do
 -------------------------------------
@@ -176,20 +202,19 @@ of ``t`` trustees decrypts, and what any smaller set combines opens nothing
 
 Known limits
 ------------
-* **The last dealers can bias the key.**  In an ideal ceremony every dealer
-  fixes its polynomial before seeing anyone else's commitment.  On a chain the
-  commitments appear one after another, so a dealer who publishes late can try
-  many constant terms and keep the one that gives the joint key some property
-  it likes.  The cost is one point addition per attempt and one proof at the
-  end: about ``2**k`` additions fix ``k`` bits of the key (the review tests
-  fix 8 bits in a few hundred additions).  Any trustee can also veto a
-  finished key it dislikes by staying silent or complaining falsely, at the
-  price of a new election.
-  None of this lets it choose the key, learn the key or learn anything about
-  another trustee's share: it does **not** help it decrypt, and fewer than
-  ``t`` trustees still learn nothing.  A commit-then-reveal round (each
-  dealer first publishes a hash of its commitment) would remove the grinding
-  at the cost of another round and a new message type; it is not implemented.
+* **A dealer can still veto a key, once.**  With the hash round every
+  polynomial is fixed before any commitment is seen, so no dealer can grind
+  the key (without it, about ``2**k`` point additions fixed ``k`` bits).
+  What remains: the last dealer to open its hash sees the key first and can
+  refuse to open, and any trustee can refuse its proof of the share or
+  complain falsely.  Each of these ends the ceremony and the election (the
+  chain fails it at its deadline and names what was missing); a new election
+  is a new, independent key.  That is one bit of influence per abandoned
+  election, in public.  None of it lets a trustee choose the key, learn it
+  or learn anything about another trustee's share.
+* **The functions here judge one message.**  :func:`ceremony_result` takes
+  commitments; that each one opens a hash published before any commitment
+  was visible is something only the chain's ordering can show (check 0b).
 * **No robustness.**  One valid complaint, or one trustee who stays silent,
   stops the ceremony.  There is no disqualification and no continuing without
   the cheater.
@@ -212,7 +237,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from ..codec import tagged_hash
+from ..codec import canonical_bytes, tagged_hash
 from ..crypto import kem, shamir
 from ..crypto import threshold as feldman
 from ..crypto.group import (
@@ -228,8 +253,9 @@ from ..crypto.group import (
 )
 from ..crypto.kem import SealedBox
 from ..crypto.sigma import SigmaProof, dleq_prove, dleq_verify
-from ..crypto.threshold import MAX_TRUSTEES, DkgCommitment, DkgParams
+from ..crypto.threshold import MAX_TRUSTEES, DkgCommitment, DkgParams, PartialDecryption
 from ..errors import CryptoError, EncodingError, ValidationError
+from . import beacon
 
 MAX_ELECTION_ID_BYTES = 128
 SHARE_BYTES = SCALAR_BYTES
@@ -243,6 +269,13 @@ _TAG_CEREMONY = "medivote/dkg/ceremony"
 _TAG_SHARE = "medivote/dkg/share"
 _TAG_COMPLAINT = "medivote/dkg/complaint"
 _TAG_SESSION = "medivote/dkg/session"
+#: ``tagged_hash`` tag of :func:`commitment_hash`.
+TAG_COMMITMENT_HASH = "medivote/dkg/commitment-hash"
+_TAG_COMMIT_SALT = "medivote/dkg/commitment-salt"
+
+#: Length of the salt hashed with a commitment, and of the hash.
+COMMIT_SALT_BYTES = 32
+COMMIT_HASH_BYTES = 32
 
 # Layout of the blob of TrusteeSession.export_secret (version 1):
 #   magic (8) | binding (32) | threshold (1) | threshold coefficients (32 each)
@@ -409,6 +442,49 @@ class DkgComplaint:
 # ---------------------------------------------------------------------------
 # Checks on public data
 # ---------------------------------------------------------------------------
+
+
+def commitment_hash(election_id: bytes, commitment: DkgCommitment, salt: bytes) -> bytes:
+    """What a trustee publishes before its commitment: a hash that only this commitment opens.
+
+    ``tagged_hash("medivote/dkg/commitment-hash", election_id, salt,
+    canonical_bytes(commitment.to_obj()))``: the election, the 32-byte salt and
+    every byte of the commitment (index, coefficients, proof).  The salt makes
+    the hash say nothing about the commitment, whatever is known about it.
+
+    Raises :class:`CryptoError` for an election id that is not 1..128 bytes, a
+    salt that is not exactly 32 ``bytes`` or something that is not a
+    commitment.
+    """
+    if not _is_election_id(election_id):
+        raise CryptoError("an election id is between 1 and 128 bytes")
+    if not isinstance(salt, bytes) or len(salt) != COMMIT_SALT_BYTES:
+        raise CryptoError(f"a commitment salt is exactly {COMMIT_SALT_BYTES} bytes")
+    if not isinstance(commitment, DkgCommitment):
+        raise CryptoError("not a DKG commitment")
+    try:
+        encoded = canonical_bytes(commitment.to_obj())
+    except (AttributeError, TypeError, ValueError, EncodingError, CryptoError) as exc:
+        raise CryptoError("malformed DKG commitment") from exc
+    return tagged_hash(TAG_COMMITMENT_HASH, election_id, salt, encoded)
+
+
+def verify_commitment_opening(
+    election_id: bytes, published_hash: bytes, commitment: DkgCommitment, salt: bytes
+) -> bool:
+    """True iff ``commitment`` and ``salt`` open the hash a trustee published earlier.
+
+    ``published_hash`` must be the hash the chain accepted from the trustee
+    with index ``commitment.index`` *before any commitment was visible*: this
+    function compares bytes and cannot know when they were published.  It
+    verifies no proof (see :func:`verify_commitment_msg`).  Never raises.
+    """
+    if not isinstance(published_hash, bytes) or len(published_hash) != COMMIT_HASH_BYTES:
+        return False
+    try:
+        return commitment_hash(election_id, commitment, salt) == published_hash
+    except CryptoError:
+        return False
 
 
 def verify_commitment_msg(
@@ -592,15 +668,16 @@ def judge_complaint(
 
 
 def _ordered_commitments(
-    threshold: int, n: int, commitments: Sequence[DkgCommitment], election_id: bytes | None
+    threshold: int, n: int, commitments: Sequence[DkgCommitment], election_id: bytes
 ) -> list[DkgCommitment]:
     """Exactly one commitment per dealer ``1..n``, in index order, or ValidationError.
 
-    Checks the proofs of knowledge only when ``election_id`` is given.
+    Always checks every proof of knowledge: there is no way to leave it out.
     """
     if not _is_index(threshold) or not _is_index(n) or threshold > n:
         raise ValidationError("need 1 <= threshold <= n <= 255")
-    if election_id is not None and not _is_election_id(election_id):
+    if not _is_election_id(election_id):
+        # None included: an absent election id must never mean "skip the proofs".
         raise ValidationError("an election id is between 1 and 128 bytes")
     if not isinstance(commitments, (list, tuple)) or len(commitments) != n:
         raise ValidationError("need exactly one DKG commitment from each of the n trustees")
@@ -615,9 +692,7 @@ def _ordered_commitments(
             raise ValidationError("two DKG commitments from the same dealer")
         if not isinstance(commitment.coefficients, tuple) or len(commitment.coefficients) != threshold:
             raise ValidationError("a DKG commitment needs exactly `threshold` coefficients")
-        if election_id is not None and not verify_commitment_msg(
-            election_id, threshold, n, commitment
-        ):
+        if not verify_commitment_msg(election_id, threshold, n, commitment):
             raise ValidationError("a DKG commitment failed verification")
         by_index[index] = commitment
     # n commitments with distinct indices in 1..n: every index is present.
@@ -629,20 +704,20 @@ def ceremony_result(
     n: int,
     commitments: Sequence[DkgCommitment],
     *,
-    election_id: bytes | None = None,
+    election_id: bytes,
 ) -> tuple[Point, tuple[Point, ...]]:
     """``(election key, verification keys of trustees 1..n)`` of a finished ceremony.
 
     Raises :class:`ValidationError` unless ``commitments`` (in any order) is
     exactly one commitment for every dealer index ``1..n``, each with exactly
-    ``threshold`` coefficients, and the joint polynomial is not degenerate.
+    ``threshold`` coefficients, each passing :func:`verify_commitment_msg`
+    for ``election_id``, and the joint polynomial is not degenerate.
 
-    **Proofs of knowledge.**  With ``election_id`` given, every commitment must
-    also pass :func:`verify_commitment_msg`; pass it whenever you have it.
-    Without it this function *cannot* check the proofs, and the caller must
-    have accepted each commitment with :func:`verify_commitment_msg` before:
-    otherwise the rogue-key attack works and the "election key" may belong to
-    one trustee alone.
+    **Proofs of knowledge.**  ``election_id`` is required (a keyword without a
+    default; ``None`` or anything that is not 1..128 bytes raises
+    :class:`ValidationError`), so every commitment's proof is checked on every
+    call.  Without that check the rogue-key attack works and the "election
+    key" may belong to one trustee alone; there is no way to ask for it.
     """
     ordered = _ordered_commitments(threshold, n, commitments, election_id)
     try:
@@ -805,6 +880,26 @@ class TrusteeSession:
         """The commitment to publish (the same object every time)."""
         return self._commitment
 
+    @property
+    def commit_salt(self) -> bytes:
+        """The 32-byte salt of this session's commitment hash (the same every time).
+
+        Derived from the polynomial (which is secret and random), so it is as
+        unpredictable as a fresh random salt and comes back with
+        :meth:`restore` without being stored anywhere else.
+        """
+        return tagged_hash(
+            _TAG_COMMIT_SALT,
+            self._election_id,
+            bytes([self._index]),
+            *(scalar_to_bytes(coefficient) for coefficient in self._coefficients),
+        )
+
+    @property
+    def commit_hash(self) -> bytes:
+        """The hash to publish first: :func:`commitment_hash` of the commitment and the salt."""
+        return commitment_hash(self._election_id, self._commitment, self.commit_salt)
+
     # -- the ceremony --------------------------------------------------------
 
     def shares(self) -> DkgShares:
@@ -913,6 +1008,24 @@ class TrusteeSession:
         if self._final is None:
             raise ValidationError("no final share: the ceremony has not succeeded for this trustee")
         return self._final
+
+    def ready_proof(self) -> PartialDecryption:
+        """The proof that this trustee holds its share: what ``dkg_ready`` carries.
+
+        ``final_share * beacon.share_proof_base(election_id)`` with a proof
+        against this trustee's verification key.  Raises
+        :class:`ValidationError` while there is no final share.
+        """
+        return beacon.ready_proof(self._election_id, self._index, self.final_share())
+
+    def ring_seed_share(self, roll_digest: bytes) -> PartialDecryption:
+        """This trustee's part of the ring seed for the roll sealed with ``roll_digest``.
+
+        Give it only the digest the chain sealed, read from a final block.
+        Raises :class:`ValidationError` while there is no final share and
+        :class:`CryptoError` for a digest that is not 32 bytes.
+        """
+        return beacon.ring_seed_share(self._election_id, roll_digest, self._index, self.final_share())
 
     # -- restart -------------------------------------------------------------
 
@@ -1053,7 +1166,13 @@ def simulate_ceremony(
         TrusteeSession(election_id, threshold, transport_keys, index, transport_secrets[index - 1])
         for index in range(1, n + 1)
     ]
+    hashes = [session.commit_hash for session in sessions]  # all published before any commitment
     commitments = [session.commitment for session in sessions]
+    if not all(
+        verify_commitment_opening(election_id, published, session.commitment, session.commit_salt)
+        for published, session in zip(hashes, sessions)
+    ):
+        raise ValidationError("a simulated commitment does not open its hash")
     if not all(verify_commitment_msg(election_id, threshold, n, c) for c in commitments):
         raise ValidationError("a simulated commitment failed verification")
     messages = [session.shares() for session in sessions]
@@ -1066,4 +1185,6 @@ def simulate_ceremony(
     for session, verification_key in zip(sessions, result[1]):
         if base_mul(session.final_share()) != verification_key:
             raise ValidationError("a simulated final share does not match its verification key")
+        if not beacon.verify_ready_proof(election_id, result[1], session.ready_proof()):
+            raise ValidationError("a simulated proof of a share failed verification")
     return sessions, result

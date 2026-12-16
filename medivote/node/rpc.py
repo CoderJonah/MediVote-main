@@ -24,24 +24,62 @@ Routes
 that returns a JSON value or raises :class:`RpcError`.
 
 Static files are served only when a directory is configured, only for ``GET``
-outside ``/v1/``, only regular files inside that directory (after resolving
-links), never dot files, with a strict Content-Security-Policy.  CORS headers
-are sent only when an origin is configured.
+outside ``/v1/`` (API routes always win over files); ``medivote.node.static``
+says which files and with which headers.  CORS headers are sent only when an
+origin is configured.
+
+What a hostile client meets
+---------------------------
+* *Slow sender.*  The whole request, header and body, has ``request_timeout_s``.
+* *Slow reader.*  The answer has the same time to leave, plus its size
+  divided by ``MIN_SEND_RATE`` (so a megabyte may take sixteen seconds
+  longer); then the connection is reset and what was not sent is dropped.
+  Until then the connection counts against the limit.  Without that a client
+  that asks for a large answer and never reads it would keep the answer in
+  memory after its connection stopped counting, as often as it likes.
+* *Many connections.*  At most ``max_connections`` are read at a time; the
+  next ones get a 503 at once.  An idle connection holds its place for at most
+  the time limit.  There is no limit per client address: behind a reverse
+  proxy every client has the proxy's address.
+* *Oversized or malformed requests.*  Limits on the header block, the number
+  of headers, the target and the body; one strict grammar for the request
+  line and the headers; a repeated header, a ``Transfer-Encoding`` or a body
+  on a ``GET`` is refused, so this server and a proxy in front of it cannot
+  disagree about where a request ends.
+* *Costly questions.*  Handlers run on the event loop, the one consensus runs
+  on.  A ``GET`` whose handler used more than ``SLOW_HANDLER_S`` of processor
+  time (the roll of a large election can) marks its path as costly; after
+  such an answer every costly path rests for ``SLOW_REST`` times what it cost
+  and answers ``503 busy`` with a ``Retry-After`` meanwhile.  So whatever is
+  asked and however often, costly answers take at most about a fifth of the
+  loop's time.  Paths that are not costly are never refused for this.
+* *Reflected values.*  Nothing from a request is ever put into a response
+  header.  Error messages are fixed sentences or the chain's own validation
+  messages, cut to 512 printable characters, and always inside JSON.
+* *DNS rebinding.*  A web page on another site can point its own host name at
+  127.0.0.1 and have the visitor's browser call this API as if it were that
+  site's.  So a request that names a ``Host`` is answered only if the name is
+  expected: by default, while the server listens on loopback, ``localhost``,
+  ``127.0.0.1`` and ``[::1]``; a list of names when one is configured
+  (``allowed_hosts``; ``("*",)`` switches the check off).  A server that
+  listens elsewhere checks only against a configured list.
 
 Not provided: TLS, authentication, rate limiting per client, keep-alive.
-Put a reverse proxy in front for anything that is not loopback.
+The server listens on 127.0.0.1 unless it is told otherwise; anything else
+belongs behind a reverse proxy that adds TLS and decides who may call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
-import os
 import re
+import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..chain.driver import ChainDriver
 from ..chain.mempool import MempoolFull
@@ -50,33 +88,26 @@ from ..chain.store import NotFound
 from ..chain.tx import Tx
 from ..codec import MAX_SAFE_INT, canonical_bytes, from_hex, to_hex
 from ..errors import EncodingError, MediVoteError, ValidationError
+from .config import check_allowed_hosts
+from .static import MAX_STATIC_BYTES, STATIC_CSP, StaticFiles  # noqa: F401 - both names stay importable from here
 
 MAX_TARGET_CHARS = 2048
 MAX_HEADERS = 64
 MAX_QUERY_FIELDS = 16
-MAX_STATIC_BYTES = 16 * 1024 * 1024
 MAX_ROUTES = 256
+MAX_ERROR_CHARS = 512
+MIN_SEND_RATE = 64 * 1024  # bytes a second: how slowly a client may take an answer beyond the time limit
+SLOW_HANDLER_S = 0.25  # processor time of one GET handler from which its path counts as costly
+SLOW_REST = 4  # after a costly answer, costly paths rest for this many times what it cost
+MAX_SLOW_REST_S = 30.0
+MAX_SLOW_PATHS = 256
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 API_PREFIX = "/v1/"
 LINGER_S = 0.5  # how long a finished connection is kept to take in what the client is still sending
 LINGER_BYTES = 1024 * 1024
 
-STATIC_CSP = (
-    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
-)
 API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
-_CONTENT_TYPES = {
-    ".css": "text/css; charset=utf-8",
-    ".html": "text/html; charset=utf-8",
-    ".ico": "image/x-icon",
-    ".js": "text/javascript; charset=utf-8",
-    ".json": "application/json",
-    ".mjs": "text/javascript; charset=utf-8",
-    ".png": "image/png",
-    ".svg": "image/svg+xml",
-    ".txt": "text/plain; charset=utf-8",
-    ".wasm": "application/wasm",
-}
 _REASONS = {
     200: "OK",
     204: "No Content",
@@ -86,6 +117,7 @@ _REASONS = {
     408: "Request Timeout",
     411: "Length Required",
     413: "Content Too Large",
+    421: "Misdirected Request",
     431: "Request Header Fields Too Large",
     500: "Internal Server Error",
     501: "Not Implemented",
@@ -98,7 +130,7 @@ _LITERAL_RE = re.compile(_SEGMENT)
 _HEIGHT_RE = re.compile(r"[1-9][0-9]{0,15}")
 _REQUEST_LINE_RE = re.compile(r"([A-Z]{1,16}) ([\x21-\x7e]+) HTTP/1\.[01]")
 _HEADER_RE = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x20-\x7e\t]*?)[ \t]*")
-_STATIC_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
+_HOST_HEADER_RE = re.compile(r"(.+?)(?::[0-9]{1,5})?")
 _LOG = logging.getLogger(__name__)
 
 
@@ -136,10 +168,44 @@ class _Response:
     content_type: str = "application/json"
     static: bool = False
     allow: Optional[str] = None
+    retry_after: Optional[int] = None
+
+
+def _printable(text: object, limit: int) -> str:
+    """``text`` cut to ``limit`` characters, with anything that is not printable replaced.
+
+    An error message can quote what a client sent.  Whatever that was, the
+    answer stays well-formed UTF-8 JSON on one line.
+    """
+    return "".join(c if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF else "?" for c in str(text)[:limit])
 
 
 def _error(status: int, code: str, message: str, allow: Optional[str] = None) -> _Response:
-    return _Response(status, canonical_bytes({"error": {"code": code, "message": message}}), allow=allow)
+    body = {"error": {"code": _printable(code, 64), "message": _printable(message, MAX_ERROR_CHARS)}}
+    return _Response(status, canonical_bytes(body), allow=allow)
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether a listening address is this machine only: ``localhost``, 127.0.0.0/8 or ``::1``."""
+    if not isinstance(host, str):
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_names(allowed: Optional[Sequence[str]], listen_host: str) -> Optional[frozenset[str]]:
+    """The ``Host`` names to accept, lower case, or ``None`` for any."""
+    if allowed is None:
+        if not is_loopback_host(listen_host):
+            return None
+        own = listen_host.lower()
+        return frozenset({*LOOPBACK_HOSTS, f"[{own}]" if ":" in own and not own.startswith("[") else own})
+    names = check_allowed_hosts(allowed)
+    return None if names is None or names == ("*",) else frozenset(names)
 
 
 def _compile(pattern: str) -> tuple[re.Pattern[str], tuple[str, ...]]:
@@ -176,6 +242,7 @@ class RpcServer:
         request_timeout_s: float = 10.0,
         cors_origin: Optional[str] = None,
         static_dir: Optional[str] = None,
+        allowed_hosts: Optional[Sequence[str]] = None,
     ) -> None:
         self._driver = driver
         self._host = host
@@ -186,11 +253,14 @@ class RpcServer:
         self._max_connections = max_connections
         self._timeout = request_timeout_s
         self._cors = cors_origin
-        self._static = None if static_dir is None else os.path.realpath(static_dir)
+        self._static = None if static_dir is None else StaticFiles(static_dir)
+        self._hosts = _host_names(allowed_hosts, host)
         self._routes: list[tuple[str, re.Pattern[str], tuple[str, ...], Handler]] = []
         self._server: Optional[asyncio.base_events.Server] = None
         self._open = 0
         self._connections: set[asyncio.Task[None]] = set()
+        self._slow_paths: dict[str, None] = {}  # in the order they were found costly
+        self._slow_until = 0.0  # time.monotonic() until which costly paths rest
         self.add_route("GET", "/v1/status", self._status)
         self.add_route("GET", "/v1/blocks/<height>", self._block)
         self.add_route("POST", "/v1/txs", self._post_tx)
@@ -298,7 +368,7 @@ class RpcServer:
                 return _error(400, "bad_request", "malformed request target")
             if not path.startswith(API_PREFIX):
                 if method == "GET" and self._static is not None:
-                    return self._serve_static(path)
+                    return self._serve_static(target)
                 return _error(404, "not_found", "no such route")
             allowed: list[str] = []
             for route_method, regex, names, handler in self._routes:
@@ -343,7 +413,25 @@ class RpcServer:
                     height=app.height,
                     time_ms=app.last_time_ms,
                 )
-                return _Response(200, canonical_bytes(handler(request)))
+                if method != "GET":
+                    return _Response(200, canonical_bytes(handler(request)))
+                resting = self._slow_until - time.monotonic()
+                if path in self._slow_paths and resting > 0:
+                    busy = _error(503, "busy", "this answer is costly and was asked for a moment ago; try again shortly")
+                    return _Response(busy.status, busy.body, retry_after=int(resting) + 1)
+                before = time.thread_time()
+                answer = canonical_bytes(handler(request))
+                cost = time.thread_time() - before
+                if cost < SLOW_HANDLER_S:
+                    self._slow_paths.pop(path, None)
+                else:
+                    self._slow_paths.pop(path, None)
+                    self._slow_paths[path] = None
+                    while len(self._slow_paths) > MAX_SLOW_PATHS:
+                        self._slow_paths.pop(next(iter(self._slow_paths)))
+                    rest = min(SLOW_REST * cost, MAX_SLOW_REST_S)
+                    self._slow_until = max(self._slow_until, time.monotonic() + rest)
+                return _Response(200, answer)
             if allowed:
                 return _error(
                     405,
@@ -354,41 +442,20 @@ class RpcServer:
             return _error(404, "not_found", "no such route")
         except RpcError as exc:
             status = exc.status if exc.status in _REASONS and exc.status >= 400 else 500
-            return _error(status, str(exc.code)[:64], str(exc.message)[:512])
+            return _error(status, str(exc.code), str(exc.message))
         except NotFound:
             return _error(404, "not_found", "not found")
         except Exception:  # noqa: BLE001 - whatever went wrong, the client learns nothing about it
             _LOG.exception("unexpected error in an RPC handler")
             return _error(500, "internal", "internal error")
 
-    def _serve_static(self, path: str) -> _Response:
-        root = self._static
-        assert root is not None
-        not_found = _error(404, "not_found", "no such file")
-        try:
-            decoded = urllib.parse.unquote(path, errors="strict")
-        except UnicodeDecodeError:
-            return not_found
-        segments = decoded[1:].split("/")
-        if segments[-1] == "":
-            segments[-1] = "index.html"
-        # No empty, dot-leading or odd segments: "..", ".git", "a\\b", "c:" and NUL never get to the disk.
-        if not all(_STATIC_SEGMENT_RE.fullmatch(segment) for segment in segments):
-            return not_found
-        try:
-            resolved = os.path.realpath(os.path.join(root, *segments))
-            if os.path.commonpath([root, resolved]) != root or not os.path.isfile(resolved):
-                return not_found
-            if os.path.getsize(resolved) > MAX_STATIC_BYTES:
-                return not_found
-            with open(resolved, "rb") as handle:
-                data = handle.read(MAX_STATIC_BYTES + 1)
-        except (OSError, ValueError):
-            return not_found
-        if len(data) > MAX_STATIC_BYTES:
-            return not_found
-        kind = _CONTENT_TYPES.get(os.path.splitext(resolved)[1].lower(), "application/octet-stream")
-        return _Response(200, data, content_type=kind, static=True)
+    def _serve_static(self, target: str) -> _Response:
+        """A file of the configured directory, or the one 404 every refusal gets (``static.py`` says which)."""
+        assert self._static is not None
+        found = self._static.lookup(target)  # the whole target: a query string names no file
+        if found is None:
+            return _error(404, "not_found", "no such file")
+        return _Response(200, found.data, content_type=found.content_type, static=True)
 
     # -- HTTP ----------------------------------------------------------------------------------
 
@@ -401,11 +468,12 @@ class RpcServer:
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
             f"Content-Security-Policy: {STATIC_CSP if response.static else API_CSP}",
+            "Cache-Control: no-store",
         ]
-        if not response.static:
-            lines.append("Cache-Control: no-store")
         if response.allow:
             lines.append(f"Allow: {response.allow}")
+        if response.retry_after is not None:
+            lines.append(f"Retry-After: {response.retry_after}")
         if self._cors is not None:
             lines.append(f"Access-Control-Allow-Origin: {self._cors}")
             lines.append("Vary: Origin")
@@ -440,6 +508,10 @@ class RpcServer:
             headers[header.group(1).lower()] = header.group(2)
         if "transfer-encoding" in headers:
             return _error(501, "not_implemented", "transfer encodings are not supported")
+        if self._hosts is not None and "host" in headers:
+            named = _HOST_HEADER_RE.fullmatch(headers["host"].lower())
+            if named is None or named.group(1) not in self._hosts:
+                return _error(421, "wrong_host", "this server does not answer for that Host")
         if method not in _METHODS:
             return _error(405, "method_not_allowed", "only GET and POST are supported", "GET, POST")
         if method == "OPTIONS":
@@ -474,6 +546,7 @@ class RpcServer:
         if task is not None:
             self._connections.add(task)
         self._open += 1
+        sent = False
         try:
             if self._open > self._max_connections:
                 response = _error(503, "busy", "too many connections")
@@ -483,9 +556,14 @@ class RpcServer:
                 except asyncio.TimeoutError:
                     response = _error(408, "timeout", "the request took too long")
                 except (asyncio.IncompleteReadError, OSError):
+                    sent = True  # nothing to send: the client went away
                     return
-            writer.write(self._render(response))
-            await asyncio.wait_for(writer.drain(), self._timeout)
+            # drain() returns once everything is with the system (limit 0), or the time is up.
+            writer.transport.set_write_buffer_limits(high=0)
+            rendered = self._render(response)
+            writer.write(rendered)
+            await asyncio.wait_for(writer.drain(), self._timeout + len(rendered) / MIN_SEND_RATE)
+            sent = True
             if self._open <= 2 * self._max_connections:
                 # Closing with unread input makes the system reset the connection, which can
                 # destroy the answer on its way.  Say "done", then swallow a bounded rest.
@@ -499,7 +577,12 @@ class RpcServer:
             if task is not None:
                 self._connections.discard(task)
             try:
-                writer.close()
+                if sent:
+                    writer.close()
+                else:
+                    # A client that did not take its answer in time: drop what is still queued
+                    # for it.  close() would keep it in memory until the client reads it.
+                    writer.transport.abort()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -518,7 +601,8 @@ class RpcServer:
         tasks = list(self._connections)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.wait(tasks, timeout=max(1.0, self._timeout))  # each ends at its next wait
         try:
             await asyncio.wait_for(server.wait_closed(), 1.0)
         except (asyncio.TimeoutError, OSError):

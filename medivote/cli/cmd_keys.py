@@ -50,6 +50,7 @@ from .common import (
     load_key_file,
     password_from_args,
     safe_text,
+    warn,
     write_key_file,
 )
 
@@ -119,12 +120,31 @@ def _show(args: argparse.Namespace) -> int:
             "verified: " + (_VERIFIED if checked else _DECRYPTS_ONLY if decrypted else _UNVERIFIED),
         ],
     )
+    if args.verify and not checked:
+        # The check that was asked for could not be made.  The output above says so, but a
+        # script goes by the exit status: 0 would let an unchecked label pass as a verified one.
+        raise CliError(
+            f"{path!r} decrypts, but this version cannot derive the public key of a key of kind "
+            f"{safe_text(kind)!r}: the recorded public key was not verified"
+        )
     return EXIT_OK
 
 
 def _passwd(args: argparse.Namespace) -> int:
     path: str = args.file
+    if os.path.islink(path):
+        # Reading would follow the link and writing would replace it: the link would become a
+        # new key file and the file behind it would keep its old password, under "password changed".
+        raise CliError(
+            f"{path!r} is a symbolic link; name the key file itself, so that the file whose "
+            "password changes is the one that is used"
+        )
     obj = load_key_file(path, "FILE")
+    try:
+        if os.lstat(path).st_nlink > 1:
+            warn(f"{path!r} has other names (hard links); those keep the old password")
+    except OSError:
+        pass
     old = password_from_args(args, f"Current password for {path}")
     kind, secret = decrypt_key_file(path, obj, old)
     public: str = obj["public"]
@@ -191,8 +211,10 @@ def register(subparsers: Subparsers) -> None:
         "the file records no public key or --verify is given.  Without --verify the two are what "
         "the file claims (they are authenticated only by decrypting it), and the output says so.",
         writes="nothing.",
-        refuses="a file that is not a key file; with --verify, a wrong password and a file whose "
-        "recorded public key does not belong to the secret key inside.  The secret key is never printed.",
+        refuses="a file that is not a key file; with --verify, a wrong password, a file whose "
+        "recorded public key does not belong to the secret key inside, and (exit status 1 after the "
+        "output) a key of a kind whose public key this version cannot derive, because it could not "
+        "be verified.  The secret key is never printed.",
         json_keys={
             **_KEY_JSON,
             "decrypted": "true if the file was decrypted with the password",
@@ -217,7 +239,8 @@ def register(subparsers: Subparsers) -> None:
         "under a new password.",
         writes="FILE, replaced in one step (mode 0600): it holds the old or the new encryption, never "
         "half of each.  Copies and backups of the old file still open with the old password.",
-        refuses="a wrong current password, an empty new password, and a file whose recorded public key "
+        refuses="a wrong current password, an empty new password, a FILE that is a symbolic link (the "
+        "file behind it would keep its old password), and a file whose recorded public key "
         "does not belong to its secret key; in each case FILE is left exactly as it was.",
         json_keys=_KEY_JSON,
     )

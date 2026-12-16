@@ -36,7 +36,7 @@
 
 import { fromHex, hasExactKeys, taggedHash, toHex } from './codec.mjs';
 import { CryptoError, EncodingError, InvalidProof } from './errors.mjs';
-import { N, Point, baseMul, randomScalar } from './group.mjs';
+import { N, Point, baseMul, hashToScalar, randomScalar } from './group.mjs';
 import { isBytes, utf8 } from './hash.mjs';
 import { SigmaProof, deriveNonce, schnorrProve, schnorrVerify } from './sigma.mjs';
 
@@ -51,6 +51,12 @@ const TAG_AAD = 'medivote/kem/aad';
 const TAG_POK = 'medivote/kem/pok';
 const HKDF_INFO = utf8('medivote/kem/key');
 const EPHEMERAL = 'kem/ephemeral';
+const EPHEMERAL_HEDGED = 'kem/ephemeral/hedged';
+const TAG_HEDGE = 'kem/hedge';
+
+/** Fewest and most bytes of hedge material `seal` accepts. */
+export const MIN_HEDGE_BYTES = 32;
+export const MAX_HEDGE_BYTES = 1024;
 
 // A fixed nonce is safe here because every AES key is used to encrypt exactly
 // once: the key is derived from the shared point of a fresh ephemeral scalar
@@ -218,8 +224,18 @@ export class SealedBox {
   }
 }
 
-/** Encrypt `plaintext` to `recipient` and prove knowledge of the ephemeral secret. */
-export async function seal(recipient, plaintext, context) {
+/**
+ * Encrypt `plaintext` to `recipient` and prove knowledge of the ephemeral secret.
+ *
+ * `hedge` is optional secret material of the sealer, 32 to 1024 bytes (for a
+ * ballot: a hash of the voter's key and the ballot's context).  With it the
+ * ephemeral scalar is a hash of the hedge, 32 fresh random bytes, the
+ * recipient, the context and the plaintext, so a random number generator
+ * whose output is stuck or known to an attacker no longer lets anyone
+ * recompute the scalar by guessing the plaintext.  Same derivation as the
+ * Python reference; the box has the same format either way.
+ */
+export async function seal(recipient, plaintext, context, hedge = null) {
   if (!isPoint(recipient)) {
     throw new CryptoError('recipient key must be a group element other than infinity');
   }
@@ -229,11 +245,27 @@ export async function seal(recipient, plaintext, context) {
   if (!isBytes(context)) throw new CryptoError('context must be bytes');
   plaintext = Uint8Array.from(plaintext);
   context = Uint8Array.from(context);
-  // Hedged ephemeral scalar: fresh randomness hashed together with the
-  // recipient, context and plaintext.  With a healthy RNG it is uniform; if
-  // the RNG ever repeats, two different messages still get different keys,
-  // which is what the fixed AES-GCM nonce relies on.
-  const r = deriveNonce(randomScalar(), EPHEMERAL, recipient.toBytes(), context, plaintext);
+  let r;
+  if (hedge === null || hedge === undefined) {
+    // Hedged ephemeral scalar: fresh randomness hashed together with the
+    // recipient, context and plaintext.  With a healthy RNG it is uniform; if
+    // the RNG ever repeats, two different messages still get different keys,
+    // which is what the fixed AES-GCM nonce relies on.
+    r = deriveNonce(randomScalar(), EPHEMERAL, recipient.toBytes(), context, plaintext);
+  } else {
+    if (!isBytes(hedge) || hedge.length < MIN_HEDGE_BYTES || hedge.length > MAX_HEDGE_BYTES) {
+      throw new CryptoError(`hedge material must be ${MIN_HEDGE_BYTES} to ${MAX_HEDGE_BYTES} bytes`);
+    }
+    // The same, with a secret of the sealer in place of the bare draw: the
+    // fresh bytes come from deriveNonce itself.
+    r = deriveNonce(
+      hashToScalar(TAG_HEDGE, Uint8Array.from(hedge)),
+      EPHEMERAL_HEDGED,
+      recipient.toBytes(),
+      context,
+      plaintext,
+    );
+  }
   const ephemeral = baseMul(r);
   const shared = recipient.mul(r);
   const key = await deriveKey(shared, ephemeral, recipient, context);

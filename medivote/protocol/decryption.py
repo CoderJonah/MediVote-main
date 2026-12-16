@@ -61,7 +61,10 @@ For a batch delivered in a transaction:
    :func:`combine_batches` does all of this in one call (it takes the tally's
    own list of bases and the ceremony's verification keys, verifies every
    batch against the bases at the batch's own positions and refuses anything
-   else); a tally should call it rather than :func:`combine`.
+   else); a tally should call it rather than :func:`combine`.  The chain's
+   ``decrypt_share`` handler does: it calls it with a window of the bases
+   (``first_position``) and the positions that have just reached the
+   threshold (``positions``).
 
 What the proof binds
 --------------------
@@ -355,6 +358,9 @@ def combine_batches(
     verification_keys: Sequence[Point],
     bases: Sequence[Point],
     batches: Iterable[DecryptionBatch],
+    *,
+    first_position: int = 0,
+    positions: Sequence[int] | None = None,
 ) -> list[Point]:
     """Verify every batch against the tally's own bases, then combine.
 
@@ -392,6 +398,21 @@ def combine_batches(
 
     One unusable batch refuses the whole call: give it only batches the chain
     accepted.  Cost: two multi-scalar multiplications per batch.
+
+    **A window of a long list** (what a chain does, a transaction at a time).
+    ``first_position`` says that ``bases[k]`` is position ``first_position + k``
+    of the election's list (default 0: ``bases`` is the list from its start).
+    Every batch must lie inside ``bases``; a batch that reaches outside is
+    refused, because it could not be verified.
+
+    ``positions`` asks for some positions only, and changes who is used.  It
+    is a non-empty sequence of distinct positions inside the window; the
+    result has one point for each, in that order.  Each position is combined
+    from the first ``threshold`` batches, *in the order given*, that cover it
+    (one per trustee): a trustee need not cover any other position.  Fewer
+    than ``threshold`` trustees for one of them raises :class:`CryptoError`.
+    Every batch given is still verified, used or not, and the points are the
+    same whichever trustees are used.
     """
     try:
         batch_context(election_id, 1, 0)  # validates the election id
@@ -413,7 +434,20 @@ def combine_batches(
         candidates = list(batches)
     except TypeError:
         raise CryptoError("batches is a sequence of decryption batches") from None
+    if not _is_position(first_position) or first_position + len(bases) - 1 > MAX_POSITION:
+        raise CryptoError("the window of bases must lie in 0..2**53-1")
     n, count = len(verification_keys), len(bases)
+    wanted: list[int] | None = None
+    if positions is not None:
+        if not isinstance(positions, (list, tuple, range)) or not positions:
+            raise CryptoError("positions is a non-empty sequence of positions")
+        wanted = list(positions)
+        if not all(
+            _is_position(item) and first_position <= item < first_position + count for item in wanted
+        ):
+            raise CryptoError("a requested position is not among the bases given")
+        if len(set(wanted)) != len(wanted):
+            raise CryptoError("a position is requested twice")
     if threshold < n:
         # The keys are a polynomial of degree `ceremony threshold - 1` evaluated at
         # 1..n.  If they do not lie on one of degree `threshold - 1`, the threshold
@@ -426,6 +460,8 @@ def combine_batches(
         if predicted != verification_keys[threshold]:
             raise CryptoError("`threshold` is lower than the ceremony's, or these are not its keys")
     covered: dict[int, dict[int, Point]] = {}
+    # For each requested position: the trustees of the first batches that cover it.
+    picks: dict[int, list[int]] = {} if wanted is None else {position: [] for position in wanted}
     for batch in candidates:
         if not isinstance(batch, DecryptionBatch):
             raise CryptoError("batches is a sequence of decryption batches")
@@ -434,9 +470,10 @@ def combine_batches(
         first = batch.first_position
         if not _is_position(first) or not isinstance(batch.points, tuple):
             raise CryptoError("malformed decryption batch")
-        if first + len(batch.points) > count:
+        if first < first_position or first + len(batch.points) > first_position + count:
             raise CryptoError("a batch covers positions that are not being tallied")
-        own_bases = bases[first : first + len(batch.points)]
+        start = first - first_position
+        own_bases = bases[start : start + len(batch.points)]
         if not verify_batch(election_id, verification_keys[batch.trustee - 1], own_bases, batch):
             raise InvalidProof("a decryption batch failed verification for the bases being tallied")
         points = covered.setdefault(batch.trustee, {})
@@ -444,11 +481,31 @@ def combine_batches(
             # Two verified points for one base and one key are equal; kept as a net.
             if points.setdefault(first + offset, point) != point:
                 raise CryptoError("two batches of one trustee disagree about a position")
-    complete = {
-        trustee: [points[position] for position in range(count)]
-        for trustee, points in covered.items()
-        if len(points) == count
-    }
-    if len(complete) < threshold:
-        raise CryptoError("fewer than `threshold` trustees cover every position")
-    return combine(threshold, complete)
+            pick = picks.get(first + offset)
+            if pick is not None and len(pick) < threshold and batch.trustee not in pick:
+                pick.append(batch.trustee)
+    if wanted is None:
+        complete = {
+            trustee: [points[position] for position in range(first_position, first_position + count)]
+            for trustee, points in covered.items()
+            if len(points) == count
+        }
+        if len(complete) < threshold:
+            raise CryptoError("fewer than `threshold` trustees cover every position")
+        return combine(threshold, complete)
+    # Position by position: the first `threshold` trustees, in the order their batches
+    # were given, that cover it.  Positions decided by the same trustees share one
+    # set of Lagrange coefficients.
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for position in wanted:
+        chosen = tuple(picks[position])
+        if len(chosen) < threshold:
+            raise CryptoError("fewer than `threshold` trustees cover a requested position")
+        groups.setdefault(chosen, []).append(position)
+    found: dict[int, Point] = {}
+    for chosen, members in groups.items():
+        combined = combine(
+            threshold, {trustee: [covered[trustee][position] for position in members] for trustee in chosen}
+        )
+        found.update(zip(members, combined))
+    return [found[position] for position in wanted]

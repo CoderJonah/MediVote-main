@@ -7,15 +7,31 @@ here, by every node, from the public state alone: clients are untrusted.
 Phases (the stored status, see :mod:`medivote.election.schema`)::
 
     setup  --(ready at opens_at_ms, voting, closes_at_ms)-->  closed  --(shares)-->  tallied
-       \\--(a judged complaint, or not ready at opens_at_ms)-->  failed
-                                    closed --(totals that do not decode)-->  failed
+       \\--(a judged complaint, not ready at opens_at_ms, or a deadline)-->  failed
+                 closed --(totals that do not decode, or the deadline)-->  failed
 
-* ``setup``: the key ceremony (``dkg_*``) and the roll (``roll_*``) are
-  accepted while the block time is before ``opens_at_ms``.  Ballots are
-  accepted while ``opens_at_ms <= block time < closes_at_ms`` if by then the
-  ceremony is complete and the roll is sealed.
+* ``setup``, before ``opens_at_ms``, in this order:
+
+  1. every trustee's ``dkg_precommit`` (the hash of its commitment);
+  2. every trustee's ``dkg_commit`` (accepted only when all ``n`` hashes are
+     on the chain, and only if it opens this trustee's hash), then every
+     ``dkg_shares``;
+  3. every trustee's ``dkg_ready`` with the proof that it holds its share:
+     the ceremony is complete and the election key exists;
+  4. ``roll_add`` and ``roll_seal`` at any time during 1 to 3 or after;
+  5. once the ceremony is complete *and* the roll is sealed,
+     ``ring_seed_share`` from ``threshold`` trustees: the ring seed, and with
+     it the rings, exist.
+
+  Ballots are accepted while ``opens_at_ms <= block time < closes_at_ms`` and
+  only if the rings exist.
 * ``closed``: the decryption bases are fixed and ``decrypt_share`` is accepted.
 * ``tallied`` and ``failed`` are final: nothing of the election changes again.
+
+Deadlines, in blocks (``schema.*_DEADLINE_BLOCKS``, copied into the election's
+meta record when it is created): the ceremony, the ring seed and the
+decryption each fail the election, with a reason that names the step, when
+they are not done in time.  The end-of-block hook applies them.
 
 Replays: every handler makes its own transaction invalid the second time
 (the election exists, the trustee has committed, the key is on the roll, the
@@ -23,10 +39,12 @@ roll is sealed, the key image is used, the positions are covered).
 
 Cost: handlers do the cheap checks first.  The expensive steps are
 ``ballot_cast`` (the ballot's proofs), ``roll_add`` (up to 200 proofs of
-possession), ``roll_seal`` (decoding and ordering the whole roll) and
-``decrypt_share`` (one batch proof, and for every position that reaches the
-threshold with it a combination and, in ``encrypted_ranking`` mode, opening
-that ballot).  The hook does no public-key work except, once per election,
+possession), ``roll_seal`` (decoding the whole roll), the ``ring_seed_share``
+that reaches the threshold (ordering the whole roll into rings) and
+``decrypt_share`` (its own batch proof; and when positions reach the
+threshold with it, the proof of every batch that decides one of them once
+more, inside ``decryption.combine_batches``, their combination and, in
+``encrypted_ranking`` mode, opening those ballots).  The hook does no public-key work except, once per election,
 the handful of discrete logarithms of a ``pairwise`` tally.  See
 ``docs/TRANSACTIONS.md`` for the numbers.
 """
@@ -43,7 +61,7 @@ from ..crypto.elgamal import Ciphertext
 from ..crypto.group import Point, hash_to_point
 from ..crypto.threshold import DkgCommitment
 from ..errors import CryptoError, EncodingError, MediVoteError, ValidationError
-from ..protocol import decryption
+from ..protocol import beacon, decryption
 from ..protocol.ballot import RankedBallot, open_ranked_ballot, verify_ranked_ballot
 from ..protocol.decryption import DecryptionBatch
 from ..protocol.dkg import (
@@ -52,6 +70,7 @@ from ..protocol.dkg import (
     ceremony_result,
     judge_complaint,
     verify_commitment_msg,
+    verify_commitment_opening,
     verify_shares_msg,
 )
 from ..protocol.election import MODE_ENCRYPTED_RANKING, MODE_PAIRWISE, ElectionConfig
@@ -85,7 +104,11 @@ from .schema import (
     k_dec,
     k_dkg_commit,
     k_dkg_complaint,
+    k_dkg_hash,
+    k_dkg_keys,
+    k_dkg_proof,
     k_dkg_ready,
+    k_dkg_salt,
     k_dkg_shares,
     k_image,
     k_index,
@@ -96,6 +119,8 @@ from .schema import (
     k_rings,
     k_roll,
     k_roll_prefix,
+    k_seed,
+    k_seed_share,
     k_totals,
     load_bases,
     load_config,
@@ -105,10 +130,12 @@ from .schema import (
 )
 
 _KEYS_CREATE = frozenset({"config"})
-_KEYS_COMMIT = frozenset({"commitment", "election_id"})
+_KEYS_PRECOMMIT = frozenset({"commitment_hash", "election_id"})
+_KEYS_COMMIT = frozenset({"commitment", "election_id", "salt"})
 _KEYS_SHARES = frozenset({"election_id", "shares"})
 _KEYS_COMPLAINT = frozenset({"complaint", "election_id"})
-_KEYS_READY = frozenset({"election_id"})
+_KEYS_READY = frozenset({"election_id", "proof"})
+_KEYS_SEED_SHARE = frozenset({"election_id", "partial"})
 _KEYS_ROLL_ADD = frozenset({"election_id", "entries"})
 _KEYS_ROLL_SEAL = frozenset({"count", "digest", "election_id"})
 _KEYS_BALLOT = frozenset({"ballot", "election_id"})
@@ -116,6 +143,9 @@ _KEYS_BATCH = frozenset({"batch", "election_id"})
 
 FAILURE_COMPLAINT = "dkg_complaint"
 FAILURE_NOT_READY = "not_ready"
+FAILURE_CEREMONY_DEADLINE = "ceremony_deadline"
+FAILURE_RING_SEED_DEADLINE = "ring_seed_deadline"
+FAILURE_DECRYPTION_DEADLINE = "decryption_deadline"
 FAILURE_TALLY = "tally_failed"
 FAILURE_INTERNAL = "internal_error"
 
@@ -162,8 +192,15 @@ def _require_ceremony_running(config: ElectionConfig, meta: Mapping[str, Any], t
         raise ValidationError("the key ceremony is already complete")
 
 
-def _load_keys(state: State, election_id: bytes) -> _Keys:
-    stored = state.get(k_key(election_id))
+def _load_keys(state: State, election_id: bytes, *, pending: bool = False) -> _Keys:
+    """The election key and the verification keys.
+
+    With ``pending`` they are read from where the last ``dkg_commit`` put
+    them (they exist as soon as all commitments do); without it from where
+    the completed ceremony put them, which is what everything after the
+    ceremony uses.
+    """
+    stored = state.get(k_dkg_keys(election_id) if pending else k_key(election_id))
     if not isinstance(stored, dict):
         raise ValidationError("the election has no key yet")
     try:
@@ -237,12 +274,34 @@ def _election_create(state: State, ctx: TxContext) -> None:
 # -- the key ceremony ----------------------------------------------------------------
 
 
+def _dkg_precommit(state: State, ctx: TxContext) -> None:
+    """A trustee fixes its commitment, unseen: the hash of the commitment and a salt."""
+    payload = exact_payload(ctx.tx.payload, _KEYS_PRECOMMIT, schema.TX_DKG_PRECOMMIT)
+    election_id = election_id_of(payload)
+    config, meta = _load(state, election_id)
+    trustee = _trustee_index(config, ctx.tx.signer)
+    _require_ceremony_running(config, meta, ctx.time_ms)
+    published = schema.decode_hash(payload["commitment_hash"], "the commitment hash")
+    key = k_dkg_hash(election_id, trustee)
+    if state.has(key):
+        raise ValidationError("this trustee has already published a commitment hash")
+    state.set(key, published.hex())
+    meta["dkg_hashes"] += 1
+    state.set(k_meta(election_id), meta)
+
+
 def _dkg_commit(state: State, ctx: TxContext) -> None:
     payload = exact_payload(ctx.tx.payload, _KEYS_COMMIT, schema.TX_DKG_COMMIT)
     election_id = election_id_of(payload)
     config, meta = _load(state, election_id)
     trustee = _trustee_index(config, ctx.tx.signer)
     _require_ceremony_running(config, meta, ctx.time_ms)
+    n = len(config.trustees)
+    # Commit, then reveal: no commitment is visible before every trustee has fixed its
+    # own, or the last one could choose its polynomial to suit the others'.
+    if meta["dkg_hashes"] != n:
+        raise ValidationError("every trustee's commitment hash must be on the chain first")
+    salt = schema.decode_hash(payload["salt"], "the commitment salt")
     try:
         commitment = DkgCommitment.from_obj(payload["commitment"])
     except (CryptoError, EncodingError) as exc:
@@ -252,10 +311,37 @@ def _dkg_commit(state: State, ctx: TxContext) -> None:
     key = k_dkg_commit(election_id, trustee)
     if state.has(key):
         raise ValidationError("this trustee has already published a commitment")
-    if not verify_commitment_msg(election_id, config.threshold, len(config.trustees), commitment):
+    published = state.get(k_dkg_hash(election_id, trustee))
+    if not isinstance(published, str) or not verify_commitment_opening(
+        election_id, bytes.fromhex(published), commitment, salt
+    ):
+        raise ValidationError("the commitment does not open the hash this trustee published")
+    if not verify_commitment_msg(election_id, config.threshold, n, commitment):
         raise ValidationError("the DKG commitment does not verify")
     state.set(key, commitment.to_obj())
+    state.set(k_dkg_salt(election_id, trustee), salt.hex())
     meta["dkg_commits"] += 1
+    if meta["dkg_commits"] == n:
+        commitments = []
+        for index in range(1, n + 1):
+            stored = _load_commitment(state, election_id, index)
+            if stored is None:
+                raise ValidationError("a DKG commitment is missing")
+            commitments.append(stored)
+        # The keys follow from the commitments alone.  They are kept apart from the
+        # election's key until every trustee has proven its share against them.  If the
+        # commitments make no ceremony (a negligible accident now that nobody can aim for
+        # it), this last one is refused and the ceremony ends at its deadline.
+        election_key, verification_keys = ceremony_result(
+            config.threshold, n, commitments, election_id=election_id
+        )
+        state.set(
+            k_dkg_keys(election_id),
+            {
+                "election_key": election_key.to_hex(),
+                "verification_keys": [item.to_hex() for item in verification_keys],
+            },
+        )
     state.set(k_meta(election_id), meta)
 
 
@@ -322,26 +408,28 @@ def _dkg_ready(state: State, ctx: TxContext) -> None:
     key = k_dkg_ready(election_id, trustee)
     if state.has(key):
         raise ValidationError("this trustee has already declared its shares good")
+    # Not "I say so" but "here is my share at work": the trustee's share times a fixed
+    # public base, proven against the verification key the commitments give it.
+    proof = beacon.decode_partial(payload["proof"])
+    if proof.index != trustee:
+        raise ValidationError("a trustee may only prove its own share")
+    pending = _load_keys(state, election_id, pending=True)
+    if not beacon.verify_ready_proof(election_id, pending.verification_keys, proof):
+        raise ValidationError("the proof that the trustee holds its share does not verify")
     state.set(key, ctx.height)
+    state.set(k_dkg_proof(election_id, trustee), proof.to_obj())
     meta["dkg_ready"] += 1
     if meta["dkg_ready"] == n:
-        commitments = []
-        for index in range(1, n + 1):
-            commitment = _load_commitment(state, election_id, index)
-            if commitment is None:
-                raise ValidationError("a DKG commitment is missing")
-            commitments.append(commitment)
-        election_key, verification_keys = ceremony_result(
-            config.threshold, n, commitments, election_id=election_id
-        )
         state.set(
             k_key(election_id),
             {
-                "election_key": election_key.to_hex(),
-                "verification_keys": [item.to_hex() for item in verification_keys],
+                "election_key": pending.election_key.to_hex(),
+                "verification_keys": [item.to_hex() for item in pending.verification_keys],
             },
         )
         meta["dkg_complete"] = True
+        if meta["roll_sealed"]:
+            meta["seed_start_height"] = ctx.height
     state.set(k_meta(election_id), meta)
 
 
@@ -405,13 +493,70 @@ def _roll_seal(state: State, ctx: TxContext) -> None:
         raise ValidationError("the stored roll does not match its count")
     if roll_digest(keys) != claimed:
         raise ValidationError("the digest does not match the roll on the chain")
-    rings = assign_rings(election_id, keys, config.ring_size)
-    for index, ring in enumerate(rings):
-        state.set(k_ring(election_id, index), [member.to_hex() for member in ring])
-    state.set(k_rings(election_id), [len(ring) for ring in rings])
+    # The rings are not assigned here: whoever seals could then choose, by what is on
+    # the roll, who hides among whom.  They follow from the ring seed, which the
+    # trustees can make only now that the digest is fixed (see _ring_seed_share).
     meta["roll_sealed"] = True
     meta["roll_digest"] = claimed.hex()
-    meta["ring_count"] = len(rings)
+    if meta["dkg_complete"]:
+        meta["seed_start_height"] = ctx.height
+    state.set(k_meta(election_id), meta)
+
+
+def _ring_seed_share(state: State, ctx: TxContext) -> None:
+    """A trustee's part of the ring seed; the ``threshold``-th one assigns the rings."""
+    payload = exact_payload(ctx.tx.payload, _KEYS_SEED_SHARE, schema.TX_RING_SEED_SHARE)
+    election_id = election_id_of(payload)
+    config, meta = _load(state, election_id)
+    trustee = _trustee_index(config, ctx.tx.signer)
+    _require_setup(config, meta, ctx.time_ms)
+    if not meta["dkg_complete"] or not meta["roll_sealed"]:
+        raise ValidationError("the ring seed needs a complete key ceremony and a sealed roll")
+    if meta["ring_seed"] is not None:
+        raise ValidationError("the ring seed already exists")
+    partial = beacon.decode_partial(payload["partial"])
+    if partial.index != trustee:
+        raise ValidationError("a trustee may only publish its own part of the ring seed")
+    key = k_seed_share(election_id, trustee)
+    if state.has(key):
+        raise ValidationError("this trustee has already published its part of the ring seed")
+    digest = bytes.fromhex(meta["roll_digest"])
+    keys = _load_keys(state, election_id)
+    if not beacon.verify_ring_seed_share(election_id, digest, keys.verification_keys, partial):
+        raise ValidationError("the part of the ring seed does not verify")
+    state.set(key, partial.to_obj())
+    meta["ring_seed_shares"] += 1
+    if meta["ring_seed_shares"] == config.threshold:
+        partials = []
+        used: list[int] = []
+        for index in range(1, len(config.trustees) + 1):
+            stored = state.get(k_seed_share(election_id, index))
+            if stored is not None:
+                partials.append(beacon.decode_partial(stored))
+                used.append(index)
+        # Verified again and combined: x * base, the same point whoever took part.
+        seed, shared = beacon.ring_seed(
+            election_id, digest, config.threshold, keys.verification_keys, partials
+        )
+        roll = [point_from_hex(value) for _, value in state.iter_prefix(k_roll_prefix(election_id))]
+        if len(roll) != meta["roll_count"] or roll_digest(roll) != digest:
+            raise ValidationError("the stored roll does not match its seal")
+        rings = assign_rings(election_id, roll, config.ring_size, seed=seed)
+        for index, ring in enumerate(rings):
+            state.set(k_ring(election_id, index), [member.to_hex() for member in ring])
+        state.set(k_rings(election_id), [len(ring) for ring in rings])
+        state.set(
+            k_seed(election_id),
+            {
+                "base": beacon.ring_seed_base(election_id, digest).to_hex(),
+                "height": ctx.height,
+                "point": shared.to_hex(),
+                "seed": seed.hex(),
+                "used": used,
+            },
+        )
+        meta["ring_seed"] = seed.hex()
+        meta["ring_count"] = len(rings)
     state.set(k_meta(election_id), meta)
 
 
@@ -426,7 +571,7 @@ def _ballot_cast(state: State, ctx: TxContext) -> None:
     if not isinstance(raw, dict):
         raise ValidationError("malformed ballot")
     config, meta = _load(state, election_id)
-    # 2. status
+    # 2. status (is_ready: key ceremony complete, roll sealed, rings assigned)
     if meta["status"] != STATUS_SETUP or not is_ready(meta):
         raise ValidationError("the election is not open")
     if not config.opens_at_ms <= ctx.time_ms < config.closes_at_ms:
@@ -506,6 +651,12 @@ def _ballot_cast(state: State, ctx: TxContext) -> None:
 # -- decryption ----------------------------------------------------------------------
 
 
+def _used(records: Mapping[int, Mapping[str, Any]], position: int) -> list[int]:
+    """The sequence numbers of the batches that decide ``position``."""
+    chunk, offset = divmod(position, schema.CHUNK)
+    return list(records[chunk]["used"][offset])
+
+
 def _decrypt_share(state: State, ctx: TxContext) -> None:
     payload = exact_payload(ctx.tx.payload, _KEYS_BATCH, schema.TX_DECRYPT_SHARE)
     election_id = election_id_of(payload)
@@ -560,6 +711,8 @@ def _decrypt_share(state: State, ctx: TxContext) -> None:
         return found
 
     ranked = config.ballot_mode == MODE_ENCRYPTED_RANKING
+    records: dict[int, dict[str, Any]] = {}
+    due: list[int] = []  # positions that reach the threshold with this batch
     for chunk in chunks:
         low, high = span(chunk)
         length = chunk_length(positions, chunk)
@@ -570,39 +723,48 @@ def _decrypt_share(state: State, ctx: TxContext) -> None:
                 "opened": [None] * length,
                 "used": [[] for _ in range(length)],
             }
-        due: list[int] = []
+        records[chunk] = record
         for offset in range(low, high):
             used = record["used"][offset]
             if len(used) < threshold:
                 used.append(sequence)
                 if len(used) == threshold:
-                    due.append(offset)
-        # The first `threshold` trustees in chain order decide a position.  Positions
-        # decided by the same trustees are combined together.
-        groups: dict[tuple[int, ...], list[tuple[int, list[Point]]]] = {}
-        for offset in due:
-            position = chunk * schema.CHUNK + offset
-            who: list[int] = []
-            points: list[Point] = []
-            for number in record["used"][offset]:
-                source = batch_number(number)
-                who.append(source.trustee)
-                points.append(source.points[position - source.first_position])
-            groups.setdefault(tuple(who), []).append((offset, points))
-        for trustees, items in groups.items():
-            contributions = {
-                index: [points[place] for _, points in items] for place, index in enumerate(trustees)
-            }
-            combined = decryption.combine(threshold, contributions)
-            for (offset, _), shared in zip(items, combined):
-                record["combined"][offset] = shared.to_hex()
-                position = chunk * schema.CHUNK + offset
-                if ranked and position >= 1:
-                    ballot = _load_ballot(state, config, election_id, position - 1)
-                    assert isinstance(ballot, RankedBallot)
-                    ranking = open_ranked_ballot(config, keys.election_key, ballot, shared)
-                    record["opened"][offset] = False if ranking is None else list(ranking)
+                    due.append(chunk * schema.CHUNK + offset)
+    if due:
+        # The first `threshold` batches in chain order decide a position.  They are
+        # handed, in that order, to combine_batches together with the bases they were
+        # made for: it verifies each of them against those bases once more and only
+        # then combines, so no point is ever combined on trust.
+        numbers = sorted(
+            {number for position in due for number in _used(records, position)}
+        )
+        sources = [batch_number(number) for number in numbers]
+        window_first = min(source.first_position for source in sources)
+        window_end = max(source.first_position + len(source.points) for source in sources)
+        window = load_bases(state, election_id, window_first, window_end - window_first)
+        try:
+            shared_points = decryption.combine_batches(
+                election_id,
+                threshold,
+                keys.verification_keys,
+                window,
+                sources,
+                first_position=window_first,
+                positions=due,
+            )
+        except CryptoError as exc:
+            raise ValidationError(f"the decryption shares cannot be combined: {exc}") from exc
+        for position, shared in zip(due, shared_points):
+            chunk, offset = divmod(position, schema.CHUNK)
+            record = records[chunk]
+            record["combined"][offset] = shared.to_hex()
+            if ranked and position >= 1:
+                ballot = _load_ballot(state, config, election_id, position - 1)
+                assert isinstance(ballot, RankedBallot)
+                ranking = open_ranked_ballot(config, keys.election_key, ballot, shared)
+                record["opened"][offset] = False if ranking is None else list(ranking)
         meta["combined"] += len(due)
+    for chunk, record in records.items():
         state.set(k_dec(election_id, chunk), record)
     state.set(k_meta(election_id), meta)
 
@@ -761,12 +923,21 @@ def _step(state: State, election_id: bytes, ctx: BlockContext) -> None:
     """Move one unfinished election as far as this block's time and the state allow."""
     config, meta = _load(state, election_id)
     if meta["status"] == STATUS_SETUP:
+        limits = schema.deadline_heights(meta)
+        ceremony_at, seed_at = limits["ceremony"], limits["ring_seed"]
+        if ceremony_at is not None and ctx.height >= ceremony_at:
+            _fail(state, election_id, meta, _deadline(FAILURE_CEREMONY_DEADLINE, ceremony_at, meta), ctx.height)
+            return
+        if seed_at is not None and ctx.height >= seed_at:
+            _fail(state, election_id, meta, _deadline(FAILURE_RING_SEED_DEADLINE, seed_at, meta), ctx.height)
+            return
         if ctx.time_ms < config.opens_at_ms:
             return
         if not is_ready(meta):
             failure = {
                 "dkg_complete": bool(meta["dkg_complete"]),
                 "reason": FAILURE_NOT_READY,
+                "ring_seed": meta["ring_seed"] is not None,
                 "roll_sealed": bool(meta["roll_sealed"]),
             }
             _fail(state, election_id, meta, failure, ctx.height)
@@ -774,12 +945,38 @@ def _step(state: State, election_id: bytes, ctx: BlockContext) -> None:
         if ctx.time_ms < config.closes_at_ms:
             return
         _close(state, election_id, config, meta, ctx.height)
-    if meta["status"] == STATUS_CLOSED and meta["combined"] == meta["positions"]:
-        try:
-            _tally(state, election_id, config, meta, ctx.height)
-        except MediVoteError as exc:
-            # A combined value that is inconsistent (a total that does not decode).
-            raise _TallyFailed(str(exc)) from exc
+    if meta["status"] == STATUS_CLOSED:
+        if meta["combined"] == meta["positions"]:
+            try:
+                _tally(state, election_id, config, meta, ctx.height)
+            except MediVoteError as exc:
+                # A combined value that is inconsistent (a total that does not decode).
+                raise _TallyFailed(str(exc)) from exc
+            return
+        decryption_at = schema.deadline_heights(meta)["decryption"]
+        if decryption_at is not None and ctx.height >= decryption_at:
+            _fail(
+                state, election_id, meta, _deadline(FAILURE_DECRYPTION_DEADLINE, decryption_at, meta), ctx.height
+            )
+
+
+def _deadline(reason: str, deadline_height: int, meta: Mapping[str, Any]) -> dict[str, Any]:
+    """The failure record of a missed deadline: what was due, by when, and how far it got."""
+    failure: dict[str, Any] = {"deadline_height": deadline_height, "reason": reason}
+    if reason == FAILURE_CEREMONY_DEADLINE:
+        failure.update(
+            {
+                "dkg_commits": int(meta["dkg_commits"]),
+                "dkg_hashes": int(meta["dkg_hashes"]),
+                "dkg_ready": int(meta["dkg_ready"]),
+                "dkg_shares": int(meta["dkg_shares"]),
+            }
+        )
+    elif reason == FAILURE_RING_SEED_DEADLINE:
+        failure["ring_seed_shares"] = int(meta["ring_seed_shares"])
+    else:
+        failure.update({"combined": int(meta["combined"]), "positions": int(meta["positions"])})
+    return failure
 
 
 def end_block(state: State, ctx: BlockContext) -> None:
@@ -816,12 +1013,14 @@ def end_block(state: State, ctx: BlockContext) -> None:
 def install(app: ChainApp) -> None:
     """Register every election transaction handler and the end-of-block hook on ``app``."""
     app.register(schema.TX_ELECTION_CREATE, _election_create, signed=True)
+    app.register(schema.TX_DKG_PRECOMMIT, _dkg_precommit, signed=True)
     app.register(schema.TX_DKG_COMMIT, _dkg_commit, signed=True)
     app.register(schema.TX_DKG_SHARES, _dkg_shares, signed=True)
     app.register(schema.TX_DKG_COMPLAINT, _dkg_complaint, signed=True)
     app.register(schema.TX_DKG_READY, _dkg_ready, signed=True)
     app.register(schema.TX_ROLL_ADD, _roll_add, signed=True)
     app.register(schema.TX_ROLL_SEAL, _roll_seal, signed=True)
+    app.register(schema.TX_RING_SEED_SHARE, _ring_seed_share, signed=True)
     app.register(schema.TX_BALLOT_CAST, _ballot_cast, signed=False)
     app.register(schema.TX_DECRYPT_SHARE, _decrypt_share, signed=True)
     app.on_end_block(end_block)

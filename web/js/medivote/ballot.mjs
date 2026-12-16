@@ -40,7 +40,7 @@ import {
   checkElectionId,
 } from './election.mjs';
 import { CryptoError, EncodingError } from './errors.mjs';
-import { baseMul } from './group.mjs';
+import { baseMul, scalarToBytes } from './group.mjs';
 import { bytesEqual, isBytes } from './hash.mjs';
 import * as kem from './kem.mjs';
 import { SealedBox } from './kem.mjs';
@@ -58,6 +58,7 @@ import { SigmaProof } from './sigma.mjs';
 
 const TAG_CONTEXT = 'medivote/ballot/context';
 const TAG_DIGEST = 'medivote/ballot/ranked/digest';
+const TAG_HEDGE = 'medivote/ballot/ranked/hedge';
 const BALLOT_KEYS = ['box', 'election_id', 'ring_index', 'signature'];
 
 // -- the ranking as bytes ----------------------------------------------------------
@@ -156,12 +157,12 @@ function electionIdOf(config) {
 }
 
 function boxOk(box, nCandidates) {
-  if (!(box instanceof SealedBox) || !isUsablePoint(box.ephemeral)) return false;
+  if (!SealedBox.isSealedBox(box) || !isUsablePoint(box.ephemeral)) return false;
   const ciphertext = box.ciphertext;
   return (
     isBytes(ciphertext) &&
     ciphertext.length === ballotCiphertextBytes(nCandidates) &&
-    box.proof instanceof SigmaProof
+    SigmaProof.isSigmaProof(box.proof)
   );
 }
 
@@ -201,11 +202,11 @@ export class RankedBallot {
       !isBytes(this.electionId) ||
       this.electionId.length !== ELECTION_ID_BYTES ||
       !isRingIndex(this.ringIndex) ||
-      !(this.box instanceof SealedBox) ||
+      !SealedBox.isSealedBox(this.box) ||
       !isUsablePoint(this.box.ephemeral) ||
       !isBytes(this.box.ciphertext) ||
-      !(this.box.proof instanceof SigmaProof) ||
-      !(this.signature instanceof RingSignature)
+      !SigmaProof.isSigmaProof(this.box.proof) ||
+      !RingSignature.isRingSignature(this.signature)
     ) {
       throw new ValidationError('ranked ballot cannot be encoded');
     }
@@ -254,6 +255,18 @@ export class RankedBallot {
   }
 }
 
+/**
+ * Secret hedge material for the box of the ballot sealed under `context`: a
+ * tagged hash of the voter's secret key and the ballot's context.  It goes
+ * to `kem.seal` so that the box's ephemeral scalar does not depend on the
+ * random number generator alone.  Never publish it.  (`seal_hedge` in
+ * medivote/protocol/ballot.py.)
+ */
+export function sealHedge(secret, context) {
+  if (!isBytes(context)) throw new ValidationError('a ballot context is bytes');
+  return taggedHash(TAG_HEDGE, scalarToBytes(checkSecret(secret)), context);
+}
+
 /** The ranking as an array if this election accepts it on a ballot. */
 export function checkBallotRanking(config, ranking) {
   const validated = validateRanking(ranking, config.nCandidates);
@@ -284,10 +297,15 @@ export async function castRankedBallot(config, electionKey, rings, secret, ranki
   const members = ringMembers(rings[ringIndex], config.ringSize);
   if (members === null) throw new ValidationError("the voter's ring is not a ring this election can have");
   const image = lsag.keyImage(x, electionId);
+  const context = ballotContext(electionId, image);
+  // The ranking is sealed with randomness hedged by the voter's own key: a
+  // stuck or predictable generator must not let anyone test rankings against
+  // the box.
   const box = await kem.seal(
     electionKey,
     encodeRanking(choice, config.nCandidates),
-    ballotContext(electionId, image),
+    context,
+    sealHedge(x, context),
   );
   const signature = lsag.sign(signingDigest(electionId, ringIndex, box), members, x, electionId);
   return new RankedBallot(electionId, ringIndex, box, signature);
@@ -322,7 +340,7 @@ export function verifyRankedBallot(config, electionKey, ring, ballot) {
   const { box, signature } = ballot;
   if (!boxOk(box, config.nCandidates)) return false;
   if (
-    !(signature instanceof RingSignature) ||
+    !RingSignature.isRingSignature(signature) ||
     !isUsablePoint(signature.keyImage) ||
     !Array.isArray(signature.responses) ||
     signature.responses.length !== members.length

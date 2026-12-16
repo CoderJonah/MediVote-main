@@ -90,6 +90,21 @@ commit and each commit names the right block) but no signatures.  Every read
 re-checks the record against the checksum it had when the store verified it,
 so a block or commit changed behind an open store is reported, not returned.
 
+Read-only.  ``BlockStore(directory, genesis, read_only=True)`` is for looking
+at a store without changing it: it creates nothing (a directory that is not a
+store is refused, not initialised), writes nothing, truncates nothing and takes
+no lock, so it can inspect a store a running node has open and never keeps a
+node from starting.  It verifies exactly like a normal open.  An incomplete
+final record is left where it is and its size reported in
+``incomplete_tail_bytes`` (``recovered_bytes`` stays 0); a missing ``HIGHWATER``
+is not written (``mark_height`` is then ``None``).  Files are opened with
+``O_NOATIME`` where the system allows it (the caller owns them), so not even
+access times move.  ``append`` raises ``StorageError``.  Without the lock, a
+node may append while the store is being read: the read-only store keeps the
+view it verified on open, a record the node was in the middle of writing shows
+as an incomplete tail, and ``verify_all`` checks that this view is still the
+beginning of what is on disk.
+
 Not covered: an fsync that reports success for data the device then loses,
 and (as on any POSIX system) data an fsync failed for that still sits in the
 page cache when the store is reopened.
@@ -148,6 +163,8 @@ _TAG_HEADER = "medivote/store/header"
 _TAG_RECORD = "medivote/store/record"
 _TAG_MARK = "medivote/store/mark"
 _READ_CHUNK = 1 << 24
+_O_NOATIME: int = getattr(os, "O_NOATIME", 0)
+_READ_ONLY = "the block store was opened read-only"
 
 _OK = "ok"
 _SHORT_HEADER = "the record header is incomplete"
@@ -268,13 +285,28 @@ def _read_record(fd: int, offset: int, max_payload: int) -> tuple[str, bytes, by
     return _OK, payload, checksum
 
 
-def _open_regular(path: str, flags: int, mode: int = 0o644) -> int:
+def _open_quietly(path: str, flags: int, mode: int = 0o644) -> int:
+    """``os.open`` that does not move the file's access time, where the system lets it.
+
+    ``O_NOATIME`` is for the file's owner (and root); anyone else gets
+    ``EPERM`` and the file is then opened in the ordinary way.
+    """
+    if _O_NOATIME:
+        try:
+            return os.open(path, flags | _O_NOATIME, mode)
+        except PermissionError:
+            pass
+    return os.open(path, flags, mode)
+
+
+def _open_regular(path: str, flags: int, mode: int = 0o644, *, quiet: bool = False) -> int:
     """``os.open`` for a file inside the store: a regular file, reached without following a link.
 
     ``O_NONBLOCK`` only matters for what is refused anyway: opening a FIFO must not hang.
+    ``quiet`` (read-only stores) asks that reading does not update the access time.
     """
     try:
-        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+        fd = (_open_quietly if quiet else os.open)(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise OSError(errno.ELOOP, "is a symbolic link; the store only uses regular files", path) from exc
@@ -352,7 +384,11 @@ class _Index:
 
 
 class BlockStore:
-    """An append-only store of final blocks.  Safe to share between threads of one process."""
+    """An append-only store of final blocks.  Safe to share between threads of one process.
+
+    ``read_only=True`` opens an existing store without creating, writing,
+    truncating or locking anything (see "Read-only" in the module docstring).
+    """
 
     def __init__(
         self,
@@ -361,7 +397,10 @@ class BlockStore:
         *,
         verify: str = "full",
         segment_bytes: int = DEFAULT_SEGMENT_BYTES,
+        read_only: bool = False,
     ) -> None:
+        if not isinstance(read_only, bool):
+            raise TypeError("read_only must be a bool")
         if not isinstance(genesis, Genesis):
             raise TypeError("genesis must be a Genesis")
         if verify not in ("full", "fast"):
@@ -373,6 +412,12 @@ class BlockStore:
         self.directory = os.fspath(directory)
         self.genesis = genesis
         self.recovered_bytes = 0
+        #: True iff the store was opened with ``read_only=True``: it never writes and holds no lock.
+        self.read_only = read_only
+        #: Read-only stores: the size of an incomplete final record that was found and left alone.
+        self.incomplete_tail_bytes = 0
+        #: Read-only stores: the height in ``HIGHWATER`` when the store was opened; ``None`` without the file.
+        self.mark_height: Optional[int] = None
         self._root = os.path.abspath(self.directory)  # replaced by the resolved path once it exists
         self._segment_bytes = segment_bytes
         self._max_payload = genesis.params.max_block_bytes + BLOCK_OVERHEAD_BYTES
@@ -391,7 +436,29 @@ class BlockStore:
 
     # -- opening -------------------------------------------------------------
 
+    def _open_read_only(self, *, full: bool) -> None:
+        """Open for reading: verify like :meth:`_open`, write nothing, create nothing, lock nothing."""
+        try:
+            if not os.path.isdir(self.directory):
+                raise StorageError(f"there is no block store directory {self.directory}")
+            self._root = os.path.realpath(self.directory)
+            # The mark is read before the blocks: if a node is appending meanwhile, the blocks
+            # read afterwards are at least the ones the mark names.
+            mark = self._load_mark()
+            self._check_meta(stored=0 if mark is None else mark[0])
+            index = self._replay(recover=True, full=full, floor=0 if mark is None else mark[0])
+            self._check_mark(index, mark)
+            if index.torn is not None:
+                self.incomplete_tail_bytes = index.torn[2]  # reported, never removed
+            self.mark_height = None if mark is None else mark[0]
+            self._index = index
+        except OSError as exc:
+            raise StorageError(f"could not open block store {self.directory}: {exc}") from exc
+
     def _open(self, *, full: bool) -> None:
+        if self.read_only:
+            self._open_read_only(full=full)
+            return
         try:
             if not os.path.isdir(self.directory):
                 os.makedirs(self.directory, exist_ok=True)
@@ -428,6 +495,32 @@ class BlockStore:
     def _path(self, name: str) -> str:
         return os.path.join(self._root, name)
 
+    def _read_small(self, path: str, max_bytes: int) -> bytes:
+        """A whole small file of the store.  A read-only store does not touch its access time."""
+        if not self.read_only:
+            return read_file_bounded(path, max_bytes, regular_file=True)
+        try:
+            fd = _open_regular(path, os.O_RDONLY, quiet=True)
+            try:
+                data = _pread(fd, max_bytes + 1, 0)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise StorageError(f"could not read {path}: {exc}") from exc
+        if len(data) > max_bytes:
+            raise StorageError(f"{path} is larger than {max_bytes} bytes")
+        return data
+
+    def _names(self) -> list[str]:
+        """The names in the store directory.  A read-only store does not touch its access time."""
+        if not self.read_only:
+            return os.listdir(self._root)
+        fd = _open_quietly(self._root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            return os.listdir(fd)
+        finally:
+            os.close(fd)
+
     def _lock_is_ours(self) -> bool:
         """True iff the name ``LOCK`` still refers to the file this store holds locked."""
         if self._lock_fd is None:
@@ -448,6 +541,8 @@ class BlockStore:
         if not os.path.lexists(path):
             if self._segment_numbers():
                 raise StorageError(f"block store {self.directory} has block files but no {_META_NAME}")
+            if self.read_only and not stored:
+                raise StorageError(f"{self.directory} is not a block store: it has no {_META_NAME}")
             if stored:
                 # Not a new store: blocks were stored here and every other file is gone.
                 raise StorageError(
@@ -458,7 +553,7 @@ class BlockStore:
             write_file_atomic(path, canonical_bytes(expected))
             return
         try:
-            found = canonical_loads(read_file_bounded(path, 4096, regular_file=True))
+            found = canonical_loads(self._read_small(path, 4096))
         except EncodingError as exc:
             raise StorageError(f"{path} is damaged: {exc}") from exc
         if not isinstance(found, dict) or set(found) != set(expected):
@@ -478,7 +573,7 @@ class BlockStore:
         path = self._path(_MARK_NAME)
         if not os.path.lexists(path):
             return None
-        mark = _parse_mark(read_file_bounded(path, MARK_FILE_BYTES, regular_file=True))
+        mark = _parse_mark(self._read_small(path, MARK_FILE_BYTES))
         if mark is None:
             raise StorageError(
                 f"{path} is damaged: it holds no valid height mark.  If the block files are known "
@@ -536,7 +631,7 @@ class BlockStore:
 
     def _segment_numbers(self) -> list[int]:
         numbers = []
-        for name in os.listdir(self._root):
+        for name in self._names():
             match = _SEGMENT_RE.fullmatch(name)
             if match:
                 numbers.append(int(match.group(1)))
@@ -567,7 +662,7 @@ class BlockStore:
             path = self._segment_path(number)
             name = os.path.basename(path)
             try:
-                fd = _open_regular(path, os.O_RDONLY)
+                fd = _open_regular(path, os.O_RDONLY, quiet=self.read_only)
             except OSError as exc:
                 raise StorageError(f"could not read {path}: {exc}") from exc
             try:
@@ -686,6 +781,8 @@ class BlockStore:
         """
         with self._lock:
             self._require_open()
+            if self.read_only:
+                raise StorageError(f"{_READ_ONLY}: nothing can be appended")
             if self._failed is not None:
                 raise StorageError(f"an earlier write failed ({self._failed}); reopen the store")
             self._check_next(self._index, block, commit, full=True)
@@ -746,7 +843,7 @@ class BlockStore:
             segment, offset, length, expected = self._index.locations[height - 1]
             path = self._segment_path(segment)
             try:
-                fd = _open_regular(path, os.O_RDONLY)
+                fd = _open_regular(path, os.O_RDONLY, quiet=self.read_only)
                 try:
                     status, payload, checksum = _read_record(fd, offset, self._max_payload)
                 finally:
@@ -822,6 +919,9 @@ class BlockStore:
         """
         with self._lock:
             self._require_open()
+            if self.read_only:
+                self._verify_all_read_only()
+                return
             try:
                 fresh = self._replay(recover=False, full=True)
                 mark = self._load_mark()
@@ -831,6 +931,33 @@ class BlockStore:
                 raise StorageError("the block files changed since the store was opened")
             if mark != (self._index.height, self._index.tip_hash):
                 raise StorageError(f"{_MARK_NAME} does not match the blocks this store has stored")
+
+    def _verify_all_read_only(self) -> None:
+        """``verify_all`` for a read-only store, which may be read while a node appends to it.
+
+        An incomplete final record is tolerated exactly as it was on open (it
+        was not removed), and blocks appended since the store was opened are
+        verified too but do not become part of this store's view: what this
+        store handed out must still be on disk, unchanged, as the beginning
+        of the chain that is there now.
+        """
+        known = self._index
+        try:
+            mark = self._load_mark()  # before the blocks, as on open
+            fresh = self._replay(recover=True, full=True, floor=0 if mark is None else mark[0])
+        except OSError as exc:
+            raise StorageError(f"could not read block store {self.directory}: {exc}") from exc
+        if fresh.locations[: known.height] != known.locations or fresh.height < known.height:
+            raise StorageError("the block files changed since the store was opened")
+        if fresh.height == known.height and fresh.tip_hash != known.tip_hash:
+            raise StorageError("the block files changed since the store was opened")
+        if mark is None:
+            if self.mark_height is not None:
+                raise StorageError(f"{_MARK_NAME} disappeared since the store was opened")
+            return
+        if mark[0] < (self.mark_height or 0):
+            raise StorageError(f"{_MARK_NAME} went backwards since the store was opened")
+        self._check_mark(fresh, mark)
 
     # -- closing -------------------------------------------------------------
 

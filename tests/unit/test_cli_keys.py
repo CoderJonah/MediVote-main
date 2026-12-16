@@ -296,22 +296,31 @@ def test_passwd_keeps_a_key_of_a_kind_it_does_not_know_and_fills_in_a_missing_la
     no_secret_in(out + err, seed, b"some future secret")
 
 
-def test_passwd_replaces_a_symbolic_link_instead_of_writing_through_it(capsys, tmp_path):
+def test_passwd_refuses_a_symbolic_link_and_never_writes_through_it(capsys, tmp_path):
+    """Round 4 review: this used to succeed by replacing the link with a new key file, which left
+    the real key file under its old password while the output said "password changed".  It still
+    never writes through the link; now it changes nothing and says why."""
     real, _ = new_key(capsys, tmp_path, name="real.json")
     before = real.read_bytes()
     link = tmp_path / "link.json"
     link.symlink_to(real)
-    assert change(capsys, tmp_path, link)[0] == 0
-    assert real.read_bytes() == before and not link.is_symlink() and secret_in_keyfile(link, OTHER_PASSWORD)
+    code, out, err = change(capsys, tmp_path, link)
+    assert code == 1 and out == "" and "symbolic link" in err
+    assert real.read_bytes() == before and link.is_symlink() and secret_in_keyfile(real, PASSWORD)
 
 
 def test_show_verify_does_not_claim_more_than_it_checked_for_an_unknown_kind(capsys, tmp_path):
     path = tmp_path / "future.json"
     keystore.save_keyfile(path, keystore.encrypt_key(b"a future secret!", PASSWORD, kind="future-kind", public="label", scrypt_n=2**10))
-    out = ok(capsys, "keys", "show", path, "--verify", "--password-file", password_file(tmp_path))
+    # Round 4 review: the output is as before, but the exit status is now 1.  --verify asked for a
+    # check that could not be made, and a script that goes by the exit status must not take the
+    # unchecked label for a verified one.
+    code, out, err = run(capsys, "keys", "show", path, "--verify", "--password-file", password_file(tmp_path))
+    assert code == 1 and "was not verified" in err and err.count("\n") == 1
     assert field(out, "verified").startswith("partly") and field(out, "public key") == "label"
-    obj = ok_json(capsys, "keys", "show", path, "--verify", "--password-file", password_file(tmp_path))
-    assert obj["decrypted"] is True and obj["verified"] is False
+    code, out, err = run(capsys, "keys", "show", path, "--verify", "--password-file", password_file(tmp_path), "--json")
+    obj = json.loads(out)
+    assert code == 1 and obj["decrypted"] is True and obj["verified"] is False
     no_secret_in(out + json.dumps(obj), b"a future secret!")
     obj = ok_json(capsys, "keys", "show", tmp_path / "future.json")
     assert obj["decrypted"] is False and obj["verified"] is False

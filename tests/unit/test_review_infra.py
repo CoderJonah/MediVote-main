@@ -1779,12 +1779,6 @@ def test_what_the_driver_would_get_from_telling_the_guard_about_its_blocks(tmp_p
             store.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="chain/driver.py does not call SignGuard.note_chain_height (nor wal.reconcile_sign_guard): "
-    "a validator whose guard directory is lost while its blocks survive starts afresh and signs "
-    "the height it may already have signed at",
-)
 def test_the_driver_treats_a_lost_guard_directory_as_dangerous(tmp_path):
     bench, restart = solo_chain(tmp_path)
     try:

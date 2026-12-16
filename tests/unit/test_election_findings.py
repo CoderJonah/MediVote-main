@@ -252,17 +252,19 @@ def test_the_hook_survives_a_record_it_cannot_read(pairwise):
 
 
 def ceremony_world(label):
-    """Commitments and shares of all three trustees; trustees 1 and 2 are ready."""
-    world = World(label=label).create()
-    world.make_sessions()
+    """Hashes, commitments and shares of all three trustees; trustees 1 and 2 are ready."""
+    world = World(label=label).create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     world.block([world.tx_shares(i) for i in (1, 2, 3)])
+    world.receive_all()
     world.block([world.tx_ready(1), world.tx_ready(2)])
     return world
 
 
 def test_ceremony_result_is_called_with_the_election_id(monkeypatch):
-    world = ceremony_world("findings-ceremony")
+    """The keys are computed once, when the last commitment arrives, and with the election id."""
+    world = World(label="findings-ceremony").create().precommit()
+    world.block([world.tx_commit(1), world.tx_commit(2)])
     seen = []
     real = handlers.ceremony_result
 
@@ -271,34 +273,48 @@ def test_ceremony_result_is_called_with_the_election_id(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(handlers, "ceremony_result", spy)
-    world.block([world.tx_ready(3)])
-    assert seen, "the ceremony was completed without ceremony_result"
+    assert not world.state.has(schema.k_dkg_keys(world.eid))
+    world.block([world.tx_commit(3)])
+    assert seen, "the keys were fixed without ceremony_result"
     for args, kwargs in seen:
         assert kwargs.get("election_id") == world.eid
         assert args[:2] == (world.config.threshold, len(world.config.trustees))
+    key, verification = real(2, 3, [s.commitment for s in world.sessions], election_id=world.eid)
+    assert world.state.get(schema.k_dkg_keys(world.eid)) == {
+        "election_key": key.to_hex(),
+        "verification_keys": [item.to_hex() for item in verification],
+    }
+    # the election has no key before every trustee has proven its share against them
+    assert queries.get_election_key(world.state, world.eid) is None
+    world.block([world.tx_shares(i) for i in (1, 2, 3)])
+    world.receive_all()
+    world.block([world.tx_ready(i) for i in (1, 2, 3)])
     assert queries.get_dkg_transcript(world.state, world.eid).complete
+    assert queries.get_election_key(world.state, world.eid) == key
+    assert queries.get_verification_keys(world.state, world.eid) == verification
 
 
 def test_the_ceremony_does_not_complete_on_a_commitment_proved_for_another_election():
     """What passing the election id buys: the proofs of knowledge are checked again at the end.
 
     The state is one the handlers would never write (``dkg_commit`` refuses
-    such a commitment), so this shows the second line of defence alone.
+    such a commitment), so this shows the second line of defence alone.  The
+    keys are fixed by the last ``dkg_commit``, so that is where it stands.
     """
-    world = ceremony_world("findings-rogue")
+    world = World(label="findings-rogue").create().precommit()
+    world.block([world.tx_commit(1), world.tx_commit(2)])
     keys = [trustee.transport_key for trustee in world.config.trustees]
     elsewhere = TrusteeSession(bytes(32), 2, keys, 1, world.transport_secrets[0])
     state = copy_of(world)
     state.set(schema.k_dkg_commit(world.eid, 1), elsewhere.commitment.to_obj())
     app = app_on(world, state)
     with pytest.raises(ValidationError):
-        app.check_tx(world.tx_ready(3))
-    accepted(world, world.tx_ready(3))  # the untouched state completes
+        app.check_tx(world.tx_commit(3))
+    accepted(world, world.tx_commit(3))  # the untouched state gets its keys
 
 
 def test_dkg_shares_are_verified_by_the_handler(monkeypatch):
-    world = World(label="findings-shares").create()
-    world.make_sessions()
+    world = World(label="findings-shares").create().precommit()
     world.block([world.tx_commit(i) for i in (1, 2, 3)])
     good = world.sessions[0].shares()
     seen = []
@@ -324,8 +340,7 @@ def test_dkg_shares_are_verified_by_the_handler(monkeypatch):
 
 
 def test_a_commitment_index_is_the_signer_of_the_transaction():
-    world = World(label="findings-index").create()
-    world.make_sessions()
+    world = World(label="findings-index").create().precommit()
     for signer in (1, 2, 3):
         for index in (1, 2, 3):
             tx = world.tx_commit(index, signer=world.trustee_keys[signer - 1])
@@ -336,7 +351,8 @@ def test_a_commitment_index_is_the_signer_of_the_transaction():
     # a valid commitment of trustee 2 cannot be registered by trustee 1 under either name
     theirs = world.sessions[1].commitment
     renamed = dataclasses.replace(theirs, index=1)
-    rejected(world, world.tx_commit(1, commitment=renamed), "does not verify")
+    rejected(world, world.tx_commit(1, commitment=renamed), "does not open the hash")
+    rejected(world, world.tx_commit(1, commitment=renamed, salt=world.sessions[1].commit_salt), "does not open the hash")
     world.block([world.tx_commit(1)])
     assert [c.index for c in queries.get_dkg_transcript(world.state, world.eid).commitments] == [1]
     # shares and complaints are tied to the signer the same way

@@ -50,12 +50,23 @@ Frames
 nonce is four zero bytes and the 64-bit frame counter of that direction, the
 length prefix is the associated data.  Counters are implicit, so a replayed,
 dropped or reordered frame fails authentication.  After any failure the
-channel is dead: every later call raises ``ChannelError``.
+channel is dead: every later call raises ``ChannelError``, a ``recv`` that was
+waiting hands out nothing, and the transport is aborted (not closed politely:
+a peer that has stopped reading must not keep the socket and the unsent
+frames alive).
 
 Not provided: hiding of message lengths and timing, and protection against an
 *authenticated* peer that simply stops talking (the handshake has a time limit
 of its own; after it the caller sets time limits on ``recv``, as ``p2p`` does).
 A ``recv`` that is cancelled in the middle of a frame kills the channel.
+There is no end-of-stream message: a connection cut between two frames looks
+like a peer that hung up.  The dialling side has its channel as soon as the
+other side has proved itself, which is before the other side has accepted
+*it*: a refusal shows as a channel that fails at its first ``recv``.  The
+side that was dialled proves itself to whoever dials, before the dialler has
+proved anything (its identity is not hidden from someone who connects).  The
+magic and version bytes of the hello are not part of the transcript: harmless
+while there is one version, to be added before there is a second.
 """
 
 from __future__ import annotations
@@ -88,6 +99,7 @@ MIN_FRAME_LIMIT = AUTH_BYTES
 MAX_FRAME_LIMIT = 256 * 1024 * 1024
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024
 DEFAULT_HANDSHAKE_TIMEOUT_S = 5.0
+CLOSE_TIMEOUT_S = 1.0  # how long ``Channel.close`` lets the transport deliver what is still buffered
 
 SIG_TAG_HANDSHAKE = "node/channel/handshake"
 INITIATOR = "initiator"
@@ -162,6 +174,23 @@ def memory_stream_pair() -> tuple[
     """
     reader_a, reader_b = asyncio.StreamReader(), asyncio.StreamReader()
     return (reader_a, _MemoryWriter(reader_b)), (reader_b, _MemoryWriter(reader_a))
+
+
+def _abort_stream(writer: ByteWriter) -> None:
+    """Give the stream up *now*: nothing more is sent and its socket is released.
+
+    ``StreamWriter.close()`` alone is not that.  It first waits for buffered output to be
+    taken, so a peer that has stopped reading would keep the connection, its file descriptor
+    and the unsent frames alive on this node for as long as it liked.
+    """
+    try:
+        transport = getattr(writer, "transport", None)
+        if transport is not None and callable(getattr(transport, "abort", None)):
+            transport.abort()
+        else:
+            writer.close()
+    except Exception:  # noqa: BLE001 - the transport may already be broken
+        pass
 
 
 def _frame_nonce(counter: int) -> bytes:
@@ -248,10 +277,7 @@ class Channel:
     def _fail(self, reason: str) -> ChannelError:
         if self._dead is None:
             self._dead = reason
-            try:
-                self._writer.close()
-            except Exception:  # noqa: BLE001 - closing a broken transport must not hide the reason
-                pass
+            _abort_stream(self._writer)  # a failed channel has nothing left to say
         return ChannelError(reason)
 
     async def send(self, data: bytes) -> None:
@@ -291,6 +317,10 @@ class Channel:
                 raise
         except (asyncio.IncompleteReadError, OSError) as exc:
             raise self._fail(f"the connection was lost: {type(exc).__name__}") from exc
+        if self._dead is not None:
+            # Closed (or failed in ``send``) while this call was waiting.  Close is final: a
+            # frame that still arrived is not opened and not handed out.
+            raise ChannelError(f"the channel is closed ({self._dead})")
         if self._recv_counter >= MAX_COUNTER:
             raise self._fail("the receive counter is exhausted")
         try:
@@ -301,23 +331,31 @@ class Channel:
         return data
 
     def abort(self) -> None:
-        """Close the transport now, without waiting.  Safe to call more than once."""
+        """Close the transport now, without waiting.  Safe to call more than once.
+
+        Output the peer has not taken yet is thrown away and the socket is released at once.
+        """
         if self._dead is None:
             self._dead = "closed"
-        try:
-            self._writer.close()
-        except Exception:  # noqa: BLE001 - the transport may already be broken
-            pass
+        _abort_stream(self._writer)
 
     async def close(self) -> None:
-        """Close the transport.  Safe to call more than once."""
+        """Close the transport.  Safe to call more than once.
+
+        What is still buffered gets ``CLOSE_TIMEOUT_S`` to be delivered; a peer that does not
+        take it in that time is cut off, so this call never waits for a peer for longer.
+        """
         if self._dead is None:
             self._dead = "closed"
         try:
             self._writer.close()
-            await self._writer.wait_closed()
-        except Exception:  # noqa: BLE001 - the transport may already be broken
+            await asyncio.wait_for(self._writer.wait_closed(), CLOSE_TIMEOUT_S)
+        except asyncio.CancelledError:
+            _abort_stream(self._writer)
+            raise
+        except Exception:  # noqa: BLE001 - too slow, or the transport is already broken
             pass
+        _abort_stream(self._writer)
 
 
 async def _handshake(
@@ -452,10 +490,7 @@ async def open_channel(
             timeout_s,
         )
     except BaseException as exc:
-        try:
-            writer.close()
-        except Exception:  # noqa: BLE001
-            pass
+        _abort_stream(writer)
         if isinstance(exc, asyncio.TimeoutError):
             raise HandshakeError("the handshake took too long") from None
         raise

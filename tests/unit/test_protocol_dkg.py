@@ -158,7 +158,7 @@ def test_honest_ceremony_agrees_on_one_key(ceremony):
     assert isinstance(verification_keys, tuple) and len(verification_keys) == c.n
     assert list(verification_keys) == [threshold.verification_key(c.commitments, j) for j in c.indices]
     # every trustee derives the same result from the same public messages
-    assert ceremony_result(c.t, c.n, c.commitments) == c.result
+    assert ceremony_result(c.t, c.n, c.commitments, election_id=c.eid) == c.result
     assert ceremony_result(c.t, c.n, tuple(c.commitments[::-1]), election_id=c.eid) == c.result
 
 
@@ -381,8 +381,14 @@ def test_rogue_key_attempt_fails(c23, with_proof_for_target):
         with pytest.raises(ValidationError):
             session.final_share()
     # Why all of that matters: summed without checking the proofs, the "joint" key is the
-    # attacker's own.  ceremony_result cannot check proofs without the election id.
-    assert ceremony_result(c.t, c.n, commitments)[0] == target
+    # attacker's own.
+    assert threshold.joint_public_key(commitments) == target
+    # ceremony_result has no way to leave the proofs out: the election id is required,
+    # and "no election id" is an error, never "skip the check".
+    with pytest.raises(TypeError):
+        ceremony_result(c.t, c.n, commitments)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError, match="election id"):
+        ceremony_result(c.t, c.n, commitments, election_id=None)  # type: ignore[arg-type]
 
 
 def test_a_copied_commitment_cannot_be_republished_under_another_index(c23):
@@ -432,8 +438,6 @@ def test_ceremony_result_refuses_malformed_and_degenerate_commitments(c23):
     flat = replace(good[2], coefficients=(good[2].coefficients[0], -(good[0].coefficients[1] + good[1].coefficients[1])))
     for bad in (with_identity, with_a_list, with_junk, cancelling, flat):
         with pytest.raises(ValidationError):
-            ceremony_result(2, 3, good[:2] + [bad])
-        with pytest.raises(ValidationError):
             ceremony_result(2, 3, good[:2] + [bad], election_id=c23.eid)
 
 
@@ -451,9 +455,10 @@ def test_ceremony_result_refuses_a_verification_key_that_is_the_identity():
     assert threshold.joint_public_key(commitments) == G * ((a + c_) % N)
     with pytest.raises(CryptoError):
         threshold.verification_key(commitments, 1)
-    for eid in (None, EID):
-        with pytest.raises(ValidationError, match="verification key is the identity"):
-            ceremony_result(2, 2, commitments, election_id=eid)
+    with pytest.raises(ValidationError, match="verification key is the identity"):
+        ceremony_result(2, 2, commitments, election_id=EID)
+    with pytest.raises(ValidationError, match="election id"):
+        ceremony_result(2, 2, commitments, election_id=None)
 
 
 def test_ceremony_result_refuses_bad_parameters_before_checking_any_proof(c23, monkeypatch):
@@ -461,14 +466,14 @@ def test_ceremony_result_refuses_bad_parameters_before_checking_any_proof(c23, m
         raise AssertionError("a proof was checked")
 
     monkeypatch.setattr(dkg, "verify_commitment_msg", boom)
-    for eid in (b"", bytes(129), "election", 7):
+    for eid in (b"", bytes(129), "election", 7, None):
         with pytest.raises(ValidationError, match="election id"):
             ceremony_result(2, 3, c23.commitments, election_id=eid)
     for t, n in [(0, 3), (True, 3), (4, 3), (2, 256), (2, "3"), (2, None)]:
         with pytest.raises(ValidationError, match="1 <= threshold <= n"):
             ceremony_result(t, n, c23.commitments, election_id=c23.eid)
-        with pytest.raises(ValidationError, match="1 <= threshold <= n"):
-            ceremony_result(t, n, c23.commitments)
+    with pytest.raises(TypeError):
+        ceremony_result(2, 3, c23.commitments)
     with pytest.raises(AssertionError):
         ceremony_result(2, 3, c23.commitments, election_id=c23.eid)
 

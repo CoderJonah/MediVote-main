@@ -27,3 +27,9 @@ addopts = "-q --strict-markers -p no:cacheprovider"
 markers = [
     "slow: long-running tests (large rings, many voters); deselect with -m 'not slow'",
 ]
+
+[tool.mypy]
+# The bare command `python3 -m mypy` checks the package, exactly like
+# `python3 -m mypy medivote --ignore-missing-imports`.
+files = ["medivote"]
+ignore_missing_imports = true

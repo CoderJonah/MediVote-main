@@ -87,6 +87,31 @@ Executing a block is the expensive part of running a node (ballot proofs), so
 the state a block leads to is remembered until the next block is applied:
 building, validating and then applying the same block executes it once.
 
+**Work.**  Size does not bound that expense: a ballot with a large ring is a
+few kilobytes and takes about half a second to check, and a block full of
+them would take longer than the consensus timeouts, so that no validator
+could vote for it in time.  Every transaction type therefore has a *cost*
+(``register(..., cost=...)``: a positive integer, or a function of the
+transaction that returns one; 1 if nothing is said), and the rule, exactly,
+is: *a block is invalid if the costs of its transactions add up to more than
+``params.block_cost_limit``* (the genesis document's ``max_block_cost``, or
+``max_txs_per_block`` where it sets none).
+
+* A unit is meant as about a millisecond of checking on one core: what one
+  signature check and a small change to the state take.  The cost is what a
+  transaction *may* cost to check, valid or not, and is known before any of
+  it is checked: a cost function must not verify anything itself, must be
+  deterministic, and must give the same number on every node (it is part of
+  the rules of the chain, like the handlers).
+* The limit is checked before a single transaction of a block is executed
+  (``validate_block``, ``validate_proposal``, ``apply_block``), so a block
+  over the limit costs a validator next to nothing to refuse.
+  ``build_block`` passes over a candidate that no longer fits, as it does
+  for bytes, and ``check_tx`` refuses a transaction that costs more than a
+  whole block may, which could never be included.
+* A cost function that raises, or returns anything but an integer of at
+  least 1, makes the transaction invalid (and is logged: it is a bug).
+
 **What ``header.proposer`` is.**  It names the validator that *built* the
 block: the proposer of the round in which the block was first proposed.  It
 is not always the proposer of the round the block is decided in, because a
@@ -129,7 +154,7 @@ from ..codec import MAX_SAFE_INT
 from ..errors import ChainError, MediVoteError, ValidationError
 from .block import Block, check_block, make_block
 from .commit import HASH_BYTES, Commit
-from .genesis import Genesis
+from .genesis import MAX_BLOCK_COST_LIMIT, Genesis
 from .state import ReadOnlyState, State
 from .tx import Tx, is_tx_type
 
@@ -168,6 +193,9 @@ class BlockContext:
 
 TxHandler = Callable[[State, TxContext], None]
 EndBlockHook = Callable[[State, BlockContext], None]
+TxCost = Union[int, Callable[[Tx], int]]
+
+DEFAULT_TX_COST = 1
 
 
 def _is_int(value: object, low: int, high: int) -> bool:
@@ -206,6 +234,7 @@ class ChainApp:
         self._recent_blocks: dict[int, tuple[bytes, ...]] = {}  # height -> the content ids of that block
         self._genesis = genesis
         self._handlers: dict[str, tuple[TxHandler, bool]] = {}
+        self._costs: dict[str, TxCost] = {}  # tx type -> what one costs, where it is not 1
         self._hooks: list[EndBlockHook] = []
         # block hash -> (encoding, version of the committed state, state after, its version)
         self._executed: dict[bytes, tuple[bytes, int, State, int]] = {}
@@ -311,12 +340,17 @@ class ChainApp:
 
     # -- configuration -----------------------------------------------------------
 
-    def register(self, tx_type: str, handler: TxHandler, *, signed: bool) -> None:
+    def register(self, tx_type: str, handler: TxHandler, *, signed: bool, cost: TxCost = DEFAULT_TX_COST) -> None:
         """Register the handler of one transaction type.
 
         ``signed=True``: the transaction must carry a valid signature.
-        ``signed=False``: it must carry none.  Every node of a chain must
-        register the same handlers before it executes anything.
+        ``signed=False``: it must carry none.  ``cost`` is what one such
+        transaction counts towards the work limit of its block (module
+        docstring, "Work"): an integer of at least 1, or a function that is
+        given the transaction and returns one (for a type whose work depends
+        on its content, as a ballot's does on the size of its ring).  Every
+        node of a chain must register the same handlers with the same costs
+        before it executes anything.
         """
         if not is_tx_type(tx_type):
             raise ValidationError("invalid transaction type")
@@ -324,9 +358,15 @@ class ChainApp:
             raise ValidationError("a transaction handler must be callable")
         if not isinstance(signed, bool):
             raise ValidationError("signed must be True or False")
+        if not callable(cost) and not _is_int(cost, 1, MAX_BLOCK_COST_LIMIT):
+            raise ValidationError(
+                f"cost must be an integer between 1 and {MAX_BLOCK_COST_LIMIT}, or a function of the transaction"
+            )
         if tx_type in self._handlers:
             raise ValidationError(f"transaction type {tx_type!r} already has a handler")
         self._handlers[tx_type] = (handler, signed)
+        if callable(cost) or cost != DEFAULT_TX_COST:
+            self._costs[tx_type] = cost
         self._executed.clear()
 
     def on_end_block(self, hook: EndBlockHook) -> None:
@@ -370,6 +410,40 @@ class ChainApp:
     @property
     def tx_types(self) -> tuple[str, ...]:
         return tuple(sorted(self._handlers))
+
+    # -- work --------------------------------------------------------------------------
+
+    @property
+    def max_block_cost(self) -> int:
+        """The most the transactions of one block may cost together (``params.block_cost_limit``)."""
+        return self._genesis.params.block_cost_limit
+
+    def tx_cost(self, tx: Tx) -> int:
+        """What ``tx`` counts towards the work limit of a block: the cost its type was registered with.
+
+        Nothing about the transaction is verified.  Raises ``ValidationError``
+        for a type without a handler and for a cost function that fails or
+        returns something that is not an integer of at least 1.
+        """
+        if not isinstance(tx, Tx):
+            raise ValidationError("not a transaction")
+        if tx.type not in self._handlers:
+            raise ValidationError(f"unknown transaction type {tx.type!r}")
+        cost = self._costs.get(tx.type, DEFAULT_TX_COST)
+        if callable(cost):
+            try:
+                cost = cost(tx)
+            except Exception as exc:  # a bug in a cost function must not take the node down
+                _LOG.warning("the cost function for %r transactions failed", tx.type, exc_info=True)
+                raise ValidationError(f"transaction cost could not be worked out ({type(exc).__name__})") from exc
+            if not _is_int(cost, 1, MAX_SAFE_INT):
+                _LOG.warning("the cost function for %r transactions returned %r", tx.type, cost)
+                raise ValidationError("transaction cost could not be worked out (not a positive integer)")
+        return cost
+
+    def block_cost(self, txs: Iterable[Tx]) -> int:
+        """The sum of ``tx_cost`` over ``txs``.  Raises ``ValidationError`` like ``tx_cost``."""
+        return sum(self.tx_cost(tx) for tx in txs)
 
     # -- transactions ----------------------------------------------------------------
 
@@ -434,6 +508,11 @@ class ChainApp:
         when = self._last_time_ms + 1 if time_ms is None else time_ms
         if not _is_int(when, 0, MAX_SAFE_INT):
             raise ValidationError("time_ms must be a non-negative integer")
+        cost = self.tx_cost(checked)  # before the handler: this is the cheap check
+        if cost > self.max_block_cost:
+            raise ValidationError(
+                f"transaction costs {cost}, more than a whole block may ({self.max_block_cost})"
+            )
         self._run(handler, self._state.fork(), TxContext(self._genesis, self._height + 1, when, checked, 0))
         earlier = self._recent.get(checked.content_id)
         if earlier is not None:
@@ -484,6 +563,18 @@ class ChainApp:
                 raise ChainError(
                     f"transaction {position} is invalid: it has the same content as transaction {first}"
                 )
+        # The work limit, before any work: a block over it must be cheap to refuse.
+        work, limit = 0, self.max_block_cost
+        for position, tx in enumerate(block.txs):
+            try:
+                work += self.tx_cost(tx)
+            except ValidationError as exc:
+                raise ChainError(f"transaction {position} is invalid: {exc}") from exc
+            if work > limit:
+                raise ChainError(
+                    f"block costs more than max_block_cost allows ({limit}): "
+                    f"its first {position + 1} transactions cost {work}"
+                )
         state = self._state.fork()
         for position, tx in enumerate(block.txs):
             try:
@@ -519,9 +610,20 @@ class ChainApp:
         block of the replay window) is left out and appended to ``rejected``
         (if a list is given) so that the caller can drop it from its mempool.
         A candidate that is valid but does not fit (``max_block_bytes``,
-        ``max_txs_per_block``), or whose content (``content_id``) is in the
+        ``max_txs_per_block``, or the work limit ``max_block_cost`` with what
+        was chosen before it), or whose content (``content_id``) is in the
         list twice, is left out without being reported: it may go into a
-        later block.
+        later block.  Whether it fits is asked before its handler runs, so
+        the candidates that are left out cost next to nothing.  A candidate
+        that costs more than a whole block may is reported as rejected.
+
+        Building is bounded like validating: a candidate whose handler
+        refuses it has cost its work all the same, and once the refused ones
+        have cost a block's worth together no further candidate is tried
+        (the block is built from what was chosen; the rest wait).  So a
+        proposer whose mempool is full of transactions that went stale
+        spends at most about twice the limit, reports the stale ones it
+        tried, and gets through the rest block by block.
 
         Raises ``ChainError`` if no valid block can be built from the
         arguments (wrong height, a time that is not after the last block, a
@@ -546,14 +648,19 @@ class ChainApp:
 
         # Everything but the transactions has the same size whatever they are.
         room = params.max_block_bytes - len(assemble((), bytes(HASH_BYTES)).encode())
+        work_left = limit = self.max_block_cost
+        wasted = 0  # what the candidates cost whose handlers ran and refused them
         state = self._state.fork()
         chosen: list[Tx] = []
         seen: set[bytes] = set()
         for candidate in candidates:
-            if len(chosen) >= params.max_txs_per_block:
+            if len(chosen) >= params.max_txs_per_block or work_left < DEFAULT_TX_COST or wasted >= limit:
                 break
             try:
                 tx, handler = self._envelope(candidate)
+                work = self.tx_cost(tx)
+                if work > limit:
+                    raise ValidationError("transaction costs more than a whole block may")
             except ValidationError:
                 if rejected is not None and isinstance(candidate, Tx):
                     rejected.append(candidate)
@@ -564,18 +671,20 @@ class ChainApp:
                 if rejected is not None:
                     rejected.append(tx)
                 continue
-            cost = len(tx.encode()) + (1 if chosen else 0)  # and the comma before it
-            if cost > room:
+            size = len(tx.encode()) + (1 if chosen else 0)  # and the comma before it
+            if size > room or work > work_left:
                 continue
             try:
                 self._run(handler, state, TxContext(genesis, height, time_ms, tx, len(chosen)))
             except ValidationError:
+                wasted += work
                 if rejected is not None:
                     rejected.append(tx)
                 continue
             chosen.append(tx)
             seen.add(tx.content_id)
-            room -= cost
+            room -= size
+            work_left -= work
         self._run_hooks(state, BlockContext(genesis, height, time_ms, proposer))
         block = assemble(chosen, state.root())
         # Never hand out a block this node would refuse to vote for.

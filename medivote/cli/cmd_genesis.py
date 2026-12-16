@@ -33,6 +33,7 @@ from .common import (
     load_genesis,
     parse_public_key,
     safe_text,
+    write_new_file,
 )
 
 
@@ -114,7 +115,9 @@ def _init(args: argparse.Namespace) -> int:
         )
     except MediVoteError as exc:
         raise UsageError(f"not a valid genesis document: {exc}") from exc
-    genesis.save(path)
+    # Not ``genesis.save``: that replaces whatever is at the path, and between the check above
+    # and this line another process may have put a file (or a symbolic link) there.
+    write_new_file(path, genesis.encode())
     if Genesis.load(path).hash() != genesis.hash():  # pragma: no cover - the file system lied
         raise CliError(f"{path!r} does not read back as the genesis document that was written")
     obj = _describe(genesis)
