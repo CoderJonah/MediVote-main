@@ -9,6 +9,7 @@ import random
 import stat
 
 import pytest
+from pathlib import Path
 
 from medivote.chain.commit import PRECOMMIT, PREVOTE, SIG_TAG_VOTE, vote_sign_bytes
 from medivote.chain.consensus import wal as wal_module
@@ -635,6 +636,14 @@ class Disk:
         return records_on_disk(self.wal_path)
 
 
+def forget_guard(path):
+    """Make the guard at ``path`` one that never signed: another disk state for the test to
+    start from.  (Review: the record alone no longer suffices.  A guard whose record is gone
+    while its lock file says it has signed refuses to load, so the lock file goes too.)"""
+    path.unlink()
+    Path(str(path) + ".lock").unlink()
+
+
 def lock_state(core):
     return (core.round, core.step, core.locked_round, core.locked_value, core.valid_round, core.valid_value)
 
@@ -904,7 +913,7 @@ def test_a_lock_that_was_logged_without_its_precommit_is_completed_on_restart(tm
     lines = disk.wal_path.read_bytes().split(b"\n")[:-1]
     assert isinstance(disk.records()[-1], VoteSigned) and isinstance(disk.records()[-2], PolkaSeen)
     disk.wal_path.write_bytes(b"".join(entry + b"\n" for entry in lines[:-1]))
-    disk.guard_path.unlink()
+    forget_guard(disk.guard_path)
     guard = SignGuard(disk.guard_path)
     prevote = bench.prevote(1, 0, V1)
     assert guard.authorize(HEIGHT, 0, PREVOTE, sign_digest(SIG_TAG_VOTE, vote_sign_bytes(CHAIN, HEIGHT, 0, PREVOTE, vid(V1))))
@@ -1306,7 +1315,11 @@ def test_a_lost_log_with_a_guard_is_the_restart_without_a_log(tmp_path):
     disk.wal_path.unlink()
     with_log = disk.boot()
     assert (with_log.round, with_log.locked_round, with_log.locked_value) == (-1, 0, None)
-    without = bench.core(1, sign_guard=SignGuard(disk.guard_path))
+    # (Review: the comparison validator gets its own copy of the guard file.  Two guards on
+    # one file now act as one guard, so a second core could not sign what the first just did.)
+    twin = tmp_path / "guard-of-the-twin.json"
+    twin.write_bytes(Path(disk.guard_path).read_bytes())
+    without = bench.core(1, sign_guard=SignGuard(twin))
     assert with_log.start() == without.start()
     # (validator 1 proposes in round 1: a new value, which it may not even prevote itself)
     assert lock_state(with_log) == lock_state(without) == (1, PREVOTE, 0, None, -1, None)
@@ -1329,13 +1342,13 @@ def test_guard_and_log_that_contradict_each_other_are_refused(tmp_path):
     bench = Bench()
     disk = Disk(tmp_path, bench, 1)
     locked_in_round_zero(bench, disk)
-    disk.guard_path.unlink()
+    forget_guard(disk.guard_path)
     assert SignGuard(disk.guard_path).authorize(HEIGHT, 0, PRECOMMIT, digest_of_vote(PRECOMMIT, 0, V2))
     with pytest.raises(StorageError, match="disagree"):
         disk.boot()
     disk.crash()
     # a guard for another height says nothing about this one
-    disk.guard_path.unlink()
+    forget_guard(disk.guard_path)
     assert SignGuard(disk.guard_path).authorize(HEIGHT - 1, 7, PRECOMMIT, digest_of_vote(PRECOMMIT, 0, V2))
     assert lock_state(disk.boot()) == (0, PRECOMMIT, 0, V1, 0, V1)
 

@@ -22,8 +22,18 @@
 //   async because Web Crypto is; everything else is synchronous.
 // * A voter's secret key must never leave the device.  Nothing here logs,
 //   stores or transmits a secret, and no error message contains one.
+// * To ask what a value is, use the check its class provides, not
+//   `instanceof`: `Point.isPoint`, `SigmaProof.isSigmaProof`,
+//   `Ciphertext.isCiphertext`, `RingSignature.isRingSignature`,
+//   `SetMembershipProof.isSetMembershipProof`, `SealedBox.isSealedBox` and
+//   `hash.isBytes`.  They are true only for an object the constructor made
+//   (or a real Uint8Array); `instanceof` is also true for anything that was
+//   given the right prototype, such as `Object.create(Point.prototype)`.
+//   Every function in this package uses them.  They do not defend against
+//   code running in the same page, which can replace any method here.
 // * The arithmetic is not constant time (the same known limit as the Python
-//   reference implementation).
+//   reference implementation); group.mjs says what that means on a voter's
+//   device.
 
 export * as codec from './codec.mjs';
 export * as hash from './hash.mjs';

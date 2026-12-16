@@ -32,19 +32,58 @@ different discrete logs except with probability about ``2**-256`` per attempt,
 and then the proof cannot be made.  Verifying costs two multi-scalar
 multiplications of ``m`` terms instead of ``4 * m`` scalar multiplications.
 
-What the caller must do
------------------------
+What the chain must do, in this order
+-------------------------------------
+For a batch delivered in a transaction:
+
+1. The election's key ceremony finished without a verdict, the election has
+   closed, and its list of bases is final: the same bases in the same order
+   for every trustee and every validator, none of them the identity, each one
+   accepted earlier (a box that passed ``kem.verify_box`` under the election
+   key and its own context, or a sum of ciphertexts with valid ballot proofs).
+2. The sender is trustee ``batch.trustee``, and ``1 <= batch.trustee <= n``.
+   The proof says "whoever knows the share behind this verification key made
+   these points for this index"; it does not say who sent them, and
+   :func:`combine` does not know ``n``.
+3. Every position ``batch.first_position .. + len(batch.points) - 1`` exists
+   in the list of bases.  A position may be covered twice by one trustee
+   without harm (a valid proof leaves exactly one possible point per base),
+   but a point is used only from an accepted batch.
+4. :func:`verify_batch` is true, called with the verification key stored for
+   ``batch.trustee`` by ``dkg.ceremony_result`` (looked up from the index
+   inside the batch) and with exactly the bases at the batch's positions.
+5. :func:`combine` is given only points from batches accepted under 1 to 4,
+   for the same positions in the same order from every trustee, with the
+   ceremony's threshold.  It verifies nothing and cannot detect a wrong
+   point, a wrong threshold or an index above ``n``; the order of the checks
+   is therefore: verify every batch, then combine.  It sees points only, so
+   it cannot tell which ciphertexts they belong to either.
+   :func:`combine_batches` does all of this in one call (it takes the tally's
+   own list of bases and the ceremony's verification keys, verifies every
+   batch against the bases at the batch's own positions and refuses anything
+   else); a tally should call it rather than :func:`combine`.
+
+What the proof binds
+--------------------
+The coefficients are derived from the election, the trustee index, the first
+position, the verification key, the number of bases, every base and every
+point, in order.  A batch therefore cannot be moved to another election,
+trustee or offset; no point can be changed, swapped with another, reordered
+(with or without its base), dropped or appended; a proof cannot be shared by
+two batches; and two errors cannot be chosen to cancel, because changing any
+point changes every coefficient.  The identity is refused as a base, as a
+point and as a verification key.  Repeated bases, the generator and a batch
+of one are ordinary cases.
+
+What a trustee's own software must do
+-------------------------------------
 * A trustee multiplies whatever it is handed.  Give :func:`make_batch` only
-  bases the chain has accepted (boxes that passed ``kem.verify_box`` under the
-  election key, ciphertexts with valid ballot proofs) and only once the
+  the chain's bases of check 1, read from final blocks, and only once the
   election has closed: a decryption share of anything else is a decryption
-  oracle.
-* Call :func:`verify_batch` with the verification key of ``batch.trustee``
-  (from ``dkg.ceremony_result``), looked up from the index inside the batch
-  and not from whoever delivered it, and with exactly the bases at positions
-  ``batch.first_position ..``.  Accept a batch only from that trustee.
-* :func:`combine` verifies nothing: give it only points from accepted batches,
-  the same positions from every trustee, and the ceremony's threshold.
+  oracle, and a share published before the close opens ballots early.
+* Use the final share of the ceremony the chain accepted.  After a restart,
+  check it against the stored verification key first (see :mod:`.dkg`): a
+  batch made with any other share fails :func:`verify_batch`.
 
 The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 """
@@ -52,14 +91,14 @@ The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..codec import MAX_SAFE_INT, tagged_hash
 from ..crypto import shamir
 from ..crypto.group import G, N, Point, base_mul, multi_mul
 from ..crypto.sigma import SigmaProof, challenge, dleq_prove, dleq_verify
 from ..crypto.threshold import MAX_TRUSTEES
-from ..errors import CryptoError, EncodingError, ValidationError
+from ..errors import CryptoError, EncodingError, InvalidProof, ValidationError
 
 MAX_BATCH = 512
 MAX_POSITION = MAX_SAFE_INT
@@ -308,3 +347,108 @@ def combine(threshold: int, contributions: Mapping[int, Sequence[Point]]) -> lis
             raise CryptoError("combined decryption shares are the identity")
         combined.append(point)
     return combined
+
+
+def combine_batches(
+    election_id: bytes,
+    threshold: int,
+    verification_keys: Sequence[Point],
+    bases: Sequence[Point],
+    batches: Iterable[DecryptionBatch],
+) -> list[Point]:
+    """Verify every batch against the tally's own bases, then combine.
+
+    The safe way to finish a tally: unlike :func:`combine` this function knows
+    *which* ciphertexts are being opened.  ``bases`` is the complete ordered
+    list being tallied (``bases[p]`` is position ``p``),
+    ``verification_keys[i - 1]`` is trustee ``i``'s key from
+    ``dkg.ceremony_result`` (so ``n`` is their number) and ``threshold`` the
+    ceremony's.  ``batches`` are the trustees' batches in any order; a trustee
+    may cover the list with any number of batches, and may cover a position
+    more than once.
+
+    Returns ``secret * bases[p]`` for every position.  The result does not
+    depend on the order of the batches nor on which trustees take part: every
+    point used is proven to be its trustee's share times the base at its own
+    position.
+
+    Raises :class:`CryptoError` (an :class:`InvalidProof` when a proof fails),
+    and returns nothing, if
+
+    * the election id, the threshold or the keys are unusable, ``threshold``
+      exceeds the number of keys, there is no base, or a base or a key is the
+      identity;
+    * ``threshold`` is lower than the ceremony's (the keys then do not lie on a
+      polynomial of that degree; checked whenever ``threshold < n``).  A
+      threshold above the ceremony's is harmless: it only asks for more
+      trustees than necessary;
+    * anything in ``batches`` is not a :class:`DecryptionBatch`, names a
+      trustee outside ``1..n``, or covers a position outside the list;
+    * any batch fails :func:`verify_batch` against the bases at its own
+      positions (a batch made for other ciphertexts, another offset, another
+      trustee or another election; a wrong, missing or surplus point);
+    * fewer than ``threshold`` trustees cover every position.  A trustee that
+      covers only part of the list is not used at all.
+
+    One unusable batch refuses the whole call: give it only batches the chain
+    accepted.  Cost: two multi-scalar multiplications per batch.
+    """
+    try:
+        batch_context(election_id, 1, 0)  # validates the election id
+    except CryptoError:
+        raise CryptoError("an election id is between 1 and 128 bytes") from None
+    if not _is_index(threshold):
+        raise CryptoError("threshold must be an integer in 1..255")
+    if (
+        not isinstance(verification_keys, (list, tuple))
+        or not threshold <= len(verification_keys) <= MAX_TRUSTEES
+        or not all(_usable(key) for key in verification_keys)
+    ):
+        raise CryptoError("need between `threshold` and 255 verification keys, none the identity")
+    if not isinstance(bases, (list, tuple)) or not bases or not all(_usable(b) for b in bases):
+        raise CryptoError("need at least one base, none of them the identity")
+    if isinstance(batches, (str, bytes, bytearray, Mapping)):
+        raise CryptoError("batches is a sequence of decryption batches")
+    try:
+        candidates = list(batches)
+    except TypeError:
+        raise CryptoError("batches is a sequence of decryption batches") from None
+    n, count = len(verification_keys), len(bases)
+    if threshold < n:
+        # The keys are a polynomial of degree `ceremony threshold - 1` evaluated at
+        # 1..n.  If they do not lie on one of degree `threshold - 1`, the threshold
+        # given is too low and combining would give unrelated points without an error.
+        lowest = list(range(1, threshold + 1))
+        predicted = multi_mul(
+            (shamir.lagrange_coefficient(index, lowest, threshold + 1), verification_keys[index - 1])
+            for index in lowest
+        )
+        if predicted != verification_keys[threshold]:
+            raise CryptoError("`threshold` is lower than the ceremony's, or these are not its keys")
+    covered: dict[int, dict[int, Point]] = {}
+    for batch in candidates:
+        if not isinstance(batch, DecryptionBatch):
+            raise CryptoError("batches is a sequence of decryption batches")
+        if not _is_index(batch.trustee) or batch.trustee > n:
+            raise CryptoError("a batch names a trustee outside 1..n")
+        first = batch.first_position
+        if not _is_position(first) or not isinstance(batch.points, tuple):
+            raise CryptoError("malformed decryption batch")
+        if first + len(batch.points) > count:
+            raise CryptoError("a batch covers positions that are not being tallied")
+        own_bases = bases[first : first + len(batch.points)]
+        if not verify_batch(election_id, verification_keys[batch.trustee - 1], own_bases, batch):
+            raise InvalidProof("a decryption batch failed verification for the bases being tallied")
+        points = covered.setdefault(batch.trustee, {})
+        for offset, point in enumerate(batch.points):
+            # Two verified points for one base and one key are equal; kept as a net.
+            if points.setdefault(first + offset, point) != point:
+                raise CryptoError("two batches of one trustee disagree about a position")
+    complete = {
+        trustee: [points[position] for position in range(count)]
+        for trustee, points in covered.items()
+        if len(points) == count
+    }
+    if len(complete) < threshold:
+        raise CryptoError("fewer than `threshold` trustees cover every position")
+    return combine(threshold, complete)

@@ -18,37 +18,112 @@ all of them.
   by raising ``ValidationError``.  Anything else it raises (except
   ``KeyboardInterrupt`` and ``SystemExit``, which are never caught) also
   makes the transaction invalid, and is logged, because that is a bug in the
-  handler.
+  handler;
+* no transaction with the same ``content_id`` is in one of the last
+  ``replay_window`` blocks (see "Replays" below).
 
 **A block is valid** when it is the next height, ``block.check_block`` passes
-against the previous block, *every* transaction in it is valid in order, the
-end-of-block hooks succeed and ``header.state_root`` is the root of the state
-after all of that.  ``build_block`` builds such a block from candidates,
-leaving out the ones that fail.
+against the previous block (which includes a time later than the previous
+block's), no two of its transactions have the same ``content_id``, *every*
+transaction in it is valid in order, the end-of-block hooks succeed and
+``header.state_root`` is the root of the state after all of that.
+``build_block`` builds such a block from candidates, leaving out the ones
+that fail.
+
+"The same transaction twice" is judged by ``Tx.content_id``, not ``tx_id``:
+``check_block`` compares ``tx_id``, which covers the signature, so it lets a
+statement and a copy its signer signed again into one block.  Here they are
+one transaction, inside a block and across the blocks of the replay window.
+
+**A proposal is valid** (``validate_proposal``, what a validator asks before
+it votes for a block that is not final yet) when the block is valid and also
+
+* its time is not more than ``params.max_clock_drift_ms`` ahead of the
+  validating node's own clock (``now_ms``).  This is a rule for voting only:
+  a block that is already final is accepted whatever the local clock says
+  (``validate_block``, ``apply_block``), or a node with a slow clock could
+  never follow the chain;
+* ``header.proposer`` is the proposer the validator set assigns to this
+  height and the round the block was first proposed in: for a block that is
+  new in the round it is voted on in, exactly that round's proposer (see
+  "What ``header.proposer`` is" below).
 
 Handlers and hooks must be deterministic: no clocks, no randomness, nothing
 that depends on the order of a ``set`` or on the machine.  Every honest node
 has to compute the same state from the same blocks.  They are trusted code,
 but they need not be careful about leaving half-done changes behind.
 
-Replays: nothing here stops a transaction that was valid once from being
-valid again.  A handler must make its own transactions invalid the second
-time (a nonce, a key image, "this election already exists").
+**Replays.**  The application remembers the ``content_id`` of every
+transaction in the last ``replay_window`` blocks it applied (by default
+``DEFAULT_REPLAY_WINDOW_BLOCKS``) and refuses a transaction with one of them
+everywhere: in ``check_tx``, when a proposal or a block is validated, when a
+block is built (the candidate is reported as rejected) and when a block is
+applied.  (A handler is asked before the window, so a handler that refuses
+the replay itself is the one whose reason is reported.)  The rule, exactly: *block ``h`` is invalid if one of its
+transactions has the ``content_id`` of a transaction in a block
+``h - replay_window .. h - 1``.*  Because the id leaves the signature out, a
+copy that its signer signed again is refused like the original.
+
+* The memory is bounded and pruned by that rule alone: the ids of at most
+  ``replay_window`` blocks, so at most ``replay_window *
+  params.max_txs_per_block`` ids of 32 bytes; when block ``h`` is applied the
+  ids of block ``h - replay_window`` are forgotten.
+* It is a rule about blocks, so **every node of a chain must use the same
+  ``replay_window``**, like the same handlers; and a node must know the
+  window to judge like the others.  ``apply_block`` records what it executes.
+  An application that is given its state from outside (``restore``, or the
+  constructor above height 0) starts with an empty window and must be told
+  what the last blocks contained with ``note_committed``; ``ChainDriver``
+  does that from the block store.  Until it is told it refuses less than
+  other nodes, never more.
+* It is a window, not a ledger: after ``replay_window`` blocks the
+  application no longer knows a transaction.  A handler must still make its
+  own transactions invalid the second time (a nonce, a key image, "this
+  election already exists"); the window is the net under that, and what
+  makes a re-signed copy of a recent transaction worthless.
+* ``replay_window=0`` switches the rule off.
 
 Executing a block is the expensive part of running a node (ballot proofs), so
 the state a block leads to is remembered until the next block is applied:
 building, validating and then applying the same block executes it once.
 
-``header.proposer`` is whoever built the block, as claimed by the block
-itself; consensus may decide it in a round that validator did not lead.
-Hooks must not treat it as more than a validator's name.
+**What ``header.proposer`` is.**  It names the validator that *built* the
+block: the proposer of the round in which the block was first proposed.  It
+is not always the proposer of the round the block is decided in, because a
+block that gathered a quorum of prevotes in round ``r`` is proposed again,
+unchanged, by the proposers of later rounds (Tendermint's valid value), and
+its hash, which covers the header, must stay the same.  What is enforced:
+
+* always (``check_block``): it is a member of the validator set;
+* when voting on a proposal for round ``R`` that is **new** in that round
+  (``validate_proposal`` with ``round_=R, valid_round=-1``; a proposal says
+  so itself, and its signature covers it): it is **exactly the proposer the
+  validator set assigns to this height and round ``R``**.  A block that
+  names anybody else is refused;
+* when voting on a proposal for round ``R`` that is **carried forward** from
+  round ``vr < R`` (``valid_round=vr``; the consensus core votes for it only
+  with a quorum of prevotes for this very block from round ``vr``): it is
+  the proposer of one of the rounds ``0..vr``.  Requiring the proposer of
+  ``R`` here would be wrong and would stop the chain: validators locked on
+  the block could never vote for it again;
+* when the caller cannot say which of the two it is (``valid_round=None``:
+  a proposal read back from the write-ahead log, or the node's own): the
+  proposer of one of the rounds ``0..R``, which both cases imply.
+
+By induction over the rounds, a block that honest validators vote for names
+the validator that proposed it, with its signature, as new in some round of
+this height.  What cannot be enforced: anything about a block that arrives
+final, with its commit, where the round it was first proposed in is not
+known (it was accepted by more than two thirds of the voting power, under
+these rules if at least one of them was honest).  Hooks should still not
+pay, punish or authorize by ``header.proposer`` alone.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence, Union
 
 from ..codec import MAX_SAFE_INT
 from ..errors import ChainError, MediVoteError, ValidationError
@@ -57,6 +132,9 @@ from .commit import HASH_BYTES, Commit
 from .genesis import Genesis
 from .state import ReadOnlyState, State
 from .tx import Tx, is_tx_type
+
+DEFAULT_REPLAY_WINDOW_BLOCKS = 128
+MAX_REPLAY_WINDOW_BLOCKS = 65_536
 
 _LOG = logging.getLogger(__name__)
 _REMEMBERED_BLOCKS = 8
@@ -107,6 +185,7 @@ class ChainApp:
         last_time_ms: Optional[int] = None,
         *,
         last_block_hash: Optional[bytes] = None,
+        replay_window: int = DEFAULT_REPLAY_WINDOW_BLOCKS,
     ) -> None:
         """An application whose committed state is ``state`` after block ``height``.
 
@@ -114,9 +193,17 @@ class ChainApp:
         height 0.  ``state`` is taken over, not copied: do not use it again.
         For ``height > 0`` give the time of that block; its hash is optional
         and, when known, is checked against the next block.
+        ``replay_window`` is the number of blocks whose transactions are
+        remembered and refused a second time (module docstring, "Replays");
+        every node of a chain must use the same number.
         """
         if not isinstance(genesis, Genesis):
             raise ChainError("ChainApp needs the genesis document")
+        if not _is_int(replay_window, 0, MAX_REPLAY_WINDOW_BLOCKS):
+            raise ChainError(f"replay_window must be between 0 and {MAX_REPLAY_WINDOW_BLOCKS}")
+        self._replay_window = replay_window
+        self._recent: dict[bytes, int] = {}  # content id -> height of the block that holds it
+        self._recent_blocks: dict[int, tuple[bytes, ...]] = {}  # height -> the content ids of that block
         self._genesis = genesis
         self._handlers: dict[str, tuple[TxHandler, bool]] = {}
         self._hooks: list[EndBlockHook] = []
@@ -167,6 +254,59 @@ class ChainApp:
         self._height = height
         self._last_time_ms = last_time_ms
         self._tip = last_block_hash
+        self._executed.clear()
+        self._recent.clear()  # the history of another state; see note_committed
+        self._recent_blocks.clear()
+
+    # -- the replay window ---------------------------------------------------------
+
+    @property
+    def replay_window(self) -> int:
+        """Number of blocks whose transactions are refused a second time (0: none)."""
+        return self._replay_window
+
+    def committed_height(self, tx: Union[Tx, bytes]) -> Optional[int]:
+        """Height of the block, among the last ``replay_window``, that holds a transaction
+        with this content (a ``Tx`` or a ``content_id``); ``None`` if none does."""
+        content_id = tx.content_id if isinstance(tx, Tx) else tx
+        return self._recent.get(content_id) if isinstance(content_id, bytes) else None
+
+    def _record_block(self, height: int, content_ids: tuple[bytes, ...]) -> None:
+        for content_id in self._recent_blocks.pop(height, ()):
+            if self._recent.get(content_id) == height:
+                del self._recent[content_id]
+        if self._replay_window and content_ids:
+            self._recent_blocks[height] = content_ids
+            for content_id in content_ids:
+                self._recent[content_id] = height
+        # The window of the next block is ``replay_window`` blocks: forget what is older.
+        horizon = self._height - self._replay_window
+        for old in [h for h in self._recent_blocks if h <= horizon]:
+            for content_id in self._recent_blocks.pop(old):
+                if self._recent.get(content_id) == old:
+                    del self._recent[content_id]
+
+    def note_committed(self, height: int, content_ids: Iterable[bytes]) -> None:
+        """Tell the application which transactions block ``height`` contained.
+
+        For blocks it did not execute itself: after ``restore`` (or
+        construction above height 0) call this for each of the last
+        ``replay_window`` blocks up to ``height``, in any order.  A block
+        older than the window is ignored; one the application has not
+        reached raises ``ChainError``, as does anything that is not a
+        32-byte id.  Blocks applied with ``apply_block`` need no call.
+        """
+        if not _is_int(height, 1, MAX_SAFE_INT) or height > self._height:
+            raise ChainError(f"block {height!r} is not one the application has reached")
+        ids = tuple(content_ids)
+        if len(ids) > self._genesis.params.max_txs_per_block:
+            raise ChainError("more content ids than a block has transactions")
+        for content_id in ids:
+            if not isinstance(content_id, bytes) or len(content_id) != HASH_BYTES:
+                raise ChainError("a content id is 32 bytes")
+        if height <= self._height - self._replay_window:
+            return
+        self._record_block(height, ids)
         self._executed.clear()
 
     # -- configuration -----------------------------------------------------------
@@ -283,7 +423,10 @@ class ChainApp:
         """Raise ``ValidationError`` unless ``tx`` would be valid as the next transaction executed.
 
         Runs the whole validation, handler included, on a fork of the
-        committed state that is then thrown away.  ``time_ms`` is the block
+        committed state that is then thrown away.  A transaction whose content
+        is in one of the last ``replay_window`` blocks is refused whatever its
+        signature and whatever its handler says (the handler is asked first,
+        so that a handler which refuses the replay itself gives its reason).  ``time_ms`` is the block
         time the handler is told; by default the earliest the next block can
         have (one millisecond after the last block).
         """
@@ -292,6 +435,9 @@ class ChainApp:
         if not _is_int(when, 0, MAX_SAFE_INT):
             raise ValidationError("time_ms must be a non-negative integer")
         self._run(handler, self._state.fork(), TxContext(self._genesis, self._height + 1, when, checked, 0))
+        earlier = self._recent.get(checked.content_id)
+        if earlier is not None:
+            raise ValidationError(f"transaction is already in a block (block {earlier})")
 
     # -- blocks ------------------------------------------------------------------------
 
@@ -331,6 +477,13 @@ class ChainApp:
         header = block.header
         self._check_position(header.height, prev_hash)
         check_block(block, genesis=self._genesis, prev_hash=prev_hash, prev_time_ms=self._last_time_ms)
+        contents: dict[bytes, int] = {}
+        for position, tx in enumerate(block.txs):
+            first = contents.setdefault(tx.content_id, position)
+            if first != position:  # check_block compares tx ids: a re-signed copy gets past it
+                raise ChainError(
+                    f"transaction {position} is invalid: it has the same content as transaction {first}"
+                )
         state = self._state.fork()
         for position, tx in enumerate(block.txs):
             try:
@@ -338,6 +491,11 @@ class ChainApp:
                 self._run(handler, state, TxContext(self._genesis, header.height, header.time_ms, checked, position))
             except ValidationError as exc:
                 raise ChainError(f"transaction {position} is invalid: {exc}") from exc
+            earlier = self._recent.get(tx.content_id)
+            if earlier is not None:  # a replay, under whatever signature, that its handler let pass
+                raise ChainError(
+                    f"transaction {position} is invalid: its content is already in block {earlier}"
+                )
         self._run_hooks(state, BlockContext(self._genesis, header.height, header.time_ms, header.proposer))
         if state.root() != header.state_root:
             raise ChainError("state_root does not match the state after executing the block")
@@ -357,11 +515,13 @@ class ChainApp:
     ) -> Block:
         """Build the next block from ``candidates``, in order, leaving out what does not belong.
 
-        A candidate that is invalid is left out and appended to ``rejected``
+        A candidate that is invalid (which includes one whose content is in a
+        block of the replay window) is left out and appended to ``rejected``
         (if a list is given) so that the caller can drop it from its mempool.
         A candidate that is valid but does not fit (``max_block_bytes``,
-        ``max_txs_per_block``), or that is in the list twice, is left out
-        without being reported: it may go into a later block.
+        ``max_txs_per_block``), or whose content (``content_id``) is in the
+        list twice, is left out without being reported: it may go into a
+        later block.
 
         Raises ``ChainError`` if no valid block can be built from the
         arguments (wrong height, a time that is not after the last block, a
@@ -398,7 +558,11 @@ class ChainApp:
                 if rejected is not None and isinstance(candidate, Tx):
                     rejected.append(candidate)
                 continue
-            if tx.tx_id in seen:
+            if tx.content_id in seen:  # the same statement, perhaps signed again
+                continue
+            if tx.content_id in self._recent:  # it is in a recent block: a replay
+                if rejected is not None:
+                    rejected.append(tx)
                 continue
             cost = len(tx.encode()) + (1 if chosen else 0)  # and the comma before it
             if cost > room:
@@ -410,7 +574,7 @@ class ChainApp:
                     rejected.append(tx)
                 continue
             chosen.append(tx)
-            seen.add(tx.tx_id)
+            seen.add(tx.content_id)
             room -= cost
         self._run_hooks(state, BlockContext(genesis, height, time_ms, proposer))
         block = assemble(chosen, state.root())
@@ -428,6 +592,58 @@ class ChainApp:
         """
         return self._execute(block, prev_hash).fork()
 
+    def validate_proposal(
+        self,
+        block: Block,
+        *,
+        prev_hash: bytes,
+        now_ms: int,
+        round_: Optional[int] = None,
+        valid_round: Optional[int] = None,
+    ) -> State:
+        """Raise ``ChainError`` unless a validator may vote for ``block`` as the next block.
+
+        Everything ``validate_block`` checks, and the two things that can only
+        be judged while a block is being proposed (module docstring, "A
+        proposal is valid"): the block time is at most
+        ``params.max_clock_drift_ms`` ahead of ``now_ms``, the validating
+        node's clock; and, if ``round_`` (the round of the proposal) is given,
+        ``header.proposer`` is the proposer of that round for a proposal with
+        ``valid_round=-1``, of one of the rounds ``0..valid_round`` for one
+        carried forward from ``valid_round``, and of one of the rounds
+        ``0..round_`` if ``valid_round`` is not given.  The cheap checks come
+        first.  Returns what ``validate_block`` returns.
+        """
+        if not isinstance(block, Block):
+            raise ChainError("not a block")
+        if not _is_int(now_ms, 0, MAX_SAFE_INT):
+            raise ChainError("now_ms must be a non-negative integer of milliseconds")
+        if round_ is not None and not _is_int(round_, 0, MAX_SAFE_INT):
+            raise ChainError("the round of a proposal is a non-negative integer")
+        if valid_round is not None and (round_ is None or not _is_int(valid_round, -1, round_ - 1)):
+            raise ChainError("valid_round is -1 or a round before the round of the proposal")
+        header = block.header
+        self._check_position(header.height, prev_hash)
+        if header.time_ms > now_ms + self._genesis.params.max_clock_drift_ms:
+            raise ChainError("block time is too far ahead of this node's clock")
+        validators = self._genesis.validators
+        if header.proposer not in validators:
+            raise ChainError("block proposer is not a validator")
+        if round_ is not None and valid_round == -1:
+            if validators.proposer(header.height, round_) != header.proposer:
+                raise ChainError(
+                    f"block proposer is not the proposer of height {header.height} round {round_}"
+                )
+        elif round_ is not None:
+            last = round_ if valid_round is None else valid_round
+            # Round robin: after one turn of the set every validator has led a round.
+            turns = min(last, len(validators) - 1) + 1
+            if all(validators.proposer(header.height, r) != header.proposer for r in range(turns)):
+                raise ChainError(
+                    f"block proposer did not lead a round of height {header.height} up to round {last}"
+                )
+        return self._execute(block, prev_hash).fork()
+
     def apply_block(self, block: Block) -> None:
         """Execute ``block`` and make the result the committed state.
 
@@ -443,3 +659,4 @@ class ChainApp:
         self._last_time_ms = block.header.time_ms
         self._tip = block.hash()
         self._executed.clear()
+        self._record_block(self._height, tuple(tx.content_id for tx in block.txs))

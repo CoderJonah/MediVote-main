@@ -28,6 +28,7 @@ from medivote.backup.chain import (
 from medivote.backup.destinations import LocalDirectoryDestination
 from medivote.backup.manager import BackupFailed, BackupManager
 from medivote.backup.secretshare import share_to_text, split_secret
+from medivote.chain.consensus.signguard import RESTORE_MARKER_FILE
 from medivote.chain.store import BlockStore
 from medivote.crypto import keystore
 from medivote.errors import BackupError, StorageError
@@ -135,6 +136,15 @@ def node(tmp_path, net, chain):
     return Node(tmp_path, net, chain)
 
 
+def without_marker(tree):
+    """A restored directory is the backed-up one plus a restore marker (added by the security
+    review: sign guards in a restored directory must not sign until the operator allows it)."""
+    tree = dict(tree)
+    assert RESTORE_MARKER_FILE in tree
+    del tree[RESTORE_MARKER_FILE]
+    return tree
+
+
 def segments_in(directory):
     return sorted(path.name for path in directory.glob("*.seg"))
 
@@ -161,7 +171,7 @@ def test_three_destinations_destroy_the_node_restore_the_same_tip(tmp_path, net,
     assert isinstance(result, NodeRestoreReport)
     assert result.chain == report.chain and result.object_name == report.object_name
     assert result.destination == "a" and result.failures == () and result.info == report.info
-    assert tree_of(restored) == before
+    assert without_marker(tree_of(restored)) == before
     kind, secret = keystore.decrypt_key(keystore.load_keyfile(restored / "keys" / "validator.json"), PASSWORD)
     assert (kind, secret) == ("validator", VALIDATOR_SECRET)
     with BlockStore(restored / BLOCK_STORE_DIR, net.genesis, **node.options) as store:
@@ -661,7 +671,7 @@ def test_ordinary_files_are_not_mistaken_for_keys(tmp_path, net, node):
     report = backup_node(node.manager(), node.data)
     assert report.key_files == ("keys/validator.json",)
     restore_node(node.manager(), tmp_path / "restored", net.genesis)
-    assert tree_of(tmp_path / "restored") == before
+    assert without_marker(tree_of(tmp_path / "restored")) == before
 
 
 def test_an_encrypted_keystore_file_is_recognised_by_what_it_is_not_by_its_name(tmp_path, net, node):

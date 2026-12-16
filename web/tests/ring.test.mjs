@@ -811,13 +811,19 @@ test('nothing deterministic marks the signer position', () => {
 });
 
 test('nonce and simulated responses come from the right sources', () => {
+  // Changed by the review.  This test asserted that the other members'
+  // responses are drawn straight from the generator (one derived nonce, four
+  // drawn scalars).  That design names the signer when the generator is stuck
+  // or predictable (see "Signer anonymity" in ring.mjs), so the signer now
+  // derives them the way the Python signer does and draws nothing itself.
   const drawn = [];
-  const nonces = [];
+  const derived = [];
   const counting = _withSources({
     challenge: sigma.challenge,
     deriveNonce: (secret, tag, ...parts) => {
-      nonces.push(sigma.deriveNonce(secret, tag, ...parts));
-      return nonces[nonces.length - 1];
+      const value = sigma.deriveNonce(secret, tag, ...parts);
+      derived.push({ secret, tag, parts, value });
+      return value;
     },
     randomScalar: () => {
       drawn.push(randomScalar());
@@ -827,14 +833,23 @@ test('nonce and simulated responses come from the right sources', () => {
   const ring = KEYS.slice(0, 5);
   for (let position = 0; position < 5; position++) {
     drawn.length = 0;
-    nonces.length = 0;
+    derived.length = 0;
     const signature = counting.sign(MSG, ring, SECRETS[position], TAG);
-    assert.ok(nonces.length === 1 && drawn.length === 4);
-    const others = signature.responses.filter((_, i) => i !== position);
-    assert.deepEqual(others.map(String).sort(), drawn.map(String).sort());
+    assert.equal(drawn.length, 0);
+    assert.deepEqual(derived.map((item) => item.tag), ['lsag', ...Array(4).fill('lsag/sim-response')]);
+    assert.ok(derived.every((item) => item.secret === SECRETS[position]));
+    // every derivation covers the statement (ring digest, link tag, key image, message) and the attempt number
+    const statement = [ringDigest(ring), TAG, signature.keyImage.toBytes(), MSG];
+    assert.deepEqual(derived[0].parts, [...statement, be32(0)]);
+    // the others are answered in walking order, each under its own position
+    const order = [1, 2, 3, 4].map((step) => (position + step) % 5);
+    derived.slice(1).forEach((item, n) => {
+      assert.deepEqual(item.parts, [...statement, be32(0), be32(order[n])]);
+      assert.equal(signature.responses[order[n]], item.value);
+    });
     // the signer's response closes the ring with exactly the derived nonce
     const cs = refChallenges(MSG, ring, signature, TAG);
-    assert.equal(modN(signature.responses[position] + cs[position] * SECRETS[position]), nonces[0]);
+    assert.equal(modN(signature.responses[position] + cs[position] * SECRETS[position]), derived[0].value);
     assert.equal(verify(MSG, ring, signature, TAG), true);
   }
 });

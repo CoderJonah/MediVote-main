@@ -1,0 +1,33 @@
+/* MediVote voting page.  System fonts only; nothing is loaded from elsewhere.
+   State is always written in words; colour and borders only repeat it. */
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; font-size: 1.05rem; line-height: 1.5; max-width: 52rem; margin: 0 auto; padding: 1rem; }
+h1 { font-size: 1.6rem; }
+h2 { font-size: 1.3rem; margin-top: 2rem; border-top: 0.15rem solid currentColor; padding-top: 0.6rem; }
+h3 { font-size: 1.1rem; }
+label { display: inline-block; margin-bottom: 0.2rem; }
+input[type="text"], input[type="url"], input[type="password"], textarea { font: inherit; font-family: ui-monospace, monospace; max-width: 100%; box-sizing: border-box; padding: 0.3rem; }
+input[type="checkbox"] { width: 1.3rem; height: 1.3rem; vertical-align: middle; }
+button { font: inherit; padding: 0.45rem 0.8rem; margin: 0.15rem 0.3rem 0.15rem 0; min-height: 2.75rem; border: 0.12rem solid currentColor; border-radius: 0.3rem; background: transparent; color: inherit; cursor: pointer; }
+button[disabled] { opacity: 0.55; cursor: not-allowed; border-style: dashed; }
+:focus-visible { outline: 0.22rem solid currentColor; outline-offset: 0.15rem; }
+fieldset { margin: 1rem 0; border: 0.1rem solid currentColor; }
+.skip { position: absolute; left: -999rem; }
+.skip:focus { position: static; }
+#error-box:not(:empty) { border: 0.25rem double currentColor; padding: 0.6rem; margin: 1rem 0; font-weight: bold; }
+#error-box:not(:empty)::before { content: "Problem: "; }
+ol#ranked-list li, ul#unranked-list li { margin: 0.4rem 0; }
+.candidate-name { font-weight: bold; margin-right: 0.6rem; }
+.check-word { font-weight: bold; text-transform: none; margin-right: 0.4rem; }
+li.check-failed { border-left: 0.5rem solid currentColor; padding-left: 0.5rem; font-weight: bold; }
+li.check-unverified { border-left: 0.5rem dotted currentColor; padding-left: 0.5rem; }
+li.check-verified { border-left: 0.15rem solid currentColor; padding-left: 0.85rem; }
+dl.facts dt { font-weight: bold; margin-top: 0.4rem; }
+dl.facts dd { margin-left: 1rem; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+table { border-collapse: collapse; margin-top: 0.6rem; }
+th, td { border: 0.08rem solid currentColor; padding: 0.3rem 0.5rem; text-align: right; }
+th { text-align: left; }
+caption { text-align: left; font-weight: bold; padding-bottom: 0.3rem; }
+td.wins { font-weight: bold; text-decoration: underline; }
+[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

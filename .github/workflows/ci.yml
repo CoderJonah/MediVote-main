@@ -1,7 +1,47 @@
 # Continuous integration for MediVote 2.
 #
-# It runs the commands CONTRIBUTING.md tells contributors to run locally.
-# It needs no secrets and uses only the two official actions named below.
+# STATUS: this workflow has never run on GitHub.  It was written offline.
+# It was checked only by parsing it as YAML and by running its three main
+# commands on one machine (Python 3.13, Node 22).  Treat the first real run
+# as a test of the workflow itself.  In particular, nobody has checked:
+#
+#   - that the runner label and the action versions below resolve;
+#   - that the tests pass on Python 3.11 or 3.12 (only 3.13 has run them);
+#   - the slow job: the slow tests were not run when this file was written.
+#
+# The three commands are the ones in the README and in `make check`:
+#
+#   python -m pytest -m "not slow"
+#   python -m mypy medivote --ignore-missing-imports
+#   node --test web/tests/
+#
+# (`python` here is the interpreter the setup step selects; the README
+# writes `python3`.)
+#
+# Jobs:
+#
+#   fast   the tests not marked slow, and mypy, on each Python version
+#          pyproject.toml allows (3.11, 3.12, 3.13)
+#   slow   the tests marked slow, once, on Python 3.13
+#   js     the JavaScript tests, once, on Node 22
+#
+# Security settings: the workflow uses no secrets; its token can only read
+# the repository; the checkout does not leave credentials behind; it runs
+# no code from outside the repository except the three actions below and
+# the three Python packages it installs.
+#
+# Limits of the pinning, to fix by someone with network access:
+#
+#   - The actions are GitHub's own and are pinned to a major version tag
+#     (for example actions/checkout@v4).  A tag can be moved.  Pinning to
+#     a full commit hash is safer; the hashes could not be looked up when
+#     this file was written.
+#   - Python and Node are pinned to a minor and a major version, not to a
+#     patch release.
+#   - cryptography, pytest and mypy are installed at whatever version pip
+#     picks.  The local run used cryptography 50.0.1, pytest 9.1.1 and
+#     mypy 2.3.1.
+#
 # The code under legacy/ is not built, tested or type checked.
 
 name: CI
@@ -20,9 +60,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Tests and type check (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+  fast:
+    name: Fast tests and type check (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -40,19 +80,27 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install tools
-        run: pip install cryptography pytest mypy
+      # tests/interop/ starts `node` to check the JavaScript code against the
+      # Python code, and skips itself when node is missing.  Set up Node 22
+      # so that those tests run.
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Tests
-        run: python -m pytest
+      - name: Install tools
+        run: python -m pip install cryptography pytest mypy
+
+      - name: Fast tests
+        run: python -m pytest -m "not slow"
 
       - name: Type check
         run: python -m mypy medivote --ignore-missing-imports
 
   slow:
     name: Slow tests (Python 3.13)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -64,18 +112,38 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install tools
-        run: pip install cryptography pytest
+      # One slow test is an interoperability test that needs node (see above).
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      # pytest exits with status 5 when the marker selects no test at all.
-      # That is not a failure of any test, so it passes here with a notice.
-      # Every other non-zero status fails the job.
+      - name: Install tools
+        run: python -m pip install cryptography pytest
+
+      # If the marker selects no test, pytest exits with status 5 and the job
+      # fails.  That is intended: slow tests exist, so an empty selection
+      # means the marker or the configuration is broken.
       - name: Slow tests
-        run: |
-          status=0
-          python -m pytest -m slow || status=$?
-          if [ "$status" -eq 5 ]; then
-            echo "::notice::No test is marked slow yet (pytest exit status 5)."
-            exit 0
-          fi
-          exit "$status"
+        run: python -m pytest -m slow
+
+  js:
+    name: JavaScript tests (Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # No packages and no build step: the tests use Node built-ins only.
+      # Three tests are skipped unless MEDIVOTE_SLOW=1 is set.  This job
+      # does not set it, so those three tests do not run in CI.
+      - name: JavaScript tests
+        run: node --test web/tests/

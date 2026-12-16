@@ -22,6 +22,14 @@
 //   clear.
 // * A homomorphic result may have the point at infinity as a component.  Such
 //   a value is fine to compute with but has no wire encoding: `toObj` throws.
+// * Encryption randomness comes straight from `randomScalar` and is NOT
+//   hedged, here or in the Python reference: there is no secret to hedge it
+//   with, and deriving it from the message would make equal votes look
+//   equal.  A generator that repeats therefore repeats `r`, and two
+//   ciphertexts with the same `r` under one key show the difference of their
+//   messages (`b1 - b2 = (m1 - m2) * G`).  A generator that returns only
+//   zeros is refused; one that is stuck on another value is not detected.
+//   Ballot secrecy depends on the platform generator working.
 // * The arithmetic is not constant time (see group.mjs), and `decrypt` takes
 //   a time that depends on the message: only use it on values that are about
 //   to be published anyway.
@@ -47,6 +55,19 @@ function pickRandomness(randomness) {
 
 /** An exponential ElGamal ciphertext `(a, b) = (r*G, m*G + r*K)`.  Immutable. */
 export class Ciphertext {
+  // Present only on objects this constructor made; see `isCiphertext`.
+  #made = true;
+
+  /**
+   * True only for an object made by this constructor, whose `a` and `b` are
+   * therefore real points held in frozen data properties.  `instanceof` would
+   * also accept `Object.create(Ciphertext.prototype)`, with no components or
+   * with look-alikes that merely answer `isInfinity`.
+   */
+  static isCiphertext(value) {
+    return typeof value === 'object' && value !== null && #made in value;
+  }
+
   constructor(a, b) {
     if (!Point.isPoint(a) || !Point.isPoint(b)) {
       throw new CryptoError('ciphertext components must be points');
@@ -68,12 +89,12 @@ export class Ciphertext {
   }
 
   add(other) {
-    if (!(other instanceof Ciphertext)) throw new TypeError('can only add a Ciphertext');
+    if (!Ciphertext.isCiphertext(other)) throw new TypeError('can only add a Ciphertext');
     return new Ciphertext(this.a.add(other.a), this.b.add(other.b));
   }
 
   sub(other) {
-    if (!(other instanceof Ciphertext)) throw new TypeError('can only subtract a Ciphertext');
+    if (!Ciphertext.isCiphertext(other)) throw new TypeError('can only subtract a Ciphertext');
     return new Ciphertext(this.a.sub(other.a), this.b.sub(other.b));
   }
 
@@ -88,7 +109,7 @@ export class Ciphertext {
   }
 
   equals(other) {
-    return other instanceof Ciphertext && this.a.equals(other.a) && this.b.equals(other.b);
+    return Ciphertext.isCiphertext(other) && this.a.equals(other.a) && this.b.equals(other.b);
   }
 }
 
@@ -114,7 +135,7 @@ export function encrypt(key, message, randomness = null) {
  */
 export function rerandomize(key, ct, randomness = null) {
   checkKey(key);
-  if (!(ct instanceof Ciphertext)) throw new CryptoError('not a ciphertext');
+  if (!Ciphertext.isCiphertext(ct)) throw new CryptoError('not a ciphertext');
   const r = pickRandomness(randomness);
   return [new Ciphertext(ct.a.add(G.mul(r)), ct.b.add(key.mul(r))), r];
 }
@@ -124,7 +145,7 @@ export function decryptPoint(secret, ct) {
   if (typeof secret !== 'bigint' || modN(secret) === 0n) {
     throw new CryptoError('a decryption key must be a non-zero BigInt modulo N');
   }
-  if (!(ct instanceof Ciphertext)) throw new CryptoError('not a ciphertext');
+  if (!Ciphertext.isCiphertext(ct)) throw new CryptoError('not a ciphertext');
   return ct.b.sub(ct.a.mul(secret));
 }
 
@@ -145,7 +166,7 @@ export function sumCiphertexts(cts) {
   }
   let total = null;
   for (const ct of cts) {
-    if (!(ct instanceof Ciphertext)) throw new CryptoError('not a ciphertext');
+    if (!Ciphertext.isCiphertext(ct)) throw new CryptoError('not a ciphertext');
     total = total === null ? ct : total.add(ct);
   }
   if (total === null) throw new CryptoError('cannot sum zero ciphertexts');

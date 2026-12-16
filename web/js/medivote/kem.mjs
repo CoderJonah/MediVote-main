@@ -115,6 +115,9 @@ function gcmParameters(ephemeral, recipient, context) {
   };
 }
 
+// Set inside the class below: reads a box's private ciphertext (not a copy).
+let ciphertextOf;
+
 /**
  * A ciphertext for one recipient key with a proof that its maker knows `r`.
  *
@@ -125,6 +128,23 @@ function gcmParameters(ephemeral, recipient, context) {
  */
 export class SealedBox {
   #ciphertext;
+
+  static {
+    // The private bytes themselves, for this module only.  `box.ciphertext`
+    // is a getter on the prototype: a subclass could answer it differently
+    // each time it is read, so that the bytes verified are not the bytes
+    // decrypted.  The private field cannot be overridden.
+    ciphertextOf = (box) => box.#ciphertext;
+  }
+
+  /**
+   * True only for an object made by this constructor.  `instanceof` would
+   * also accept `Object.create(SealedBox.prototype)`, which has no ciphertext
+   * at all.
+   */
+  static isSealedBox(value) {
+    return typeof value === 'object' && value !== null && #ciphertext in value;
+  }
 
   constructor(ephemeral, ciphertext, proof) {
     this.ephemeral = ephemeral;
@@ -139,7 +159,7 @@ export class SealedBox {
 
   /** `{"ct": hex, "ephemeral": hex66, "proof": {"c": hex64, "s": hex64}}`. */
   toObj() {
-    if (!Point.isPoint(this.ephemeral) || !isBytes(this.#ciphertext) || !(this.proof instanceof SigmaProof)) {
+    if (!Point.isPoint(this.ephemeral) || !isBytes(this.#ciphertext) || !SigmaProof.isSigmaProof(this.proof)) {
       throw new CryptoError('sealed box cannot be encoded');
     }
     return {
@@ -182,7 +202,7 @@ export class SealedBox {
   }
 
   equals(other) {
-    if (!(other instanceof SealedBox)) return false;
+    if (!SealedBox.isSealedBox(other)) return false;
     const mine = this.#ciphertext;
     const theirs = other.#ciphertext;
     return (
@@ -192,7 +212,7 @@ export class SealedBox {
       isBytes(theirs) &&
       mine.length === theirs.length &&
       mine.every((byte, i) => byte === theirs[i]) &&
-      this.proof instanceof SigmaProof &&
+      SigmaProof.isSigmaProof(this.proof) &&
       this.proof.equals(other.proof)
     );
   }
@@ -233,12 +253,12 @@ export async function seal(recipient, plaintext, context) {
  */
 export function verifyBox(recipient, box, context) {
   if (!isPoint(recipient) || !isBytes(context)) return false;
-  if (!(box instanceof SealedBox) || !isPoint(box.ephemeral)) return false;
-  const ciphertext = box.ciphertext;
+  if (!SealedBox.isSealedBox(box) || !isPoint(box.ephemeral)) return false;
+  const ciphertext = ciphertextOf(box);
   if (!isBytes(ciphertext)) return false;
   if (ciphertext.length < TAG_BYTES || ciphertext.length > MAX_CIPHERTEXT_BYTES) return false;
   const proof = box.proof;
-  if (!(proof instanceof SigmaProof) || typeof proof.c !== 'bigint' || typeof proof.s !== 'bigint') {
+  if (!SigmaProof.isSigmaProof(proof) || typeof proof.c !== 'bigint' || typeof proof.s !== 'bigint') {
     return false;
   }
   return schnorrVerify(box.ephemeral, proof, pokContext(recipient, Uint8Array.from(context), ciphertext));
@@ -255,7 +275,7 @@ export function verifyBox(recipient, box, context) {
  */
 export function sharedPoint(secret, box) {
   checkSecret(secret);
-  if (!(box instanceof SealedBox) || !isPoint(box.ephemeral)) {
+  if (!SealedBox.isSealedBox(box) || !isPoint(box.ephemeral)) {
     throw new CryptoError('sealed box has no usable ephemeral point');
   }
   return box.ephemeral.mul(secret);
@@ -269,7 +289,7 @@ async function decryptBox(recipient, shared, box, context) {
     plaintext = await globalThis.crypto.subtle.decrypt(
       gcmParameters(box.ephemeral, recipient, context),
       key,
-      box.ciphertext,
+      Uint8Array.from(ciphertextOf(box)),
     );
   } catch (error) {
     throw new CryptoError('sealed box failed authentication');

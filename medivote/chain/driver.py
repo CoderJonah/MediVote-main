@@ -18,7 +18,13 @@ to the application, drops its transactions from the mempool, writes a state
 snapshot, and prepares the core of the next height.  That core is started by
 a timer of its own, ``Timeout(height, 0, NEW_HEIGHT)``, which the driver
 schedules for the moment the chain's ``block_interval_ms`` after the block
-that was just committed (immediately, if that has passed).  Two reasons:
+that was just committed (immediately, if that has passed).  Every commit
+returns that timer as its last action (after ``Decide``, or alone from
+``on_block``).  The caller may feed it back as late as it likes: until then
+the driver queues transactions and keeps the messages of the new height, and
+uses them when it starts; feeding it back twice, or after the height was
+reached another way, does nothing; and ``start()`` does the same as the timer
+for a caller that lost it (a restart).  Two reasons for the timer:
 
 * blocks then come at the pace the genesis document asks for instead of as
   fast as the validators can sign empty ones;
@@ -32,9 +38,28 @@ running yet: they are kept by that height's core and applied when it starts.
 **Values.**  A consensus value is the canonical encoding of a block and its id
 is the block hash.  ``value_id`` gives an id only to bytes that are the one
 encoding of a block whose body matches its header, so the id commits to every
-byte of the value.  ``validate_value`` additionally requires the next height,
-a time that is not more than ``max_clock_drift_ms`` ahead of this node's
-clock, and everything ``ChainApp.validate_block`` requires.
+byte of the value.  ``validate_value`` additionally requires everything
+``ChainApp.validate_proposal`` requires: the next height, a time after the
+previous block's and not more than ``max_clock_drift_ms`` ahead of this
+node's clock, the right ``header.proposer``, no transaction that is already
+in one of the last blocks, and a block the application can execute to the
+state root it names.  The clock and the proposer are judged only when voting;
+a block that arrives final (``on_block``, or this node's own decision) is not
+refused for them.
+
+``header.proposer`` must be the proposer the validator set assigns to the
+block's height and the round it is proposed in.  The driver knows which round
+that is from the proposal the block arrives in (``on_message`` reads the
+``valid_round`` of every proposal that its round's proposer really signed):
+a proposal with ``valid_round = -1`` offers a new block, which must name the
+proposer of that very round; a proposal with ``valid_round = vr`` carries a
+block forward from an earlier round (the consensus core votes for it only
+with a quorum of prevotes from round ``vr``), and that block names the
+proposer of the round it was new in, one of ``0..vr``.  Where the driver has
+not seen the proposal (its own, or one read back from the write-ahead log)
+the block must name the proposer of a round up to the one it is voted on in.
+``app.py`` explains why the proposer of the *current* round cannot be
+required of a block that is carried forward.
 
 **Catching up.**  ``on_block`` takes a final block and its commit from a peer.
 It is checked like a decision of this node's own core (commit first, since
@@ -45,9 +70,66 @@ application: the newest snapshot whose root equals the ``state_root`` of the
 stored block of its height is loaded, later blocks are replayed, and with no
 usable snapshot everything is replayed from the genesis state.  A snapshot is
 never trusted: one that does not decode, or whose root is not the stored
-one, is ignored.  The sign guard file in ``guard_dir`` makes a restarted
+one, is ignored.  The application is also told what the last
+``app.replay_window`` blocks under the restored state contained
+(``ChainApp.note_committed``, from the block store), so that a restarted node
+refuses a replayed transaction exactly as a node that executed those blocks
+does.  The sign guard file in ``guard_dir`` makes a restarted
 validator unable to sign a second, different message for a slot it already
 signed.
+
+**The write-ahead log.**  A validator with a ``guard_dir`` also runs consensus
+over a write-ahead log (``consensus/wal.py``) kept in that directory, one file
+per height: ``wal-<validator key>-<height>.log``.  The consensus core has its
+round, its proposals, its votes and above all its *lock* on disk before it
+releases the message that depends on them, and a driver built over the same
+directory continues exactly where the last one stopped: same round, same
+lock, the same signatures sent again.  Without the log a restarted validator
+knows from the sign guard that it voted but not for what, and votes nil until
+somebody shows it a quorum; a validator that is a quorum by itself would then
+never decide that height again.
+
+* The log of a height is closed when its block is stored and removed one
+  block later (so that it is still there if the store turns out to have lost
+  its last block), and at start every log of this validator for a height the
+  store already has is removed.
+* If the log cannot be written, the core stops signing for that height (it
+  still follows and decides); if the log for a new height cannot be opened,
+  the node follows that height without its key.  Either way ``wal_failed`` is
+  true and ``wal_error`` says why, the chain goes on, and the next height
+  starts with a new log and a validator that signs again.
+* A log that is damaged when the driver is *constructed* raises
+  ``StorageError``: the operator must look.  Removing the file is safe (the
+  validator then starts from the sign guard alone, as described above).
+* The log is locked while it is open.  One validator key in one guard
+  directory belongs to one driver: constructing a second one over them in the
+  same process **retires the first** (it is halted and its files are
+  released), which is what a restart inside one process needs; in another
+  process the constructor raises ``StorageError`` while the first is alive.
+  ``close()`` releases the files without waiting for anything.
+* ``use_wal=False`` gives the behaviour without a log.  A node without a
+  validator key, or with a key that is not in the validator set, or without a
+  ``guard_dir``, has none.
+
+**The mempool.**  ``submit_tx`` knows a transaction by its ``content_id``: a
+statement that is queued, or was recently committed, is not taken again under
+another signature.  (The pool's memory of committed transactions is hygiene;
+the rule that binds every node is the application's replay window, which
+``check_tx``, proposal validation and block application all apply.)  What
+``check_tx`` refuses is remembered (bounded) until the next block, so that
+refusing it again is cheap: for the very same bytes a dictionary lookup, with
+no signature check.  After every block the
+pool is told (``Mempool.block_committed``: transactions that waited too long
+are dropped) and up to ``revalidate_per_block`` pending transactions, least
+recently checked first, are validated again against the new state; the ones
+that fail are removed.  ``stale_dropped`` counts both.
+
+**Misbehaviour.**  ``evidence`` (two votes in one slot) and
+``proposal_evidence`` (two proposals for one round) are proofs anybody can
+check with ``consensus.verify_evidence``.  The driver collects them from the
+core of every height, including the one that is not started yet, and keeps
+the newest ``MAX_EVIDENCE_KEPT`` of each kind from past heights.  Nothing is
+done with them here: they are for the operator and the layer above.
 
 **Failure.**  If storing or applying a decided block fails, the driver halts:
 every later call raises ``ChainError``.  Build a new driver over the same
@@ -56,12 +138,18 @@ never reached the store is kept in ``unstored`` and can be given to the new
 driver with ``on_block``; otherwise the node gets it from its peers like any
 block it missed.
 
-One case has no peers to help: a validator that holds a quorum by itself (a
-one-validator chain).  If it loses a block it has already precommitted (the
-process dies between the signature and the store), the restarted consensus
-core knows from the sign guard that it voted but not for what, votes nil from
-then on, and the height is never decided.  That needs a durable lock in the
-consensus layer; this module cannot repair it.
+A validator that holds a quorum by itself (a one-validator chain) has no
+peers to get such a block from, and does not need them: its lock is in the
+write-ahead log, so the new driver proposes the same block again and decides
+it.  (With ``use_wal=False``, or without a ``guard_dir``, that height would
+never be decided.)
+
+**Restart points.**  Between the decision and the store: above.  Between the
+store and the application: the new driver replays the block from the store.
+Between the application and the snapshot, or in the middle of writing one:
+an older snapshot is used and the blocks after it are replayed; a partly
+written snapshot has another name and is removed.  After the snapshot and
+before the log is retired: the stale log is removed at start.
 """
 
 from __future__ import annotations
@@ -69,6 +157,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import weakref
 from typing import Callable, Optional, Union
 
 from ..codec import MAX_SAFE_INT
@@ -82,13 +171,17 @@ from .consensus import (
     ConsensusCore,
     Decide,
     Decision,
+    DuplicateProposalEvidence,
     DuplicateVoteEvidence,
+    Evidence,
     Proposal,
     ScheduleTimeout,
     SignGuard,
     Timeout,
     TimeoutConfig,
     Vote,
+    WriteAheadLog,
+    verify_proposal,
 )
 from .genesis import Genesis, read_file_bounded, write_file_atomic
 from .mempool import Mempool, MempoolFull
@@ -98,18 +191,28 @@ from .tx import Tx
 
 NEW_HEIGHT = "new_height"
 DEFAULT_SNAPSHOTS_KEPT = 2
-MAX_EVIDENCE_KEPT = 1000
+MAX_EVIDENCE_KEPT = 1000  # of each kind, from past heights
+DEFAULT_REVALIDATE_PER_BLOCK = 16
 
 _LOG = logging.getLogger(__name__)
 _SNAPSHOT_RE = re.compile(r"state-([0-9]{12})\.snap")
 _SNAPSHOT_TMP_RE = re.compile(r"state-[0-9]{12}\.snap\.[0-9a-f]{16}\.tmp")
 _DECODED_BLOCKS_KEPT = 8
+_PROPOSAL_NOTES_KEPT = 512  # (height, round, block) -> valid_round, for the current and the next height
+_WAL_RE = re.compile(r"wal-([0-9a-f]{64})-([0-9]{12})\.log")
 
 PathLike = Union[str, "os.PathLike[str]"]
+
+# (guard directory, validator key) -> the driver that signs with them in this process.
+_LIVE: "weakref.WeakValueDictionary[tuple[str, bytes], ChainDriver]" = weakref.WeakValueDictionary()
 
 
 def _snapshot_name(height: int) -> str:
     return f"state-{height:012d}.snap"
+
+
+def _wal_name(public_key: bytes, height: int) -> str:
+    return f"wal-{public_key.hex()}-{height:012d}.log"
 
 
 class ChainDriver:
@@ -129,16 +232,26 @@ class ChainDriver:
         snapshot_dir: Optional[PathLike] = None,
         snapshot_every: int = 1,
         snapshots_kept: int = DEFAULT_SNAPSHOTS_KEPT,
+        use_wal: bool = True,
+        revalidate_per_block: int = DEFAULT_REVALIDATE_PER_BLOCK,
     ) -> None:
         """Restore the application from ``store`` (and ``snapshot_dir``) and get ready for the next height.
 
         ``key`` is the validator key, or ``None`` for a node that only
-        follows.  ``guard_dir`` holds the validator's sign guard file; with
-        ``None`` the guard lives in memory and does not protect a restart.
+        follows.  ``guard_dir`` holds the validator's sign guard file and its
+        consensus write-ahead log; with ``None`` the guard lives in memory,
+        there is no log, and nothing protects a restart.  ``use_wal=False``
+        keeps the guard file and leaves the log out.
         ``app`` must have its handlers registered and be at height 0 (or
         already hold the state of a stored block).  A snapshot is written
         every ``snapshot_every`` heights and the newest ``snapshots_kept``
-        are kept.
+        are kept.  After every block up to ``revalidate_per_block`` pending
+        transactions are validated again (0: none).
+
+        Raises ``StorageError`` if the guard directory, the sign guard or the
+        write-ahead log of the current height cannot be used.  Retires an
+        earlier driver of this process that uses the same key in the same
+        ``guard_dir`` (module docstring, "The write-ahead log").
         """
         if not isinstance(genesis, Genesis):
             raise ChainError("ChainDriver needs the genesis document")
@@ -157,6 +270,10 @@ class ChainDriver:
         for number in (snapshot_every, snapshots_kept):
             if isinstance(number, bool) or not isinstance(number, int) or number < 1:
                 raise ChainError("snapshot_every and snapshots_kept must be positive integers")
+        if not isinstance(use_wal, bool):
+            raise ChainError("use_wal must be True or False")
+        if isinstance(revalidate_per_block, bool) or not isinstance(revalidate_per_block, int) or revalidate_per_block < 0:
+            raise ChainError("revalidate_per_block must be a non-negative integer")
 
         self._genesis = genesis
         self._store = store
@@ -168,10 +285,20 @@ class ChainDriver:
         self._snapshot_dir = None if snapshot_dir is None else os.fspath(snapshot_dir)
         self._snapshot_every = snapshot_every
         self._snapshots_kept = snapshots_kept
+        self._revalidate_per_block = revalidate_per_block
         self._halted: Optional[str] = None
         self._evidence: list[DuplicateVoteEvidence] = []
+        self._proposal_evidence: list[DuplicateProposalEvidence] = []
         self._decoded: dict[bytes, Block] = {}
         self._next: Optional[ConsensusCore] = None
+        self._wal_dir: Optional[str] = None  # where the logs are; None: this node has none
+        self._wals: dict[int, WriteAheadLog] = {}  # height -> its open log
+        self._wal_errors: dict[int, str] = {}  # height -> why this node does not sign at it
+        self._slot: Optional[tuple[str, bytes]] = None  # our entry in _LIVE
+        self._rejects_from: Optional[int] = None  # the time of the first rejection the pool remembers
+        # (height, round, block hash) -> the valid_round of the first proposal for them that
+        # the round's proposer signed; see _note_proposal
+        self._proposal_rounds: dict[tuple[int, int, bytes], int] = {}
 
         #: Height of the snapshot the state was restored from (0: none was used).
         self.restored_from = 0
@@ -183,15 +310,18 @@ class ChainDriver:
         self.snapshot_error: Optional[str] = None
         #: The final block and commit that could not be stored when the driver halted, if any.
         self.unstored: Optional[tuple[Block, Commit]] = None
+        #: Pending transactions dropped because they went stale or waited too long.
+        self.stale_dropped = 0
 
         self._guard = SignGuard(None)
+        guard_directory: Optional[str] = None
         if key is not None and guard_dir is not None:
             directory = os.fspath(guard_dir)
             try:
                 os.makedirs(directory, exist_ok=True)
             except OSError as exc:
                 raise StorageError(f"could not create {directory}: {exc}") from exc
-            self._guard = SignGuard(os.path.join(directory, f"signguard-{key.public_key.hex()}.json"))
+            guard_directory = directory
         if self._snapshot_dir is not None:
             try:
                 os.makedirs(self._snapshot_dir, exist_ok=True)
@@ -199,7 +329,92 @@ class ChainDriver:
                 raise StorageError(f"could not create {self._snapshot_dir}: {exc}") from exc
 
         self._restore()
-        self._core = self._new_core(self._store.height + 1)
+
+        # Only now, with everything else in order, take the key over from an earlier driver.
+        if key is not None and guard_directory is not None:
+            # (read the guard first: if it is damaged, nothing has been taken from anybody yet)
+            guard = SignGuard(os.path.join(guard_directory, f"signguard-{key.public_key.hex()}.json"))
+            self._slot = (os.path.realpath(guard_directory), key.public_key)
+            self._retire_predecessor()
+            self._guard = guard
+            if use_wal and key.public_key in genesis.validators:
+                self._wal_dir = guard_directory
+                self._remove_wals(self._store.height)
+        try:
+            self._core = self._new_core(self._store.height + 1, strict=True)
+        except BaseException:
+            self._release()
+            raise
+
+    # -- one key, one guard directory, one driver ------------------------------------
+
+    def _retire_predecessor(self) -> None:
+        assert self._slot is not None
+        earlier = _LIVE.get(self._slot)
+        if earlier is not None and earlier is not self:
+            earlier._release()
+            if earlier._halted is None:
+                earlier._halted = "another driver took over this validator's guard directory"
+        _LIVE[self._slot] = self
+
+    def _release(self) -> None:
+        """Close the write-ahead logs and give up the claim on the guard directory."""
+        for wal in self._wals.values():
+            wal.close()
+        self._wals.clear()
+        if self._slot is not None and _LIVE.get(self._slot) is self:
+            del _LIVE[self._slot]
+
+    def close(self) -> None:
+        """Stop this driver for good and release its write-ahead log.
+
+        Every later call raises ``ChainError``.  The block store is the
+        caller's and is not closed.  Closing twice is harmless.
+        """
+        self._release()
+        if self._halted is None:
+            self._halted = "the driver was closed"
+
+    def _halt(self, reason: str) -> None:
+        self._halted = reason
+        self._release()  # nothing is signed any more: let a new driver have the log
+
+    # -- the write-ahead log -----------------------------------------------------------
+
+    def _wal_path(self, height: int) -> Optional[str]:
+        if self._wal_dir is None or self._key is None:
+            return None
+        return os.path.join(self._wal_dir, _wal_name(self._key.public_key, height))
+
+    def _remove_wals(self, up_to: int) -> None:
+        """Close and delete this validator's logs for heights ``<= up_to``.  Best effort."""
+        if self._wal_dir is None or self._key is None:
+            return
+        for height in [h for h in self._wals if h <= up_to]:
+            self._wals.pop(height).close()
+        mine = self._key.public_key.hex()
+        try:
+            names = os.listdir(self._wal_dir)
+        except OSError as exc:
+            _LOG.warning("could not list %s to remove old write-ahead logs: %s", self._wal_dir, exc)
+            return
+        for name in names:
+            match = _WAL_RE.fullmatch(name)
+            if match and match.group(1) == mine and int(match.group(2)) <= up_to:
+                try:
+                    os.unlink(os.path.join(self._wal_dir, name))
+                except OSError as exc:
+                    _LOG.warning("could not remove the old write-ahead log %s: %s", name, exc)
+
+    def _note_wal_failure(self) -> None:
+        """Record (once per height) that a core has stopped signing because of its log."""
+        for core in (self._core, self._next):
+            if core is not None and core.wal_failed and core.height not in self._wal_errors:
+                self._wal_errors[core.height] = (
+                    f"the write-ahead log could not be written at height {core.height}: "
+                    "this validator does not sign again before the next height"
+                )
+                _LOG.error("%s", self._wal_errors[core.height])
 
     # -- restoring the state -----------------------------------------------------
 
@@ -254,6 +469,10 @@ class ChainDriver:
                 or app.last_block_hash not in (None, block.hash())
             ):
                 raise ChainError(f"the application does not hold the state of stored block {app.height}")
+        # The application refuses a transaction that is in one of the last blocks.  It knows
+        # the blocks it executes; the ones under a restored state it must be told.
+        for height in range(max(1, app.height - app.replay_window + 1), app.height + 1):
+            app.note_committed(height, [tx.content_id for tx in store.get_block(height).txs])
         for block, _ in store.iter_blocks(app.height + 1):
             try:
                 app.apply_block(block)
@@ -276,9 +495,10 @@ class ChainDriver:
             for name in os.listdir(directory):  # left behind by a crash in the middle of a write
                 if _SNAPSHOT_TMP_RE.fullmatch(name):
                     os.unlink(os.path.join(directory, name))
-        except (StorageError, OSError) as exc:
+        except Exception as exc:
             # The block is safely in the store; a missing snapshot only makes the next restart slower.
-            self.snapshot_error = str(exc)
+            # (Anything, not only I/O errors: a state too large for memory must not stop the chain.)
+            self.snapshot_error = str(exc) or type(exc).__name__
             _LOG.warning("could not write the state snapshot for height %d: %s", height, exc)
 
     # -- read-only views -----------------------------------------------------------
@@ -311,9 +531,37 @@ class ChainDriver:
 
     @property
     def evidence(self) -> tuple[DuplicateVoteEvidence, ...]:
-        """Proofs of double voting seen so far (the newest ``MAX_EVIDENCE_KEPT`` of past heights)."""
+        """Proofs of double voting seen so far, oldest first: the newest ``MAX_EVIDENCE_KEPT``
+        of past heights, then everything from the heights being decided."""
         upcoming = () if self._next is None else self._next.evidence
         return tuple(self._evidence) + self._core.evidence + upcoming
+
+    @property
+    def proposal_evidence(self) -> tuple[DuplicateProposalEvidence, ...]:
+        """Proofs that a proposer signed two different proposals for one round, kept like ``evidence``."""
+        upcoming = () if self._next is None else self._next.proposal_evidence
+        return tuple(self._proposal_evidence) + self._core.proposal_evidence + upcoming
+
+    @property
+    def all_evidence(self) -> tuple[Evidence, ...]:
+        """``evidence`` followed by ``proposal_evidence``; each item passes ``verify_evidence``."""
+        return self.evidence + self.proposal_evidence
+
+    @property
+    def wal_path(self) -> Optional[str]:
+        """The write-ahead log of the height being decided, or ``None`` if this node keeps none."""
+        return self._wal_path(self._core.height)
+
+    @property
+    def wal_error(self) -> Optional[str]:
+        """Why this validator is not signing at the current height because of its log, or ``None``."""
+        self._note_wal_failure()
+        return self._wal_errors.get(self._core.height)
+
+    @property
+    def wal_failed(self) -> bool:
+        """True while this validator is silent at the current height because its log failed."""
+        return self.wal_error is not None
 
     @property
     def halted(self) -> Optional[str]:
@@ -396,6 +644,7 @@ class ChainDriver:
                 )
         finally:
             self._mempool.remove([tx.tx_id for tx in rejected])
+            self.stale_dropped += len(rejected)
 
     def make_value(self, height: int, round_: int) -> bytes:
         """A new block for ``height``, encoded.  Empty bytes (no proposal) if none can be built."""
@@ -416,26 +665,85 @@ class ChainDriver:
             block = self._decode(value)
             if block is None or block.header.height != height or height != self._store.height + 1:
                 return False
-            if block.header.time_ms > self._now() + self._genesis.params.max_clock_drift_ms:
-                return False  # from too far in the future
-            self._app.validate_block(block, prev_hash=self._store.tip_hash)
+            if isinstance(round_, bool) or not isinstance(round_, int) or round_ < 0:
+                return False
+            self._app.validate_proposal(
+                block,
+                prev_hash=self._store.tip_hash,
+                now_ms=self._now(),
+                round_=round_,
+                valid_round=self._proposal_rounds.get((height, round_, block.hash())),
+            )
             return True
         except MediVoteError:
             return False
 
+    def _note_proposal(self, proposal: Proposal) -> None:
+        """Remember whether ``proposal`` offers its block as new or carries it forward.
+
+        ``validate_value`` is not told, and needs it to judge ``header.proposer``.
+        Only a proposal signed by the proposer of its round counts (anybody can
+        send one with another ``valid_round``), and the first one for a round
+        and block stays: the consensus core keeps the first one too.  Bounded;
+        beyond the bound ``validate_value`` falls back to the weaker rule.
+        Never raises.
+        """
+        try:
+            if len(self._proposal_rounds) >= _PROPOSAL_NOTES_KEPT:
+                return
+            height, round_ = proposal.height, proposal.round
+            if isinstance(round_, bool) or not isinstance(round_, int) or round_ < 0:
+                return
+            if proposal.proposer != self._genesis.validators.proposer(height, round_):
+                return
+            value_id = self.value_id(proposal.value)
+            if value_id is None or (height, round_, value_id) in self._proposal_rounds:
+                return
+            if verify_proposal(proposal, self._genesis.chain_id, value_id, self._genesis.params.max_block_bytes):
+                self._proposal_rounds[(height, round_, value_id)] = proposal.valid_round
+        except MediVoteError:
+            return
+
     # -- moving from one height to the next --------------------------------------------
 
-    def _new_core(self, height: int) -> ConsensusCore:
+    def _make_core(self, height: int, key: Optional[SigningKey], wal: Optional[WriteAheadLog]) -> ConsensusCore:
         return ConsensusCore(
             chain_id=self._genesis.chain_id,
             height=height,
             validators=self._genesis.validators,
-            key=self._key,
+            key=key,
             app=self,
             sign_guard=self._guard,
             timeouts=self._timeouts,
             max_value_bytes=self._genesis.params.max_block_bytes,
+            wal=wal,
         )
+
+    def _new_core(self, height: int, *, strict: bool = False) -> ConsensusCore:
+        """The core of ``height``, over its write-ahead log if this node keeps one.
+
+        If the log cannot be used: with ``strict`` the ``StorageError`` is
+        raised (the constructor); otherwise the core is given no key, so the
+        node follows this height without signing, and ``wal_error`` says so.
+        """
+        path = self._wal_path(height)
+        if path is None:
+            return self._make_core(height, self._key, None)
+        wal: Optional[WriteAheadLog] = None
+        try:
+            # The log must take any value the core takes: a block of the chain's largest size.
+            wal = WriteAheadLog(path, max_value_bytes=self._genesis.params.max_block_bytes)
+            core = self._make_core(height, self._key, wal)  # replays the log
+        except StorageError as exc:
+            if wal is not None:
+                wal.close()
+            if strict:
+                raise
+            self._wal_errors[height] = f"the write-ahead log for height {height} cannot be used: {exc}"
+            _LOG.error("%s; following this height without signing", self._wal_errors[height])
+            return self._make_core(height, None, None)
+        self._wals[height] = wal
+        return core
 
     def _check_running(self) -> None:
         if self._halted is not None:
@@ -456,21 +764,17 @@ class ChainDriver:
             # block, or with a decision of our own core (which is delivered only once),
             # leaves this object out of step with the disk.
             if stored or own_decision or isinstance(exc, StorageError):
-                self._halted = f"block {height} could not be committed: {exc}"
                 if not stored:
                     self.unstored = (block, commit)
+                self._halt(f"block {height} could not be committed: {exc}")
             raise
-        self._mempool.mark_committed([tx.tx_id for tx in block.txs])
-        self._write_snapshot(height)
-
-        self._evidence.extend(self._core.evidence)
-        del self._evidence[:-MAX_EVIDENCE_KEPT]
-        upcoming, self._next = self._next, None
-        if upcoming is not None and upcoming.height == height + 1:
-            self._core = upcoming  # it already holds the messages that arrived early
-        else:
-            self._core = self._new_core(height + 1)
-        self._decoded.clear()
+        try:
+            self._move_on(block)
+        except BaseException as exc:
+            # The block is stored and applied but this object did not get to the next height.
+            # Left alone it would wait for ever without saying so.
+            self._halt(f"block {height} was committed but the driver could not go on: {exc}")
+            raise
 
         interval = self._genesis.params.block_interval_ms
         try:
@@ -479,11 +783,62 @@ class ChainDriver:
             delay = interval
         return ScheduleTimeout(Timeout(height + 1, 0, NEW_HEIGHT), delay)
 
+    def _move_on(self, block: Block) -> None:
+        """Everything between a block being applied and the next height being ready."""
+        height = block.header.height
+        self._after_block(block)
+        self._write_snapshot(height)
+
+        self._note_wal_failure()
+        self._evidence.extend(self._core.evidence)
+        self._proposal_evidence.extend(self._core.proposal_evidence)
+        # (``del items[:-0]`` would empty the list, hence the max)
+        del self._evidence[: max(0, len(self._evidence) - MAX_EVIDENCE_KEPT)]
+        del self._proposal_evidence[: max(0, len(self._proposal_evidence) - MAX_EVIDENCE_KEPT)]
+        # The log of this height has done its work.  It is closed now and deleted one block
+        # later: if the store turns out to have lost this block, the lock is still on disk.
+        finished = self._wals.pop(height, None)
+        if finished is not None:
+            finished.close()
+        self._remove_wals(height - 1)
+        for old in [h for h in self._wal_errors if h <= height]:
+            del self._wal_errors[old]
+        upcoming, self._next = self._next, None
+        if upcoming is not None and upcoming.height == height + 1:
+            self._core = upcoming  # it already holds the messages that arrived early
+        else:
+            self._core = self._new_core(height + 1)
+        self._decoded.clear()
+        for past in [key for key in self._proposal_rounds if key[0] <= height]:
+            del self._proposal_rounds[past]
+
+    def _after_block(self, block: Block) -> None:
+        """Bring the mempool up to date with a block that was just applied.  Never raises."""
+        pool = self._mempool
+        try:
+            self._rejects_from = None
+            self.stale_dropped += len(pool.block_committed(block.txs))
+            if self._revalidate_per_block:
+                time_ms = self._next_block_time()
+                stale: list[Tx] = []
+                for tx in pool.due_for_recheck(self._revalidate_per_block):
+                    try:
+                        self._app.check_tx(tx, time_ms=time_ms)
+                    except ValidationError:
+                        stale.append(tx)
+                    else:
+                        pool.mark_checked(tx)
+                pool.remove(stale)
+                self.stale_dropped += len(stale)
+        except Exception:  # the block is committed; a mempool that misbehaves must not undo that
+            _LOG.warning("could not bring the mempool up to date after block %d", block.header.height, exc_info=True)
+
     def _on_decision(self, decision: Decision) -> ScheduleTimeout:
         block = self._decode(decision.value)
         if block is None or decision.height != self._store.height + 1 or block.header.height != decision.height:
-            self._halted = f"consensus decided something that is not block {self._store.height + 1}"
-            raise ChainError(self._halted)
+            reason = f"consensus decided something that is not block {self._store.height + 1}"
+            self._halt(reason)
+            raise ChainError(reason)
         return self._commit(block, decision.commit, own_decision=True)
 
     def _handle(self, actions: list[Action]) -> list[Action]:
@@ -493,6 +848,7 @@ class ChainDriver:
             out.append(action)
             if isinstance(action, Decide):
                 out.append(self._on_decision(action.decision))
+        self._note_wal_failure()
         return out
 
     # -- entry points ----------------------------------------------------------------------
@@ -518,6 +874,7 @@ class ChainDriver:
         elif height != core.height:
             return []
         if isinstance(message, Proposal):
+            self._note_proposal(message)
             return self._handle(core.on_proposal(message))
         return self._handle(core.on_vote(message))
 
@@ -538,17 +895,48 @@ class ChainDriver:
         Raises ``ValidationError`` if it is invalid or already in a block,
         and ``MempoolFull`` (a ``ValidationError``) if there is no room.
         Submitting a transaction that is already queued does nothing.
+
+        "Already" goes by ``Tx.content_id``: the same statement by the same
+        sender under another signature is the same transaction (a copy whose
+        signature does not verify is refused, not ignored).  A transaction
+        that was refused since the last block is refused again without being
+        validated again; the message then starts with "rejected recently".
+        For the very same bytes that costs two dictionary lookups: neither
+        the signature nor the handler is looked at.
         """
         if not isinstance(tx, Tx):
             raise ValidationError("not a transaction")
-        if tx.tx_id in self._mempool:
+        pool = self._mempool
+        if tx.tx_id in pool:
             return
-        if self._mempool.was_committed(tx.tx_id):
+        if pool.was_committed(tx.tx_id):
             raise ValidationError("transaction is already in a block")
-        if not self._mempool.has_room_for(tx):
+        # A rejection is good for the state and, roughly, the time it was made at: all of them go
+        # with every block (``Mempool.block_committed``) and when the clock has moved a block interval.
+        now = self._next_block_time()
+        if self._rejects_from is None or not 0 <= now - self._rejects_from < self._genesis.params.block_interval_ms:
+            pool.forget_rejects()
+            self._rejects_from = now
+        refused = pool.rejected_by_id(tx.tx_id)  # these very bytes again: not even a signature check
+        if refused is not None:
+            raise ValidationError(f"rejected recently: {refused}")
+        forged = tx.is_signed and not tx.signature_valid()  # shares its content id with the real one
+        if not forged:
+            if tx.content_id in pool:
+                return
+            if pool.was_committed(tx):
+                raise ValidationError("transaction is already in a block")
+            refused = pool.rejected_reason(tx)  # the same statement under another signature
+            if refused is not None:
+                raise ValidationError(f"rejected recently: {refused}")
+        if not pool.has_room_for(tx):
             raise MempoolFull("the mempool is full")
-        self._app.check_tx(tx, time_ms=self._next_block_time())
-        if not self._mempool.add(tx):
+        try:
+            self._app.check_tx(tx, time_ms=now)
+        except ValidationError as exc:
+            pool.remember_reject(tx, str(exc))
+            raise
+        if not pool.add(tx):
             raise MempoolFull("the mempool is full")
 
     def on_block(self, block: Block, commit: Commit) -> list[Action]:

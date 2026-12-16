@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { taggedHash } from '../js/medivote/codec.mjs';
-import { EncodingError } from '../js/medivote/errors.mjs';
 import { G, INFINITY, N, baseMul, hashToPoint, randomScalar, scalarInv, scalarToHex } from '../js/medivote/group.mjs';
 import { concatBytes, sha512 } from '../js/medivote/hash.mjs';
 import {
@@ -87,8 +86,11 @@ test('prove rejects a bad witness or base', () => {
   throwsCrypto(() => dleqProve(5n, G, INFINITY, u('c')));
   throwsCrypto(() => dleqProve(5n, INFINITY, H, u('c')));
   throwsCrypto(() => dleqProve(5n, G, G.toBytes(), u('c')));
-  assert.throws(() => schnorrProve(5n, 'not bytes'), EncodingError);
-  assert.throws(() => dleqProve(5n, G, H, 'not bytes'), EncodingError);
+  // Changed by the review: these asserted EncodingError (the hash function's
+  // complaint, three calls down).  The Python provers raise CryptoError
+  // ("context must be bytes") and the JavaScript ones now do the same.
+  throwsCrypto(() => schnorrProve(5n, 'not bytes'));
+  throwsCrypto(() => dleqProve(5n, G, H, 'not bytes'));
 });
 
 test('dleq accepts the honest proof and rejects everything else', () => {

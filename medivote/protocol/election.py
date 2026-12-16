@@ -16,7 +16,7 @@ the first one broken):
 * ``chain_id`` matches ``^[a-z0-9][a-z0-9-]{0,31}$`` (the chain's own rule);
 * ``title`` is 1 to 200 characters of clean text;
 * 2 to 64 candidates with distinct names, each 1 to 100 characters of clean
-  text;
+  text (lengths are counted in code points, not UTF-16 units);
 * ``ballot_mode`` is one of :data:`BALLOT_MODES`, ``tally_rule`` one of
   ``medivote.tally.RULES``, ``allow_truncation`` a ``bool``;
 * mode ``pairwise`` allows at most :data:`MAX_PAIRWISE_CANDIDATES` candidates,
@@ -34,8 +34,23 @@ every node and must not depend on which Python version a node runs.  A clean
 string has no lone surrogates, none of the control characters U+0000-U+001F
 and U+007F-U+009F, no line or paragraph separator (U+2028, U+2029), none of
 the bidirectional formatting controls (U+061C, U+200E, U+200F, U+202A-U+202E,
-U+2066-U+2069), none of the invisible characters U+200B, U+2060 and U+FEFF,
-and does not start or end with a space character.
+U+2066-U+2069, and the deprecated U+206A-U+206F), none of the invisible
+characters U+200B, U+2060 and U+FEFF, none of the further invisible or filler
+characters listed in ``_INVISIBLE_RANGES`` (soft hyphen, combining grapheme
+joiner, Hangul and Khmer fillers, Mongolian variation selectors, invisible
+operators, annotation, shorthand and musical controls, tag characters and the
+variation selector supplement), no noncharacter (U+FDD0-U+FDEF and every code
+point ending in FFFE or FFFF), and does not start or end with a space
+character (U+2800, the blank Braille pattern, counts as one).
+
+Three characters are invisible but needed inside ordinary text, so they are
+allowed with conditions: the zero width non-joiner and joiner (U+200C, U+200D:
+Persian, Indic scripts, emoji sequences) and the variation selectors
+U+FE00-U+FE0F (emoji presentation).  None of them may be the first character
+of a string, a joiner may not be the last, and two candidate names that
+differ only in these characters count as the same name.  Without the last
+rule ``"Alice"`` and ``"Ali<U+200D>ce"`` would be two candidates no voter
+could tell apart.
 
 Known limits
 ------------
@@ -122,9 +137,35 @@ _FORMAT_CONTROLS = frozenset(
         0xFEFF,  # zero width no-break space / byte order mark
     }
 )
+# Further code points that show nothing (or a blank) on screen and have no
+# place in a title or a name.  Inclusive ranges, fixed here for the same reason
+# as the list above: validity must not depend on a Unicode table.
+_INVISIBLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
+    (0x115F, 0x1160),  # Hangul choseong and jungseong fillers
+    (0x17B4, 0x17B5),  # Khmer inherent vowels
+    (0x180B, 0x180F),  # Mongolian free variation selectors and vowel separator
+    (0x2061, 0x2064),  # invisible function application, times, separator, plus
+    (0x206A, 0x206F),  # deprecated formatting controls (symmetric swapping, shaping)
+    (0x3164, 0x3164),  # Hangul filler
+    (0xFDD0, 0xFDEF),  # noncharacters
+    (0xFFA0, 0xFFA0),  # halfwidth Hangul filler
+    (0xFFF0, 0xFFFB),  # unassigned specials and interlinear annotation controls
+    (0x1BCA0, 0x1BCA3),  # shorthand format controls
+    (0x1D173, 0x1D17A),  # musical formatting controls
+    (0xE0000, 0xE0FFF),  # tag characters and the variation selector supplement
+)
+# Invisible characters that ordinary text needs between visible ones: allowed
+# inside a string, never first, and ignored when names are compared.
+_JOINERS = frozenset({0x200C, 0x200D})
+_VARIATION_SELECTORS = frozenset(range(0xFE00, 0xFE10))
+_IGNORED_IN_COMPARISON = _JOINERS | _VARIATION_SELECTORS
 # Space characters a clean string may not start or end with (the remaining
 # white space of Unicode is already forbidden everywhere as a control).
-_SPACES = frozenset({0x0020, 0x00A0, 0x1680, *range(0x2000, 0x200B), 0x202F, 0x205F, 0x3000})
+_SPACES = frozenset(
+    {0x0020, 0x00A0, 0x1680, *range(0x2000, 0x200B), 0x202F, 0x205F, 0x2800, 0x3000}
+)
 
 
 def _is_int(value: object, low: int, high: int) -> bool:
@@ -137,7 +178,17 @@ def _forbidden(code_point: int) -> bool:
         or 0x7F <= code_point <= 0x9F
         or 0xD800 <= code_point <= 0xDFFF
         or code_point in _FORMAT_CONTROLS
+        or code_point & 0xFFFE == 0xFFFE  # U+FFFE, U+FFFF and their like in every plane
+        or any(low <= code_point <= high for low, high in _INVISIBLE_RANGES)
     )
+
+
+def _comparison_key(name: str) -> str:
+    """``name`` without the invisible characters clean text allows inside a string.
+
+    Two candidate names with the same key look the same to a voter.
+    """
+    return "".join(char for char in name if ord(char) not in _IGNORED_IN_COMPARISON)
 
 
 def _check_text(value: object, what: str, min_chars: int, max_chars: int) -> None:
@@ -152,6 +203,8 @@ def _check_text(value: object, what: str, min_chars: int, max_chars: int) -> Non
         raise ValidationError(f"{what} contains a control or invisible character")
     if value and (ord(value[0]) in _SPACES or ord(value[-1]) in _SPACES):
         raise ValidationError(f"{what} must not start or end with white space")
+    if value and (ord(value[0]) in _IGNORED_IN_COMPARISON or ord(value[-1]) in _JOINERS):
+        raise ValidationError(f"{what} must not start or end with an invisible character")
 
 
 def is_chain_id(value: object) -> bool:
@@ -260,6 +313,10 @@ class ElectionConfig:
             _check_text(name, "candidate name", 1, MAX_NAME_CHARS)
         if len(set(candidates)) != len(candidates):
             raise ValidationError("candidate names must be distinct")
+        if len({_comparison_key(name) for name in candidates}) != len(candidates):
+            raise ValidationError(
+                "candidate names must be distinct: two differ only in invisible characters"
+            )
 
         if not isinstance(self.ballot_mode, str) or self.ballot_mode not in BALLOT_MODES:
             raise ValidationError("unknown ballot mode")

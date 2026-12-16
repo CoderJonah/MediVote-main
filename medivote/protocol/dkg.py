@@ -29,43 +29,167 @@ The ceremony, for trustees ``1..n`` with threshold ``t``
 
 Everything except :class:`TrusteeSession` is a pure function of public data.
 
-What the chain (the caller) must do
------------------------------------
-* Accept a commitment only from the trustee whose index it carries, only once,
-  and only if :func:`verify_commitment_msg` holds.  The proof of knowledge is
-  what stops the rogue-key attack (a late dealer publishing
-  ``X - sum(other C_0)`` so that the "joint" key is its own key ``X``).
-  :func:`ceremony_result` re-checks the proofs only when it is given the
-  election id; pass it.
-* Accept a shares message only from its dealer, only once, and only if
-  :func:`verify_shares_msg` holds.  A box that fails that check must never
-  reach a recipient: a box copied from another slot would make an honest
-  recipient's complaint decrypt somebody else's share for everyone.
-  :meth:`TrusteeSession.receive` and :func:`make_complaint` refuse such boxes
-  rather than complain about them.
-* Accept a complaint only from the trustee named as its complainer and only if
-  :func:`judge_complaint` does not return ``None``.  Both verdicts end the
-  ceremony: ``"dealer"`` because a dealer cheated, ``"complainer"`` because a
-  trustee has just made one of its own incoming shares public.  Nothing is
-  ever decrypted with a key from an aborted ceremony; a new election (a new
-  election id) starts a new one.
-* The election id must commit to the threshold, the number of trustees and
-  their transport keys (it is the hash of the election definition), and the
-  transport keys must be distinct.  Every hash and proof here is bound to the
-  election id, so nothing can be replayed between elections or between the
-  dealer and recipient slots of one election.
+What the chain must do, in this order
+-------------------------------------
+The functions here judge single messages.  The safety of the ceremony also
+depends on *who* sent a message, *when*, and *how often*, which only the chain
+knows.  Each numbered check below is necessary; the reason follows it.
+
+**Before the ceremony.**
+
+0. The election id commits to the threshold, the number of trustees and their
+   transport keys in index order (it is the hash of the election definition),
+   and the transport keys are distinct and none is the identity.  Every hash
+   and proof here is bound to the election id, so nothing can be replayed
+   between elections or between the slots of one election.  Nothing proves
+   that a trustee knows the secret of its transport key: one who does not can
+   open no box, can never complain and never has a final share (a loss of
+   availability, not of secrecy; see check 9).
+
+**Commitments** (one transaction from each trustee ``i``).
+
+1. The sender is trustee ``commitment.index`` and has no accepted commitment
+   yet.  The proof of knowledge binds a commitment to an index, not to a
+   person: anyone can make a valid commitment under any index.
+2. :func:`verify_commitment_msg` is true.  This proof is what stops the
+   rogue-key attack (a late dealer publishing ``X - sum(other C_0)`` so that
+   the "joint" key is its own key ``X``).
+3. When this is the last of the ``n`` commitments:
+   ``ceremony_result(threshold, n, commitments, election_id=election_id)``
+   does not raise.  If it raises, refuse this commitment.  Only the constant
+   term has a proof, so the last dealer can publish higher coefficients that
+   cancel the others' (or make one trustee's verification key the identity);
+   such a commitment passes check 2, :meth:`TrusteeSession.receive` then
+   raises instead of complaining (for every honest trustee, or for the one
+   whose key is the identity), and without this check the ceremony stalls
+   with nobody named.  An honest last dealer triggers it with negligible
+   probability.
+
+**Shares** (one transaction from each dealer).
+
+4. All ``n`` commitments are accepted, the sender is trustee
+   ``shares.dealer`` and has no accepted shares message yet.
+5. :func:`verify_shares_msg` is true, with the election's transport keys.  A
+   box that fails it must never reach a recipient: a box copied from another
+   slot would make an honest recipient's complaint decrypt somebody else's
+   share for everyone.  :meth:`TrusteeSession.receive` and
+   :func:`make_complaint` refuse such boxes rather than complain about them.
+
+**Complaints** (any number, until the result is fixed).
+
+6. The dealer's shares message is accepted, the ceremony has no verdict yet,
+   and the sender is trustee ``complaint.complainer``.
+7. :func:`judge_complaint`, given the commitment and the shares message that
+   were *accepted from* ``complaint.dealer``, does not return ``None``.
+   The judge re-runs checks 2 and 5 on what it is given and convicts nobody
+   on messages that fail them, but it cannot know *which* valid messages the
+   chain accepted: given another valid commitment under the dealer's index
+   (say, of an earlier attempt) it convicts an honest dealer.
+   ``None`` means "reject the transaction, change nothing".  Both verdicts end
+   the ceremony for good: ``"dealer"`` because a dealer cheated,
+   ``"complainer"`` because a trustee has just made one of its own incoming
+   shares public.  Nothing is ever decrypted with a key from an ended
+   ceremony; a new election (a new election id) starts a new one.  A
+   complaint is identified by ``(complainer, dealer)``, never by its bytes:
+   the complainer can make any number of different valid encodings of the
+   same complaint (the proof is randomised), and judging is a pure function,
+   so a replayed complaint gets the same verdict again.
+
+**Result.**
+
+8. Only with all ``n`` commitments and all ``n`` shares messages accepted, no
+   verdict, and after a complaint period that every honest trustee can meet:
+   the key and the verification keys are
+   ``ceremony_result(threshold, n, commitments, election_id=election_id)``,
+   computed once and stored.  Always pass ``election_id``: without it
+   :func:`ceremony_result` checks no proof of knowledge.
+9. Silence is not consent.  This module has no "my share is good" message, so
+   the chain cannot tell a satisfied trustee from an absent one.  A trustee
+   that never ran :meth:`TrusteeSession.receive` has no final share; if more
+   than ``n - threshold`` trustees are in that state when voting opens, no
+   ballot can ever be decrypted.  Before the key is used the chain should
+   have positive evidence from every trustee that it holds its share; this
+   module defines no message for that.
+
+What a trustee's own software must do
+-------------------------------------
+* Store :meth:`TrusteeSession.export_secret` *before* publishing the
+  commitment.  After :meth:`TrusteeSession.restore`, publish
+  :meth:`TrusteeSession.shares` only if ``session.commitment.coefficients``
+  equal the coefficients the chain accepted under this trustee's index.
+  ``restore`` cannot know what is on the chain: a blob of an earlier session
+  for the same seat restores cleanly, and its shares would convict this
+  trustee as a cheating dealer.  (``receive`` makes this comparison;
+  ``shares`` has nothing to compare with.)
+* Call :meth:`TrusteeSession.receive` only with messages from final blocks,
+  which the chain accepted under checks 1 to 5.  Shown a forged commitment for
+  a dealer beside that dealer's real box, ``receive`` returns a complaint that
+  opens the real, good share to everyone.
+* Publish every complaint ``receive`` returns.  Publish nothing when it
+  raises: that transcript is one the chain should not have accepted.
+* After restoring a finished session, check
+  ``base_mul(session.final_share())`` against this trustee's verification key
+  from :func:`ceremony_result`.  The final share inside a blob is protected by
+  nothing but the keystore's authentication.
+
+What a complaint reveals
+------------------------
+The shared point of one box and a zero-knowledge proof.  The point opens that
+box and any other box with the same ephemeral point and the same recipient
+key, whatever its slot or election.  Making such a sibling takes the
+ephemeral secret, so only the dealer (or someone the dealer gave it to) can,
+and they know the content anyway.  Every box with another ephemeral point or
+another recipient stays shut, in this election and in any other, even when
+transport keys are reused.  The dealer chose the ephemeral point and proved
+knowledge of its discrete log, so the complainer's answer
+``secret * ephemeral`` tells nobody anything new about the transport secret.
+
+Why fewer than ``threshold`` trustees learn nothing
+-------------------------------------------------
+This cannot be tested (a test can only show that particular attempts fail),
+so here is the argument, with the checks above assumed.  Let ``t - 1``
+trustees collude and let ``H`` be any honest dealer.
+
+* Of ``H``'s polynomial they hold their own ``t - 1`` shares ``f_H(j)``.  A
+  polynomial of degree ``t - 1`` has ``t`` coefficients, so for *every*
+  candidate constant term there is exactly one polynomial that agrees with
+  those shares: the shares alone say nothing about ``f_H(0)`` (Shamir).
+* The commitment adds ``a_k * G`` for every coefficient, which is what makes
+  the election key public.  Beyond ``f_H(0) * G`` itself it says nothing new:
+  the other points follow from that one and the ``t - 1`` shares.  The proof
+  of knowledge is zero knowledge, and its context separates it from every
+  other proof.
+* The boxes for honest recipients are sealed to keys the coalition has no
+  secret for, and they cannot be re-used as boxes of the coalition (each
+  carries a proof of knowledge of its ephemeral secret bound to its slot), so
+  no honest trustee can be made to open one of them in a complaint.
+* A complaint opens exactly one box.  An honest trustee complains only about
+  a share that failed the check, which its (dishonest) dealer knows anyway; a
+  colluding trustee can only open shares the coalition already holds.
+
+The election secret is the sum of all constant terms, so one honest dealer's
+unknown ``f_H(0)`` hides it: recovering it from the transcript means taking a
+discrete logarithm.  The same holds for an honest trustee's final share,
+which contains ``f_H`` at its own index.  What the tests do show: every set
+of ``t`` trustees decrypts, and what any smaller set combines opens nothing
+(``tests/unit/test_review_trustee.py``, questions 1, 4 and 7).
 
 Known limits
 ------------
 * **The last dealers can bias the key.**  In an ideal ceremony every dealer
   fixes its polynomial before seeing anyone else's commitment.  On a chain the
   commitments appear one after another, so a dealer who publishes late can try
-  many polynomials and keep the one that gives the joint key some property it
-  likes (say, a few chosen bits).  It cannot choose the key, learn the key or
-  learn anything about another trustee's share: this does **not** help it
-  decrypt, and fewer than ``t`` trustees still learn nothing.  A
-  commit-then-reveal round would remove the bias at the cost of another round;
-  it is not implemented.
+  many constant terms and keep the one that gives the joint key some property
+  it likes.  The cost is one point addition per attempt and one proof at the
+  end: about ``2**k`` additions fix ``k`` bits of the key (the review tests
+  fix 8 bits in a few hundred additions).  Any trustee can also veto a
+  finished key it dislikes by staying silent or complaining falsely, at the
+  price of a new election.
+  None of this lets it choose the key, learn the key or learn anything about
+  another trustee's share: it does **not** help it decrypt, and fewer than
+  ``t`` trustees still learn nothing.  A commit-then-reveal round (each
+  dealer first publishes a hash of its commitment) would remove the grinding
+  at the cost of another round and a new message type; it is not implemented.
 * **No robustness.**  One valid complaint, or one trustee who stays silent,
   stops the ceremony.  There is no disqualification and no continuing without
   the cheater.
@@ -76,7 +200,9 @@ Known limits
 * Restarting a session from :meth:`TrusteeSession.export_secret` reproduces
   the polynomial, the commitment (byte for byte) and the final share.  The
   sealed boxes of :meth:`TrusteeSession.shares` are encrypted afresh: the same
-  shares, different bytes.
+  shares, different bytes.  A restored session can never deal shares that
+  disagree with its *own* commitment: the commitment is recomputed from the
+  blob's polynomial and the blob's proof must verify for it.
 * The arithmetic is not constant time (see :mod:`medivote.crypto.group`), and
   Python cannot wipe secrets from memory.
 """
@@ -403,8 +529,10 @@ def judge_complaint(
 
     * ``None``: the complaint cannot be judged and must be rejected.  Its
       indices are not two different trustees, the messages given are not that
-      dealer's accepted commitment and shares message, or the proof that
-      ``complaint.shared`` is the box's shared point fails.
+      dealer's accepted commitment and shares message (they carry another
+      index, or fail :func:`verify_commitment_msg` or
+      :func:`verify_shares_msg`, which this function runs itself), or the
+      proof that ``complaint.shared`` is the box's shared point fails.
     * ``"dealer"``: the proven shared point opens nothing, or opens something
       that is not exactly the 32-byte share the dealer committed to for the
       complainer.  The dealer cheated.
@@ -444,14 +572,19 @@ def judge_complaint(
         _complaint_context(election_id, dealer, complainer, box),
     ):
         return None
+    if not verify_shares_msg(election_id, transport_keys, shares_of_dealer):
+        # Not a message the chain can have accepted from this dealer (check 5),
+        # so nobody is convicted on it.  A box copied from another slot, dealer
+        # or election "does not open" here through no fault of the dealer named,
+        # and the complainer can make a valid proof about any box it likes.
+        return None
     try:
         plaintext = kem.open_with_shared_point(
             recipient_key, complaint.shared, box, share_context(election_id, dealer, complainer)
         )
     except CryptoError:
-        # The box does not authenticate under its one true shared point, or
-        # (impossible for a message accepted with verify_shares_msg) it was
-        # never a valid box for this slot.  Either way the dealer published it.
+        # A box made for this slot (checked just above) that does not
+        # authenticate under its one true shared point: the dealer sealed junk.
         return VERDICT_DEALER
     if _share_from_plaintext(commitment_of_dealer, complainer, plaintext) is None:
         return VERDICT_DEALER

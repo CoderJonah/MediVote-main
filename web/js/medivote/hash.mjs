@@ -1,26 +1,56 @@
 // Synchronous SHA-256 and SHA-512, and small byte helpers.
 //
-// Web Crypto only offers asynchronous digests.  Hash-to-point and the ring
-// signature loop hash once per step, so they are far simpler (and can be
-// ported line for line from the Python reference) with a synchronous hash.
+// Why this module exists: Web Crypto only offers asynchronous digests
+// (`crypto.subtle.digest` returns a promise) and a browser has no synchronous
+// hash at all.  Hash-to-point, every Fiat-Shamir challenge, nonce derivation
+// and the ring signature walk hash once per step, in the middle of
+// synchronous arithmetic; with an asynchronous hash every proof function,
+// and everything that calls one, would have to become async and could be
+// interleaved with other code between steps.  A synchronous hash keeps them
+// simple and lets them be ported line for line from the Python reference.
 // The two functions here are plain FIPS 180-4 and are checked against Web
-// Crypto and against Node's own implementation in web/tests/hash.test.mjs.
+// Crypto and against Node's own implementation in web/tests/hash.test.mjs,
+// and, in web/tests/review_traps.test.mjs, against node:crypto for every
+// length from 0 to 300 bytes, around later block boundaries and on
+// multi-megabyte input.  Not checked by any test: inputs of 512 MiB or more,
+// where the bit length no longer fits in 32 bits (the code handles the high
+// word, see `padded`, but no test allocates that much).
 //
 // The round constants are not typed in: they are derived when the module
 // loads, as the standard defines them (fractional parts of the square and
 // cube roots of the first primes), with exact integer arithmetic.  A wrong
 // constant is therefore impossible to introduce by a typing mistake.
 //
-// These functions are not constant time with respect to the *length* of the
-// input, like every hash function; they branch on no data.
+// Timing: the running time depends on the *length* of the input, like every
+// hash function.  The code itself branches on no data, but that is all that
+// can be said: JavaScript makes no promise about timing, and nothing here
+// should be described as constant time.
 
 import { EncodingError } from './errors.mjs';
 
 // -- byte helpers -------------------------------------------------------------
 
-/** True for a Uint8Array (which includes Node's Buffer). */
+// The getter behind `%TypedArray%.prototype[Symbol.toStringTag]`, taken once
+// when the module loads.  It reads the internal type name of a typed array
+// and answers `undefined` for anything else, whatever that thing inherits
+// from or claims about itself.
+const TYPED_ARRAY_NAME = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+).get;
+
+/**
+ * True for a real Uint8Array (which includes Node's Buffer).
+ *
+ * `value instanceof Uint8Array` is not enough: `Object.create(Uint8Array
+ * .prototype)` passes it and then throws a TypeError the moment its length is
+ * read, and a Proxy can pass it too.  This asks the engine instead, so only an
+ * object that really is a byte view over a buffer gets through.  (Code running
+ * in the same page can still redefine properties of a real array; nothing in
+ * a library can defend against that.)
+ */
 export function isBytes(value) {
-  return value instanceof Uint8Array;
+  return ArrayBuffer.isView(value) && TYPED_ARRAY_NAME.call(value) === 'Uint8Array';
 }
 
 /** Concatenate byte arrays into one new Uint8Array. */
@@ -49,6 +79,7 @@ export function bytesEqual(a, b) {
 
 /** True iff the string has no unpaired surrogate (it has a UTF-8 encoding). */
 export function isWellFormed(text) {
+  if (typeof text !== 'string') return false;
   for (let i = 0; i < text.length; i++) {
     const unit = text.charCodeAt(i);
     if (unit >= 0xd800 && unit <= 0xdbff) {

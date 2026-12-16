@@ -33,6 +33,19 @@
 // * The secret key must stay on the voter's device.  This module never logs
 //   it and never puts it in an error message.
 //
+// Signer anonymity inside `sign`
+// ------------------------------
+// The nonce and every other member's response are derived with
+// `sigma.deriveNonce` from the secret key, 32 fresh random bytes, the
+// statement, the attempt number and the member's position, exactly as the
+// Python signer does.  They used to come straight from the random number
+// generator.  With a generator that is stuck, replayed or predictable that
+// made every other member's response a value the observer already knows (or
+// the same value several times over), and the one response that did not fit
+// was the signer's: the signature named the voter.  Derived this way, an
+// observer who knows the generator's whole output still cannot tell the
+// simulated responses from the real one without the secret key.
+//
 // Limits: anonymity holds inside the ring only; the key image is a
 // deterministic function of the secret key and the tag; the arithmetic is not
 // constant time (see group.mjs).
@@ -47,7 +60,6 @@ import {
   hashToPoint,
   modN,
   multiMul,
-  randomScalar,
   scalarFromHex,
   scalarToHex,
 } from './group.mjs';
@@ -57,6 +69,7 @@ import { challenge, deriveNonce } from './sigma.mjs';
 export const MAX_RING_SIZE = 1024;
 
 const LSAG = 'lsag'; // Fiat-Shamir and nonce tag of this proof type
+const LSAG_SIMULATED = LSAG + '/sim-response'; // derivation tag of the other members' responses
 const LINK_BASE = 'ring/link'; // hash-to-point tag of the per-election base H
 const RING_DIGEST = 'medivote/ring/digest';
 
@@ -110,6 +123,26 @@ function digestOf(encodings) {
   return taggedHash(RING_DIGEST, ...encodings);
 }
 
+/** Four-byte big-endian encoding of an attempt number or a ring position. */
+function be32(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value);
+  return out;
+}
+
+/** What `fromObj` would accept, for a signature already known to be genuine. */
+function wellFormed(signature) {
+  return (
+    Point.isPoint(signature.keyImage) &&
+    !signature.keyImage.isInfinity &&
+    isScalar(signature.c0) &&
+    Array.isArray(signature.responses) &&
+    signature.responses.length >= 1 &&
+    signature.responses.length <= MAX_RING_SIZE &&
+    signature.responses.every(isScalar)
+  );
+}
+
 // -- public helpers ----------------------------------------------------------------
 
 /**
@@ -148,6 +181,18 @@ export function keyImage(secret, linkTag) {
  * frozen and keeps its own frozen copy of the response array.
  */
 export class RingSignature {
+  // Present only on objects this constructor made; see `isRingSignature`.
+  #made = true;
+
+  /**
+   * True only for an object made by this constructor: frozen, with plain data
+   * properties and its own dense copy of the response array.  `instanceof`
+   * would also accept `Object.create(RingSignature.prototype)`.
+   */
+  static isRingSignature(value) {
+    return typeof value === 'object' && value !== null && #made in value;
+  }
+
   constructor(keyImage, c0, responses) {
     this.keyImage = keyImage;
     this.c0 = c0;
@@ -156,20 +201,12 @@ export class RingSignature {
   }
 
   _wellFormed() {
-    return (
-      Point.isPoint(this.keyImage) &&
-      !this.keyImage.isInfinity &&
-      isScalar(this.c0) &&
-      Array.isArray(this.responses) &&
-      this.responses.length >= 1 &&
-      this.responses.length <= MAX_RING_SIZE &&
-      this.responses.every(isScalar)
-    );
+    return wellFormed(this);
   }
 
   /** `{"c0": hex64, "key_image": hex66, "s": [hex64, ...]}`. */
   toObj() {
-    if (!this._wellFormed()) throw new CryptoError('ring signature cannot be encoded');
+    if (!wellFormed(this)) throw new CryptoError('ring signature cannot be encoded');
     return {
       c0: scalarToHex(this.c0),
       key_image: this.keyImage.toHex(),
@@ -205,7 +242,7 @@ export class RingSignature {
 
   equals(other) {
     return (
-      other instanceof RingSignature &&
+      RingSignature.isRingSignature(other) &&
       Point.isPoint(this.keyImage) &&
       this.keyImage.equals(other.keyImage) &&
       this.c0 === other.c0 &&
@@ -225,7 +262,8 @@ export class RingSignature {
  * The exported `sign` and `verify` use the real ones.  The tests use this to
  * rig a challenge to zero, which is the only way to exercise the checks that
  * guard against it.  Not part of the public API (index.mjs does not export
- * it).
+ * it).  `sources` is `{ challenge, deriveNonce }`; a `randomScalar` entry is
+ * still accepted and no longer used (see "Signer anonymity" above).
  */
 export function _withSources(sources) {
   /**
@@ -242,10 +280,19 @@ export function _withSources(sources) {
     return sources.challenge(LSAG, ...statement, left.toBytes(), right.toBytes());
   }
 
-  /** One run of the signing algorithm; `null` if it hit an unusable value. */
-  function attempt(statement, members, index, secret, base, image) {
+  /**
+   * One run of the signing algorithm; `null` if it hit an unusable value.
+   *
+   * Every scalar the signer picks, the nonce and the other members' responses
+   * alike, comes from `deriveNonce`: a hash of the secret key, fresh random
+   * bytes, the statement, the attempt number and (for a response) the
+   * member's position.  The work done and the randomness consumed are the
+   * same for every signer position.
+   */
+  function attempt(statement, members, index, secret, base, image, attemptNumber) {
     const size = members.length;
-    const nonce = sources.deriveNonce(secret, LSAG, ...statement);
+    const round = be32(attemptNumber);
+    const nonce = sources.deriveNonce(secret, LSAG, ...statement, round);
     let c = nextChallenge(statement, baseMul(nonce), base.mul(nonce));
     let c0 = 0n;
     const responses = new Array(size).fill(0n);
@@ -253,7 +300,7 @@ export function _withSources(sources) {
       const i = (index + step) % size;
       if (c === 0n) return null;
       if (i === 0) c0 = c;
-      const s = sources.randomScalar();
+      const s = sources.deriveNonce(secret, LSAG_SIMULATED, ...statement, round, be32(i));
       responses[i] = s;
       c = nextChallenge(
         statement,
@@ -294,9 +341,10 @@ export function _withSources(sources) {
     const base = linkBase(tag);
     const image = base.mul(x);
     const statement = [digestOf(encodings), tag, image.toBytes(), msg];
-    for (;;) {
-      // a second pass needs a hash or a response to come out as zero
-      const signature = attempt(statement, members, positions[0], x, base, image);
+    for (let attemptNumber = 0; ; attemptNumber = (attemptNumber + 1) % 4294967296) {
+      // a second pass needs a hash or a response to come out as zero; it
+      // derives everything again under a new attempt number
+      const signature = attempt(statement, members, positions[0], x, base, image, attemptNumber);
       if (signature !== null) return signature;
     }
   }
@@ -312,7 +360,7 @@ export function _withSources(sources) {
    */
   function verify(message, ring, signature, linkTag) {
     if (!isBytes(message) || !isBytes(linkTag)) return false;
-    if (!(signature instanceof RingSignature)) return false;
+    if (!RingSignature.isRingSignature(signature)) return false;
     let ringSnapshot;
     try {
       ringSnapshot = snapshot(ring);
@@ -323,7 +371,7 @@ export function _withSources(sources) {
     const { members, encodings } = ringSnapshot;
     const responses = signature.responses;
     if (!Array.isArray(responses) || responses.length !== members.length) return false;
-    if (!signature._wellFormed()) return false;
+    if (!wellFormed(signature)) return false;
     const tag = Uint8Array.from(linkTag);
     const base = linkBase(tag);
     const image = signature.keyImage;
@@ -344,7 +392,7 @@ export function _withSources(sources) {
   return { sign, verify };
 }
 
-const real = _withSources({ challenge, deriveNonce, randomScalar });
+const real = _withSources({ challenge, deriveNonce });
 
 export const sign = real.sign;
 export const verify = real.verify;

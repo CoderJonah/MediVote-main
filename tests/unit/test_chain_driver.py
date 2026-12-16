@@ -1075,15 +1075,8 @@ def test_a_lone_validator_can_be_handed_the_block_it_could_not_store(bench, toy1
     assert again.driver.store.get_block(3) == block
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="consensus/core.py and consensus/signguard.py: after a restart a validator that had precommitted is "
-    "'locked on an unknown value' (the guard keeps a digest, not the value) and prevotes nil until it sees a new "
-    "quorum of prevotes.  A validator that holds a quorum alone never sees one, so a one-validator chain whose "
-    "process dies between its precommit and the block store can never decide that height.  The lock (value and "
-    "round) has to be durable in the consensus layer.",
-)
+# This was a strict xfail until the driver ran consensus over a write-ahead log: with the sign guard
+# alone the restarted validator knew that it had precommitted but not what, and never decided again.
 def test_a_lone_validator_recovers_after_dying_between_its_precommit_and_the_store(bench, toy1, monkeypatch):
     run = solo(bench, toy1, 2)
     fail_the_next_append(monkeypatch, run.driver)  # the process "dies" here: the decision exists only in memory
@@ -1262,14 +1255,16 @@ def test_restart_with_an_application_that_already_holds_a_state(bench, toy1):
 
 
 def test_a_restarted_validator_does_not_sign_twice_for_one_round(bench, toy4):
+    # The sign guard alone (use_wal=False).  With the write-ahead log, which is the default, the
+    # validator continues in round 0 with the same messages: see test_review_runtime.py.
     me = proposer_key(toy4, 1)
-    first = bench.driver(toy4, key=me)
+    first = bench.driver(toy4, key=me, use_wal=False)
     sent = broadcasts(first.start())
     assert [slot_of(m)[1:] for m in sent] == [("proposal", 1, 0), (PREVOTE, 1, 0)]
     bench.close(first)
 
     bench.clock.now += 7  # another time, so another block and another hash
-    second = bench.driver(toy4, key=me)
+    second = bench.driver(toy4, key=me, use_wal=False)
     sent_again = broadcasts(second.start())
     signed = {}
     for message in sent + sent_again:

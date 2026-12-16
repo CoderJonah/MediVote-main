@@ -43,7 +43,8 @@ leave at most the last line unfinished, and nothing after it:
 * A **torn final record** (the bytes after the last newline, which must look
   like the beginning of a line: digest digits, a space, no control characters;
   and may end in zero bytes) is discarded and cut off when the log is opened.  The message that depended on it was never
-  released, because release waits for the ``fsync``.
+  released, because release waits for the ``fsync``.  (A complete record followed by one
+  byte that is not its newline is not torn but damaged, and raises.)
 * **Anything else** that does not verify (a bad digest, JSON that is not
   canonical, an unknown record, a line that is too long, a file that does not
   start with a header) raises :class:`StorageError`.  The log is never
@@ -53,6 +54,17 @@ leave at most the last line unfinished, and nothing after it:
 The checksum is not a signature.  Like the sign guard file, the log is trusted
 to be the validator's own: whoever can rewrite it can already make the
 validator misbehave.
+
+The log and the sign guard
+--------------------------
+Every signature is authorized by the sign guard, then written here, then
+released; so the log never holds a signature the guard did not see, and a
+guard file that shows less than the log is *older* than the log (put back
+from a copy, or lost and created again).  :func:`reconcile_sign_guard` raises
+such a guard to the last signature in the log before anything is signed;
+:func:`signed_slots` lists what the log shows as signed.  The node should call
+it with the records :meth:`WriteAheadLog.begin` returned (``ConsensusCore``
+alone brings the guard up to date only when it sends its votes again).
 
 One log per height
 ------------------
@@ -79,14 +91,24 @@ from __future__ import annotations
 import os
 import stat
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 from ...codec import MAX_SAFE_INT, canonical_bytes, canonical_loads, from_hex, tagged_hash, to_hex
 from ...crypto.sigs import PUBLIC_KEY_BYTES
 from ...errors import ChainError, EncodingError, StorageError
-from ..commit import HASH_BYTES
+from ..commit import HASH_BYTES, SIG_TAG_VOTE, vote_sign_bytes
 from ..validators import MAX_VALIDATORS
-from .messages import DEFAULT_MAX_VALUE_BYTES, MAX_ROUND, ProposalHeader, Vote
+from .messages import (
+    DEFAULT_MAX_VALUE_BYTES,
+    MAX_ROUND,
+    PROPOSE,
+    SIG_TAG_PROPOSAL,
+    STEPS,
+    ProposalHeader,
+    Vote,
+    proposal_sign_bytes,
+)
+from .signguard import SignGuard, SignRecord
 
 try:  # POSIX only; without it the log is simply not locked
     import fcntl
@@ -222,6 +244,85 @@ def record_from_obj(obj: Any, max_value_bytes: int = DEFAULT_MAX_VALUE_BYTES) ->
     except (ChainError, EncodingError) as exc:
         raise StorageError("malformed write-ahead log record") from exc
     raise StorageError("unknown write-ahead log record")
+
+
+# -- the log and the sign guard --------------------------------------------------
+
+_SIGN_DIGEST_TAG = "medivote/consensus/sign-digest"  # the tag of ``core.sign_digest``
+
+
+def _sign_digest(tag: str, sign_bytes: bytes) -> bytes:
+    """What ``core.sign_digest`` computes (``core`` imports this module, so it cannot be imported here)."""
+    return tagged_hash(_SIGN_DIGEST_TAG, tag.encode("utf-8"), sign_bytes)
+
+
+def signed_slots(
+    records: Iterable[WalRecord], chain_id: str, height: int, validator: bytes
+) -> tuple[SignRecord, ...]:
+    """What ``validator`` signed at ``height`` according to ``records``, as sign guard records in slot order.
+
+    ``records`` is what :meth:`WriteAheadLog.begin` returned for
+    ``(chain_id, height, validator)``.  A proposal header counts if the
+    validator is its proposer, a vote if it is the validator's.  Signatures
+    are not verified here (``ConsensusCore`` does that when it replays the
+    log).  Raises :class:`StorageError` if a record of the validator is for
+    another height, or if the log holds two different signatures for one slot.
+    """
+    found: dict[tuple[int, int], SignRecord] = {}
+    order = {step: index for index, step in enumerate(STEPS)}
+    try:
+        for record in records:
+            if isinstance(record, ProposalLogged) and record.header.proposer == validator:
+                header = record.header
+                at, round_, step = header.height, header.round, PROPOSE
+                digest = _sign_digest(
+                    SIG_TAG_PROPOSAL,
+                    proposal_sign_bytes(chain_id, header.height, header.round, header.value_id, header.valid_round),
+                )
+            elif isinstance(record, VoteSigned) and record.vote.validator == validator:
+                vote = record.vote
+                at, round_, step = vote.height, vote.round, vote.type
+                digest = _sign_digest(
+                    SIG_TAG_VOTE, vote_sign_bytes(chain_id, vote.height, vote.round, vote.type, vote.value_id)
+                )
+            else:
+                continue
+            if at != height or step not in order:
+                raise StorageError("the write-ahead log holds a signature for another height")
+            slot = SignRecord(height=height, round=round_, step=step, digest=digest)
+            earlier = found.setdefault((round_, order[step]), slot)
+            if earlier.digest != digest:
+                raise StorageError("the write-ahead log holds two signatures of ours for one slot")
+    except ChainError as exc:  # sign bytes that cannot be built: not something this code logged
+        raise StorageError("the write-ahead log holds a signature that makes no sense") from exc
+    return tuple(found[key] for key in sorted(found))
+
+
+def reconcile_sign_guard(
+    guard: SignGuard, records: Iterable[WalRecord], chain_id: str, height: int, validator: bytes
+) -> Optional[SignRecord]:
+    """Bring a sign guard that is older than the log up to the log.  Call it before signing.
+
+    The log holds every signature that was released; a guard file can be
+    older (put back from a backup, lost and recreated).  The guard is raised
+    to the last signed slot in ``records`` (:meth:`SignGuard.raise_to`): it
+    is never lowered, so of guard and log the more restrictive wins.  If the
+    guard's record is for a slot of this height for which the log holds
+    another signature, :class:`StorageError` is raised: no crash explains
+    that, and nothing should be signed until someone has looked.  Returns the
+    guard's record afterwards.
+    """
+    if not isinstance(guard, SignGuard):
+        raise StorageError("reconcile_sign_guard needs a SignGuard")
+    slots = signed_slots(records, chain_id, height, validator)
+    last = guard.last
+    for slot in slots:
+        if last is not None and last.position() == slot.position() and last.digest != slot.digest:
+            raise StorageError("the sign guard and the write-ahead log disagree about a signed slot")
+    if slots:
+        newest = slots[-1]
+        guard.raise_to(newest.height, newest.round, newest.step, newest.digest)
+    return guard.last
 
 
 @dataclass(frozen=True)
@@ -387,6 +488,24 @@ class WriteAheadLog:
             # canonical JSON escapes control characters, so no line ever contains one
             raise StorageError("the write-ahead log ends in something that is not a torn record")
 
+    @staticmethod
+    def _check_newline_not_damaged(fragment: bytes, previous: bytes) -> None:
+        """Refuse a whole record that is followed by one byte that is not its newline.
+
+        After the last byte of a record only a newline is ever written, so a
+        crash cannot leave that behind: the newline of a record that was on
+        disk (and acted on) has been damaged, and dropping the record as
+        "torn" would silently lose it.  A newline that reads as a zero byte
+        cannot be told from a file that grew before its data arrived and is
+        still treated as torn.
+        """
+        written = fragment.rstrip(b"\x00")
+        payload = written[_DIGEST_HEX + 1 : -1]
+        if len(written) > _DIGEST_HEX + 2 and written[:_DIGEST_HEX] == to_hex(
+            tagged_hash(_TAG, previous, payload)
+        ).encode("ascii"):
+            raise StorageError("the write-ahead log ends in a record whose final newline is damaged")
+
     def _load(self) -> list[WalRecord]:
         assert self._fd is not None
         data = self._read_all(self._fd)
@@ -397,6 +516,7 @@ class WriteAheadLog:
             end = data.find(b"\n", offset)
             if end < 0:
                 self._check_torn(data[offset:])
+                self._check_newline_not_damaged(data[offset:], digest)
                 break
             obj, digest = self._decode_line(data[offset:end], digest)
             if offset == 0:

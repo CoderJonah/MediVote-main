@@ -9,9 +9,27 @@
 // --------------
 // * secp256k1 has cofactor 1, so every valid curve point other than infinity
 //   generates the whole group; decoding needs only an on-curve check.
-// * BigInt arithmetic is **not constant time**.  A page that signs with a
-//   long-term secret while an attacker can time it precisely may leak the
-//   secret.  This is the same known limit as the Python reference.
+// * BigInt arithmetic is **not constant time**, and nothing in this package
+//   is.  How long a multiplication takes depends on the scalar: zero digits
+//   are skipped, BigInt operations take longer for larger operands, the
+//   modular inverse loops a value-dependent number of times, and the engine
+//   allocates and collects memory as it goes.  The scalars in question are
+//   the voter's secret key (every signature multiplies it into the election's
+//   link base), signing nonces (enough bits of a few nonces reveal the key),
+//   ballot encryption randomness (which reveals the vote) and sealed-box
+//   ephemeral keys.
+//   What that means on a voter's device: anything that can time these
+//   operations finely and repeatedly, such as another script in the same
+//   page, a hostile browser extension, or malware on the machine measuring
+//   the CPU or its caches, can in principle recover those values.  A remote
+//   observer who only sees when a request is sent gets one coarse sample per
+//   ballot, which is far less, but it is not nothing.  Hedged nonces do not
+//   help: they protect against bad randomness, not against timing.  The page
+//   that votes must therefore load no third-party script and must not sign
+//   or encrypt repeatedly at anyone else's request.  Fixing this properly
+//   needs constant-time field arithmetic (WebAssembly or a native curve),
+//   which this package does not have.  The Python reference has the same
+//   limit.
 // * The point at infinity is a legal in-memory value but has no wire
 //   encoding: `toBytes` and `fromBytes` both refuse it.
 // * Scalars are BigInt only.  A Number is never accepted as a scalar, so a
@@ -428,10 +446,29 @@ export function scalarFromHex(text, allowZero = false) {
   return value;
 }
 
-/** `length` bytes from the platform CSPRNG (crypto.getRandomValues). */
+/** Most bytes one `randomBytes` call returns (the limit of getRandomValues itself). */
+export const MAX_RANDOM_BYTES = 65536;
+
+/**
+ * `length` bytes from the platform CSPRNG (crypto.getRandomValues).
+ *
+ * `length` must be an integer from 0 to 65536.  Anything else is refused:
+ * `new Uint8Array(x)` would turn `undefined` or a string into an EMPTY array
+ * (no randomness at all, silently), copy an array it was handed, or try to
+ * allocate whatever size an array-like object claims.
+ */
 export function randomBytes(length) {
+  if (!Number.isSafeInteger(length) || length < 0 || length > MAX_RANDOM_BYTES) {
+    throw new CryptoError('random byte count must be an integer from 0 to 65536');
+  }
+  const source = globalThis.crypto;
+  if (source === null || typeof source !== 'object' || typeof source.getRandomValues !== 'function') {
+    // There is deliberately no fallback to a weaker source: without the
+    // platform generator nothing secret can be made.
+    throw new CryptoError('no secure random number generator is available');
+  }
   const out = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(out);
+  source.getRandomValues(out);
   return out;
 }
 
@@ -462,6 +499,9 @@ const H2S_EXPAND = utf8('medivote/h2s/expand');
 
 /** Hash to a scalar with negligible bias (512 bits reduced modulo N). */
 export function hashToScalar(tag, ...parts) {
+  // `+` would turn any value into text ("medivote/h2s/1,2,3" for bytes passed
+  // by mistake, "undefined" for a missing tag) and hash that without a word.
+  if (typeof tag !== 'string') throw new CryptoError('hash tag must be a string');
   const seed = taggedHash('medivote/h2s/' + tag, ...parts);
   const wide = sha512(concatBytes(H2S_EXPAND, seed));
   return bytesToBigInt(wide) % N;
@@ -474,6 +514,7 @@ export function hashToScalar(tag, ...parts) {
  * public inputs (election identifiers, domain tags), never secrets.
  */
 export function hashToPoint(tag, ...parts) {
+  if (typeof tag !== 'string') throw new CryptoError('hash tag must be a string');
   const counterBytes = new Uint8Array(4);
   const view = new DataView(counterBytes.buffer);
   for (let counter = 0; ; counter++) {
@@ -493,5 +534,6 @@ export function hashToPoint(tag, ...parts) {
 
 /** `a mod N` in [0, N) for a BigInt; shared by the proof modules. */
 export function modN(a) {
+  if (typeof a !== 'bigint') throw new CryptoError('a scalar is a BigInt');
   return mod(a, N);
 }

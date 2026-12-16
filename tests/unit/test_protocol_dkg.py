@@ -1068,9 +1068,12 @@ def test_a_replayed_box_is_never_complained_about(c23, other23):
         # what a careless trustee would have given away
         leaked = stolen.ephemeral * c.transport_secrets[1]
         assert len(kem.open_with_shared_point(c.keys[1], leaked, stolen, origin)) == 32
-        # Had such a message got onto the chain and been complained about anyway, the
-        # verdict still names the dealer who published it.
-        assert c.judge(raw_complaint(c, 2, 1, stolen), shares=messages) == "dealer"
+        # Had such a message been shown to the judge anyway, nobody is convicted on it.
+        # (Changed by the security review: this used to answer "dealer", which let a
+        # complaint crafted for a box from another slot or election convict the dealer
+        # named.  The judge now runs verify_shares_msg itself, as it already ran
+        # verify_commitment_msg.)
+        assert c.judge(raw_complaint(c, 2, 1, stolen), shares=messages) is None
 
 
 def test_receive_checks_only_its_own_boxes_and_complains_about_none_of_the_others(c23):

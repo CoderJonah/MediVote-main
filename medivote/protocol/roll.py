@@ -17,7 +17,10 @@ rings from the election id and the whole roll:
 
 * the keys are ordered by ``tagged_hash("medivote/roll/order", election_id,
   roll digest, key)``.  The digest covers every key, so the position of a key
-  depends on all the others and cannot be fixed by choosing the key alone;
+  depends on all the others and cannot be fixed by choosing the key alone.
+  With a ``seed`` (see "The seed" below) the order is instead
+  ``tagged_hash("medivote/roll/order/seeded", election_id, roll digest, seed,
+  key)``;
 * consecutive runs of ``ring_size`` keys become rings.  A final run shorter
   than :func:`min_ring_members` is merged into the ring before it, so (as
   long as the roll has at least ``ring_size`` keys) every ring has between
@@ -25,19 +28,64 @@ rings from the election id and the whole roll:
   smaller than ``ring_size`` is one ring of all its keys;
 * inside a ring the members are sorted by their encoding.
 
-The result is a pure function of the election id, the *set* of keys and the
-ring size; the order the keys are passed in does not matter.
+The result is a pure function of the election id, the *set* of keys, the
+ring size and the seed; the order the keys are passed in does not matter.
 
 No ring ever has fewer than two members: a ring of one identifies its signer.
 (For ``ring_size == 2`` that means a single left-over key joins the previous
 ring, which then has three members.)
 
+Related keys
+------------
+A roll must not hold a key and its negation: the holder of ``x`` can sign as
+``x`` and as ``N - x``, with two different key images, and would vote twice
+with one secret (see :mod:`medivote.crypto.ring`).  ``P`` and ``-P`` share
+their x-coordinate, so :func:`roll_key_id` (the 32-byte x-coordinate) is the
+thing to keep unique when keys are added, and :func:`assign_rings` refuses a
+roll in which two keys share it.  Other related keys (``P`` and ``P + G``)
+cannot be recognised; a proof of possession stops a third party from
+registering a key derived from somebody else's, and one person registering
+twice is for the registrar to prevent.
+
+The seed
+--------
+Without a seed the assignment is weak, in plain words: **whoever fixes the
+last key of the roll chooses the rings.**  Every input of the unseeded order
+(the election id and the keys) is known to, or chosen by, the people
+registering.  Swapping one key for another reshuffles the *whole* roll, so the
+last registrant, and the registrar, who decides which keys to admit and when
+to seal, can try as many keys of their own as they have time for and keep the
+assignment they like best: one that puts a chosen voter into a ring with the
+attacker's other keys (the voter then has no anonymity left), or two chosen
+voters into the same ring.  Each try costs one scalar multiplication and one
+hash per roll key, so an outcome that has probability ``p`` by chance is
+reached after about ``1/p`` tries.  The unseeded form gives no protection
+against this and should be used only where every registrant and the registrar
+are trusted not to do it (tests, demonstrations), or where the roll is a
+single ring anyway.
+
+``assign_rings(..., seed=s)`` with a 32-byte ``s`` hashes the seed into every
+key's place in the order.  If the seed does not exist yet when the roll is
+sealed, and nobody can predict or choose it, then whoever picks keys is
+picking blind: every roll they could submit gets one draw from the seed, and
+no key is better than another.  What the seeded form does *not* do by itself:
+
+* it does not make the seed good.  A seed that is known, guessable or
+  constant before the roll is sealed gives the steering back unchanged (the
+  attacker simply searches with the seed in hand);
+* it does not stop whoever *chooses* the seed from searching over seeds.  The
+  seed must therefore be a value with only one possible outcome for a sealed
+  roll that no single party can compute alone or bias by going last (for
+  example a threshold value the trustees can only produce together, bound to
+  the sealed roll's digest; a "commit, then reveal" among trustees lets the
+  last one to reveal choose between two outcomes by walking away);
+* the seed is public once used: everybody must be able to recompute the rings.
+
+``seed=None`` (the default) is exactly the unseeded rule above, byte for byte,
+so existing elections and test vectors are unaffected.
+
 Known limits
 ------------
-* Whoever registers the last key before the roll is sealed sees every other
-  key and can try many keys of their own until the ordering puts one of them
-  where they like.  They cannot move anybody else.  The registrar can do the
-  same by choosing which keys to admit.
 * Anonymity is within a ring.  If all other members of a ring publish how
   they voted, or their keys belong to the attacker, the remaining member has
   none.
@@ -63,6 +111,9 @@ MAX_RING_INDEX = 2**40 - 1
 _TAG_POSSESSION = "medivote/roll/possession"
 _TAG_DIGEST = "medivote/roll/digest"
 _TAG_ORDER = "medivote/roll/order"
+_TAG_ORDER_SEEDED = "medivote/roll/order/seeded"
+#: Length of the seed :func:`assign_rings` accepts.
+RING_SEED_BYTES = 32
 _ENTRY_KEYS = frozenset({"proof", "public"})
 
 
@@ -122,7 +173,11 @@ def ring_members(ring: object, ring_size: int) -> tuple[Point, ...] | None:
     """
     if not isinstance(ring, Sequence) or isinstance(ring, (str, bytes, bytearray)):
         return None
-    if not MIN_ROLL_KEYS <= len(ring) <= max_ring_members(ring_size):
+    try:
+        size = len(ring)
+    except OverflowError:  # range(10**30) is a Sequence whose len() raises
+        return None
+    if not MIN_ROLL_KEYS <= size <= max_ring_members(ring_size):
         return None
     members = tuple(ring)
     if not all(is_usable_point(member) for member in members):
@@ -215,7 +270,21 @@ class RollEntry:
 # -- the roll and its rings --------------------------------------------------------
 
 
+def roll_key_id(public: Point) -> bytes:
+    """The 32-byte x-coordinate of a roll key: equal for ``P`` and ``-P`` only.
+
+    Whoever adds keys to a roll must refuse a key whose id is already there
+    (see "Related keys" in the module docstring).  Raises
+    :class:`ValidationError` for anything that is not a usable point.
+    """
+    if not is_usable_point(public):
+        raise ValidationError("a roll key must be a group element other than infinity")
+    return public.to_bytes()[1:]
+
+
 def _encodings(keys: Iterable[Point]) -> list[bytes]:
+    if not isinstance(keys, Iterable) or isinstance(keys, (str, bytes, bytearray)):
+        raise ValidationError("the roll must be a collection of keys")
     encodings: list[bytes] = []
     for key in keys:
         if not is_usable_point(key):
@@ -237,17 +306,45 @@ def roll_digest(keys: Iterable[Point]) -> bytes:
     return _digest(_encodings(keys))
 
 
+def check_ring_seed(seed: object) -> bytes | None:
+    """Return ``seed`` if it is ``None`` or exactly :data:`RING_SEED_BYTES` ``bytes``.
+
+    Raises :class:`ValidationError` for anything else: another type
+    (``bytearray``, ``str``, ``int`` and ``bool`` included) or another length.
+    A seed of the wrong length is refused rather than hashed, so that a
+    truncated or empty seed can never stand in for a real one.
+    """
+    if seed is None:
+        return None
+    if not isinstance(seed, bytes) or len(seed) != RING_SEED_BYTES:
+        raise ValidationError(f"a ring seed is exactly {RING_SEED_BYTES} bytes (or None)")
+    return seed
+
+
 def assign_rings(
-    election_id: bytes, keys: Sequence[Point], ring_size: int
+    election_id: bytes, keys: Sequence[Point], ring_size: int, *, seed: bytes | None = None
 ) -> tuple[tuple[Point, ...], ...]:
     """Split a sealed roll into rings (see the module docstring for the rule).
 
-    ``keys`` must be at least two distinct usable points.  Every key ends up
-    in exactly one ring.  Deterministic, and independent of the order of
-    ``keys``.  Raises :class:`ValidationError` for invalid arguments.
+    ``keys`` must be at least two distinct usable points, no two of them with
+    the same x-coordinate (a key and its negation).  Every key ends up in
+    exactly one ring.  Deterministic, and independent of the order of
+    ``keys``.
+
+    ``seed`` is ``None`` or exactly 32 ``bytes``.  Without a seed whoever
+    fixes the last key of the roll can steer who shares a ring with whom; with
+    a seed that nobody could predict or choose when the roll was sealed they
+    cannot (see "The seed" in the module docstring).  Everybody who needs the
+    rings (voters, verifiers, :func:`ring_of`'s callers) must use the same
+    seed: another seed gives other rings, and a ballot signed for a ring of
+    one assignment does not verify against a ring of the other.
+
+    Raises :class:`ValidationError` for invalid arguments, a seed of another
+    type or length included.
     """
     election = check_election_id(election_id)
     size = check_ring_size(ring_size)
+    chosen = check_ring_seed(seed)
     if not isinstance(keys, Sequence) or isinstance(keys, (str, bytes, bytearray)):
         raise ValidationError("the roll must be a sequence of keys")
     encodings = _encodings(keys)
@@ -256,11 +353,22 @@ def assign_rings(
     by_encoding = dict(zip(encodings, keys))
     if len(by_encoding) != len(encodings):
         raise ValidationError("roll keys must be distinct")
+    # An encoding is one sign byte and the x-coordinate: P and -P differ in the
+    # sign byte only.  Sealing such a roll would give one secret two votes.
+    if len({encoding[1:] for encoding in encodings}) != len(encodings):
+        raise ValidationError(
+            "two roll keys share an x-coordinate (a key and its negation): "
+            "one secret key would get two votes"
+        )
     digest = _digest(encodings)
+
+    def place(encoding: bytes) -> bytes:
+        if chosen is None:
+            return tagged_hash(_TAG_ORDER, election, digest, encoding)
+        return tagged_hash(_TAG_ORDER_SEEDED, election, digest, chosen, encoding)
+
     # The hash decides the order; the encoding only breaks a hash collision.
-    ordered = sorted(
-        encodings, key=lambda encoding: (tagged_hash(_TAG_ORDER, election, digest, encoding), encoding)
-    )
+    ordered = sorted(encodings, key=lambda encoding: (place(encoding), encoding))
     runs = [ordered[start : start + size] for start in range(0, len(ordered), size)]
     if len(runs) > 1 and len(runs[-1]) < min_ring_members(size):
         tail = runs.pop()
@@ -270,6 +378,10 @@ def assign_rings(
 
 def ring_of(rings: Sequence[Sequence[Point]], public: Point) -> int:
     """Index of the ring that contains ``public``.
+
+    ``rings`` are the rings :func:`assign_rings` made; this function looks a
+    key up in them and has no seed of its own.  The rings must come from the
+    same call (same roll, ring size and seed) every verifier uses.
 
     Raises :class:`ValidationError` if the key is in none of them (it is not
     on the roll) or the arguments are not rings and a point.

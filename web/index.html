@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!--
+  The policy below allows this page to load scripts and styles only from its own origin, and to talk only to
+  its own origin.  Serve these files from the node (or put the node behind the same address) and nothing else
+  is needed.  To use a node at ANOTHER address, add that one origin to connect-src on the next line, for
+  example:  connect-src 'self' https://node.example:8443;   A page cannot widen its own policy while running.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MediVote: cast your ballot</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the voting steps</a>
+<header>
+<h1>MediVote: cast your ballot</h1>
+<p>You vote in seven steps. Each step has its own heading. Everything works with the keyboard alone: use Tab to move and Enter or Space to press a button.</p>
+</header>
+
+<main id="main">
+<p id="script-notice">This page needs JavaScript modules. If nothing happens when you press a button, your browser is too old or scripts are switched off.</p>
+<div id="error-box" role="alert"></div>
+
+<section aria-labelledby="notes-heading">
+<h2 id="notes-heading">Before you start: what this page can and cannot protect</h2>
+<ul>
+<li><strong>A ballot cannot be changed or taken back after it is cast.</strong> Each voter key can cast one ballot per election.</li>
+<li>Your ranking is encrypted in this page before it is sent. Your secret key never leaves this page. It is not saved in the browser. It is gone when you close the page.</li>
+<li>The ballot is signed so that nobody can tell which voter of your group (your ring) cast it. The node you send it to still sees your network address, like any website does.</li>
+<li><strong>If this device is compromised, none of this holds.</strong> A virus, a malicious browser extension, or someone who can change this page or watch your screen could see your ranking, cast a different ballot with your key, copy your key and password, or show you a false receipt. This page cannot detect that. Use a device and a browser you trust, and get this page from the address your election officials published.</li>
+<li>Your receipt shows that your ballot is on the chain. By itself it does not show how you voted. Keep it private all the same: in an election of the kind <q>encrypted ranking</q>, every ranking is published without a name after the count, and anyone who has your receipt can find which published ranking is yours.</li>
+<li>Each answer of the node is checked where it can be. Every check is shown in words: <q>verified</q>, <q>not verified</q> or <q>FAILED</q>. Read them. <q>Not verified</q> means you are taking the node's word for it.</li>
+</ul>
+</section>
+
+<section aria-labelledby="step1-heading">
+<h2 id="step1-heading">Step 1: the chain and a node</h2>
+<p>The genesis file names the validators of the chain. Get it from your election officials, not from the node. Compare the fingerprint shown below with the one they published.</p>
+<p><label for="genesis-file">Genesis file</label> <input type="file" id="genesis-file" accept=".json,application/json"></p>
+<p><label for="node-address">Node address (for example https://node.example:8443)</label> <input type="url" id="node-address" autocomplete="off" spellcheck="false" size="50"></p>
+<p><button type="button" id="connect-button">Load the genesis file and connect</button></p>
+<div id="chain-output" role="status" aria-live="polite"></div>
+</section>
+
+<section aria-labelledby="step2-heading">
+<h2 id="step2-heading">Step 2: the election</h2>
+<p><label for="election-id">Election id (64 characters, each 0 to 9 or a to f)</label> <input type="text" id="election-id" autocomplete="off" spellcheck="false" size="70" maxlength="80"></p>
+<p><button type="button" id="election-button">Load the election</button></p>
+<div id="election-output" role="status" aria-live="polite"></div>
+<h3 id="election-checks-heading">Checks on the election</h3>
+<ul id="election-checks" aria-labelledby="election-checks-heading"></ul>
+</section>
+
+<section aria-labelledby="step3-heading">
+<h2 id="step3-heading">Step 3: your voter key</h2>
+<fieldset>
+<legend>I have a key file</legend>
+<p><label for="key-file">Key file</label> <input type="file" id="key-file" accept=".json,application/json"></p>
+<p><label for="key-password">Password of the key file</label> <input type="password" id="key-password" autocomplete="off"></p>
+<p><button type="button" id="key-load-button">Open the key file</button></p>
+</fieldset>
+<fieldset>
+<legend>I need a new key</legend>
+<p>A new key is made in this page and saved to a file that only your password opens. Keep the file and remember the password: without both you cannot vote. Then send the registration line shown below to the registrar. You can vote once the registrar has put your key on the voter roll.</p>
+<p><label for="new-password">Password for the new key file (at least 10 characters)</label> <input type="password" id="new-password" autocomplete="new-password"></p>
+<p><label for="new-password-again">The same password again</label> <input type="password" id="new-password-again" autocomplete="new-password"></p>
+<p><button type="button" id="key-create-button">Make a key and save its file</button></p>
+</fieldset>
+<div id="key-output" role="status" aria-live="polite"></div>
+<p><label for="registration-line">Registration line for this election (your public key and a proof that you hold its secret key; safe to send)</label></p>
+<p><textarea id="registration-line" readonly rows="4" cols="70" spellcheck="false"></textarea></p>
+<p><button type="button" id="key-forget-button">Remove the key from this page</button></p>
+</section>
+
+<section aria-labelledby="step4-heading">
+<h2 id="step4-heading">Step 4: rank the candidates</h2>
+<p>Add candidates in your order of preference, the one you like best first. Then use the buttons to move a candidate up or down or to remove it.</p>
+<h3 id="unranked-heading">Not ranked yet</h3>
+<ul id="unranked-list" aria-labelledby="unranked-heading"></ul>
+<h3 id="ranked-heading" tabindex="-1">Your ranking, best first</h3>
+<ol id="ranked-list" aria-labelledby="ranked-heading"></ol>
+<p id="ranking-status" role="status" aria-live="polite"></p>
+</section>
+
+<section aria-labelledby="step5-heading">
+<h2 id="step5-heading">Step 5: review and cast</h2>
+<p><button type="button" id="review-button">Review my ballot</button></p>
+<div id="review-output" role="status" aria-live="polite"></div>
+<p><input type="checkbox" id="confirm-final"> <label for="confirm-final">I have read my ranking above. I understand that a ballot cannot be changed or taken back after it is cast.</label></p>
+<p><button type="button" id="cast-button">Cast my ballot</button></p>
+<p id="cast-status" role="status" aria-live="polite"></p>
+</section>
+
+<section aria-labelledby="step6-heading">
+<h2 id="step6-heading">Step 6: your receipt, and checking it later</h2>
+<p>The receipt names your ballot on the chain. Save it. You can come back later, load the genesis file, connect, and check the receipt again.</p>
+<p><label for="receipt-election">Election id</label> <input type="text" id="receipt-election" autocomplete="off" spellcheck="false" size="70" maxlength="80"></p>
+<p><label for="receipt-tx">Transaction id</label> <input type="text" id="receipt-tx" autocomplete="off" spellcheck="false" size="70" maxlength="80"></p>
+<p><label for="receipt-image">Key image (your ballot's anonymous mark)</label> <input type="text" id="receipt-image" autocomplete="off" spellcheck="false" size="70" maxlength="80"></p>
+<p><button type="button" id="receipt-download-button">Save the receipt to a file</button></p>
+<p><label for="receipt-file">Or load a saved receipt file</label> <input type="file" id="receipt-file" accept=".json,application/json"></p>
+<p><button type="button" id="check-button">Check that my ballot is on the chain</button></p>
+<div id="check-output" role="status" aria-live="polite"></div>
+<h3 id="check-heading">Checks on the receipt</h3>
+<ul id="check-list" aria-labelledby="check-heading"></ul>
+</section>
+
+<section aria-labelledby="step7-heading">
+<h2 id="step7-heading">Step 7: the result</h2>
+<p><button type="button" id="result-button">Show the result</button></p>
+<div id="result-output" role="status" aria-live="polite"></div>
+<table id="result-table">
+<caption id="result-caption"></caption>
+<thead id="result-head"></thead>
+<tbody id="result-body"></tbody>
+</table>
+</section>
+</main>
+
+<footer>
+<p>This page loads nothing from other websites: no fonts, no scripts, no statistics.</p>
+</footer>
+<script type="module" src="app.mjs"></script>
+</body>
+</html>

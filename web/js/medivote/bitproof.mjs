@@ -52,15 +52,30 @@ const BIT = Object.freeze([0n, 1n]);
 
 /** One `(challenge, response)` pair per allowed value, in list order.  Immutable. */
 export class SetMembershipProof {
+  // Present only on objects this constructor made; see `isSetMembershipProof`.
+  #made = true;
+
+  /** True only for an object made by this constructor (not for one that merely inherits from it). */
+  static isSetMembershipProof(value) {
+    return typeof value === 'object' && value !== null && #made in value;
+  }
+
   constructor(challenges, responses) {
     this.challenges = Array.isArray(challenges) ? Object.freeze(Array.from(challenges)) : challenges;
     this.responses = Array.isArray(responses) ? Object.freeze(Array.from(responses)) : responses;
     Object.freeze(this);
   }
 
-  /** `{"c": [hex64, ...], "s": [hex64, ...]}`. */
+  /**
+   * `{"c": [hex64, ...], "s": [hex64, ...]}`.
+   *
+   * Throws CryptoError for a proof `fromObj` would not read back: no branches
+   * or more than MAX_SET_SIZE, a different number of challenges and
+   * responses, or a scalar out of range (as `to_obj` does in Python).
+   */
   toObj() {
-    if (!Array.isArray(this.challenges) || !Array.isArray(this.responses)) {
+    const size = Array.isArray(this.challenges) ? this.challenges.length : 0;
+    if (size < 1 || size > MAX_SET_SIZE || !wellFormed(this, size)) {
       throw new CryptoError('set-membership proof cannot be encoded');
     }
     return { c: this.challenges.map(scalarToHex), s: this.responses.map(scalarToHex) };
@@ -94,7 +109,7 @@ export class SetMembershipProof {
     const same = (x, y) =>
       Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
     return (
-      other instanceof SetMembershipProof &&
+      SetMembershipProof.isSetMembershipProof(other) &&
       same(this.challenges, other.challenges) &&
       same(this.responses, other.responses)
     );
@@ -126,7 +141,7 @@ function usable(key, ct, context) {
   return (
     Point.isPoint(key) &&
     !key.isInfinity &&
-    ct instanceof Ciphertext &&
+    Ciphertext.isCiphertext(ct) &&
     !ct.a.isInfinity &&
     !ct.b.isInfinity &&
     isBytes(context)
@@ -151,7 +166,7 @@ function branchCommitments(key, ct, value, c, s) {
 }
 
 function wellFormed(proof, size) {
-  if (!(proof instanceof SetMembershipProof)) return false;
+  if (!SetMembershipProof.isSetMembershipProof(proof)) return false;
   for (const scalars of [proof.challenges, proof.responses]) {
     if (!Array.isArray(scalars) || scalars.length !== size) return false;
     if (!scalars.every((x) => typeof x === 'bigint' && x >= 0n && x < N)) return false;
