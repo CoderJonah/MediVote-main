@@ -8,6 +8,35 @@ them: ballots are authenticated anonymously by a linkable ring signature
 Every signature is domain separated: what is signed is
 ``tagged_hash("medivote/sig/" + tag, message)``, so a signature made for one
 purpose can never be replayed as another kind of message.
+
+What verification accepts
+-------------------------
+Checked against the installed library (``cryptography`` 50 on OpenSSL 4.0) by
+``tests/unit/test_review_crypto2.py``; a second implementation of
+:func:`verify`, and any change of library, must reproduce all of it or two
+nodes will disagree about which transactions are valid:
+
+* ``S`` must be below the group order and ``R`` canonically encoded; the
+  cofactorless equation ``S*B == R + k*A`` is checked.  Nobody but the signer
+  can turn a valid signature into a different valid signature for the same
+  message.
+* The *signer* can make as many valid signatures for one message as it likes
+  (Ed25519 is deterministic only by convention).  Anything that hashes the
+  signature, such as a transaction id, is therefore not unique per signed
+  content: the same content can appear under several ids.  Replay protection
+  must rest on the signed content (nonces, key images, one vote per slot),
+  never on the id.
+* The eight small-order points are refused as public keys in all fourteen of
+  their 32-byte encodings (the eight canonical ones, two with the sign bit
+  set on ``x = 0`` and four with ``y`` not reduced modulo ``p``).  OpenSSL
+  accepts forged signatures under every one of them.
+* Other non-canonical encodings (``y >= p``) of points that are not of small
+  order are not refused here, and OpenSSL's decoder accepts an unreduced
+  ``y``.  Only about twenty such encodings exist (``y - p < 19``) and nobody
+  knows a secret key for any of them.
+* Keys with a small-order *component* (a proper key plus a torsion point) are
+  accepted.  They are not forgeable; an honest key generator never produces
+  one, and their owner's signatures verify only for some messages.
 """
 
 from __future__ import annotations

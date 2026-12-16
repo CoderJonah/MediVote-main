@@ -18,6 +18,29 @@ JavaScript or Rust client can reproduce it exactly):
 ``canonical_loads`` accepts *only* canonical input: anything that does not
 re-encode to the identical bytes is rejected, which removes malleability (two
 different byte strings for one logical value).
+
+What the rules do and do not give you
+-------------------------------------
+* One value, one byte string, one hash.  The only Python values that share
+  an encoding are the ones the format deliberately identifies: a ``tuple`` and
+  the ``list`` with the same items, and dictionaries that differ in insertion
+  order.  ``True`` is not ``1`` and ``"1"`` is not ``1``.
+* Keys are ASCII, so their sort order is the same in every language (code
+  points, UTF-8 bytes and UTF-16 units agree) and two keys can never look
+  alike.  String *values* are arbitrary Unicode scalar values and are **not**
+  normalised: the NFC and NFD spellings of a name are two different values
+  with two different hashes.  A module that compares names shown to people
+  (candidates, titles) must decide about normalisation itself.
+* Lone surrogates are refused in both directions, so every accepted string has
+  exactly one UTF-8 form.
+* Decoding builds the whole value in memory before it is checked.  Adversarial
+  input (for example a long array of empty arrays) costs roughly 25 bytes of
+  memory per input byte, so callers that read untrusted data pass a
+  ``max_bytes`` that fits what they expect instead of relying on the default.
+* The checks assume plain containers.  A ``dict`` or ``list`` *subclass* that
+  answers differently each time it is iterated could show one content to the
+  validation and another to the encoder; nothing decoded from bytes is such
+  an object, and code in this package must not pass one in.
 """
 
 from __future__ import annotations
@@ -132,7 +155,15 @@ def hash_obj(tag: str, obj: Any) -> bytes:
 
 
 def to_hex(data: bytes) -> str:
-    """Lowercase hex of ``data``."""
+    """Lowercase hex of ``data``, which must be ``bytes`` or ``bytearray``.
+
+    Anything else is refused rather than handed to ``bytes()``: ``bytes(5)``
+    is five zero bytes and ``bytes([1, 2])`` is two, so an integer or a list
+    passed by mistake would otherwise come out as plausible-looking hex (and a
+    large integer would try to allocate that many bytes).
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        raise EncodingError("hex encoding needs bytes")
     return bytes(data).hex()
 
 

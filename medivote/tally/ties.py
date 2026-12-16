@@ -12,9 +12,29 @@ in this order gets the better outcome (wins, is ranked higher, survives an
 elimination).  The hash of a candidate does not depend on ``n``, so adding a
 candidate never reorders the others.
 
-The seed is chosen by the caller.  For the order to be fair it must be fixed
-by something no candidate or operator can steer after seeing the ballots;
-choosing such a seed is the caller's job, not this module's.
+This is one fixed order per election, used for every tie in it (not a fresh
+draw per tie, and not "by lot" as election statutes usually say): a result
+can then be recomputed by anybody from the ballots and the seed.
+
+The seed
+--------
+The seed is chosen by the caller, and the order is only as fair as the seed
+is unpredictable.  Whoever can choose the seed, or try several and keep the
+one they like, chooses who wins every exact tie; whoever merely knows it in
+advance knows which candidates a tie will favour.  So the seed must be fixed
+by something no single party controls, and must not be knowable to anyone
+who can still influence the candidate list or the ballots.
+docs/TALLY_RULES.md, section 6 ("Where the seed should come from"), discusses
+the options on a blockchain.
+
+**An empty seed is refused.**  ``tie_seed=b""`` (also the default of every
+function that takes a seed) gives a fixed public order, the same for every
+election, that favours low candidate indices (for up to five candidates it
+is exactly 0, 1, 2, 3, 4).  A caller that forgot to pass a seed would
+silently hand every tie to the first candidates on the list, so the empty
+seed raises :class:`TallyError` unless the caller says it means it with
+``allow_unseeded=True``.  Nothing else about the seed can be checked here: a
+short or predictable seed is accepted.  Use at least 32 bytes.
 """
 
 from __future__ import annotations
@@ -30,16 +50,32 @@ TIE_TAG = "medivote/tally/tie"
 TIE_INDEX_BYTES = 4
 
 
-def check_tie_seed(tie_seed: Any) -> bytes:
+def check_tie_seed(tie_seed: Any, allow_unseeded: Any = False) -> bytes:
+    """Return ``tie_seed`` if it may be used, else raise :class:`TallyError`.
+
+    The seed must be ``bytes``.  The empty seed is refused unless
+    ``allow_unseeded`` is ``True`` (a real ``bool``): see the module docstring.
+    """
     if not isinstance(tie_seed, bytes):
         raise TallyError("the tie-break seed must be bytes")
+    if not isinstance(allow_unseeded, bool):
+        raise TallyError("allow_unseeded must be True or False")
+    if not tie_seed and not allow_unseeded:
+        raise TallyError(
+            "the tie-break seed is empty, so anyone can work out the tie-break order in advance: "
+            "pass an unpredictable seed, or allow_unseeded=True to accept the fixed public order"
+        )
     return tie_seed
 
 
-def tie_order(n: int, tie_seed: bytes = b"") -> tuple[int, ...]:
-    """Candidates ``0 .. n-1`` from most to least favoured in a tie."""
+def tie_order(n: int, tie_seed: bytes = b"", *, allow_unseeded: bool = False) -> tuple[int, ...]:
+    """Candidates ``0 .. n-1`` from most to least favoured in a tie.
+
+    Raises :class:`TallyError` for an empty ``tie_seed`` unless
+    ``allow_unseeded=True`` is passed.
+    """
     check_candidate_count(n)
-    check_tie_seed(tie_seed)
+    check_tie_seed(tie_seed, allow_unseeded)
     keyed = sorted(
         (tagged_hash(TIE_TAG, tie_seed, index.to_bytes(TIE_INDEX_BYTES, "big")), index) for index in range(n)
     )

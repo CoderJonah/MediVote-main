@@ -25,11 +25,31 @@ Condorcet winner if any, and (when rankings were supplied) the instant-runoff
 winner with its full count under ``details["irv"]``, and says whether the two
 agree.
 
+Exactly which variant of each rule this is, and how the alternatives differ,
+is stated in the docstring of the module that implements it and, with worked
+examples, in docs/TALLY_RULES.md.  Two things about ``condorcet_irv``:
+
+* It differs from ``irv`` exactly when some candidate beats every other head
+  to head and instant runoff eliminates that candidate (the "centre
+  squeeze").  When there is no such candidate the two are the same count,
+  tie-breaks included.
+* Its fallback is plain instant runoff over *all* candidates.  It is not
+  "Smith//IRV" (instant runoff among the Smith set only), nor Tideman's
+  alternative method, nor Benham's method.  So when there is no Condorcet
+  winner it can elect a candidate outside the Smith set, which needs at
+  least five candidates unless some pair of candidates ties exactly.  It
+  never elects a candidate who loses to every other head to head.
+
 Ties
 ----
 Every exact tie is resolved by ``tie_order(n_candidates, tie_seed)``
 (:mod:`medivote.tally.ties`); a candidate earlier in that order gets the
 better outcome.  Each rule's docstring says where it can be consulted.
+The seed has to be passed: an empty ``tie_seed`` (the default) raises
+:class:`TallyError` unless ``allow_unseeded=True`` is given, because without
+a seed the order is a public constant that favours the first candidates.
+The check is made before anything is counted, whether or not the ballots
+turn out to contain a tie.
 ``TallyResult.tie_broken`` is True exactly when that order decided something
 in the rule's own outcome (``winner``, ``ranking``, or the rule's entries in
 ``details``), even if it was only the order of two candidates nobody voted
@@ -188,6 +208,7 @@ def tally(
     rankings: Sequence[Sequence[int]] | None = None,
     pairwise: Sequence[Sequence[int]] | None = None,
     tie_seed: bytes = b"",
+    allow_unseeded: bool = False,
 ) -> TallyResult:
     """Count an election under ``rule``.
 
@@ -199,15 +220,20 @@ def tally(
     equals the usual Borda count only for complete rankings (see
     :mod:`medivote.tally.borda`).
 
+    ``tie_seed`` decides every exact tie and must be ``bytes``, unpredictable
+    and not chosen by any single party (:mod:`medivote.tally.ties`).  The
+    empty seed is refused unless ``allow_unseeded=True`` (a real ``bool``).
+
     Raises :class:`TallyError` for an unknown rule, an illegal number of
-    candidates, an invalid ranking or matrix, or a seed that is not ``bytes``.
+    candidates, an invalid ranking or matrix, a seed that is not ``bytes``,
+    or an empty seed without ``allow_unseeded=True``.
     """
     _check_rule(rule)
     n = check_candidate_count(n_candidates)
-    check_tie_seed(tie_seed)
+    check_tie_seed(tie_seed, allow_unseeded)
     if (rankings is None) == (pairwise is None):
         raise TallyError("give exactly one of rankings and pairwise")
-    order = tie_order(n, tie_seed)
+    order = tie_order(n, tie_seed, allow_unseeded=allow_unseeded)
     irv_result: IRVResult | None = None
     if rankings is not None:
         ballots = normalise_rankings(rankings, n)

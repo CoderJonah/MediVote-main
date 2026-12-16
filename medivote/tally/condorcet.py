@@ -25,6 +25,50 @@ decided anything in the outcome, including the order of two losers;
 winner, and when it is False the winner is the same for every seed.  When the
 matrix is all zero (no ballot prefers anyone to anyone) there is no winner
 and no ranking.
+
+Which variants these are
+------------------------
+Each of these rules exists in several published forms.  They all coincide
+when every ballot ranks every candidate and no two victories are equally
+strong; otherwise they can elect different candidates.  What is implemented
+here, against the common alternatives (worked examples for every line are in
+docs/TALLY_RULES.md and tests/unit/test_tally_review.py):
+
+* **Unranked candidates** count as below every ranked one
+  (:mod:`medivote.tally.pairwise`), not as "no opinion".
+* **Strength of a victory: winning votes**, for ranked pairs, Schulze and
+  minimax alike.  Not margins (``m[i][j] - m[j][i]``), not ratios.  Two
+  victories with the same winning votes are *equally strong whatever their
+  losing sides*: the finer orderings that put the victory with the smaller
+  losing side first (Schulze's own definition of "winning votes"; Maximize
+  Affirmed Majorities) are not applied.  That finer ordering can never
+  change a winner these functions determine without the seed; it would only
+  settle some of the cases they hand to the tie-break order.
+* **Ranked pairs.**  Pairwise ties are not ranked or locked at all.  Equal
+  victories are locked together when they do not contradict one another, and
+  otherwise in the order given by the tie-break order of the candidates
+  (winner earliest first, then loser latest first).  This is one fixed
+  order, in the spirit of Tideman's "tie-breaking ranking of candidates";
+  it is not the "parallel universes" rule that would declare every candidate
+  who wins under *some* order a joint winner, and not a random ballot.
+* **Schulze.**  Paths are built from victories only and compared by their
+  weakest victory; ``i`` is ranked above ``j`` when ``p[i][j] > p[j][i]``.
+  Candidates this leaves unordered are ordered by the tie-break order, not
+  by Schulze's own tie-breaking procedure (which draws random ballots).
+* **Minimax.**  The score is the winning votes of the worst *defeat*, and 0
+  for an unbeaten candidate.  The two other published forms are the worst
+  margin and the largest "pairwise opposition" (the most votes against,
+  whether or not that contest was lost); the latter does not always elect a
+  Condorcet winner.
+* **Copeland.**  Victories minus defeats, which is the same order as "one
+  point per victory, half a point per tie".  Counting a tie as a full
+  victory, or as nothing, are different rules.  No secondary score (such as
+  Borda) is used among candidates with equal scores: they are tied.
+
+Properties worth knowing before choosing one: minimax can elect a candidate
+outside the Smith set, even one who loses to every other candidate head to
+head; ranked pairs, Schulze and Copeland cannot.  Copeland ties far more
+often than the others.
 """
 
 from __future__ import annotations
@@ -162,7 +206,9 @@ def _pair_record(m: Sequence[Sequence[int]], winner: int, loser: int, locked: bo
     return {"against": m[loser][winner], "locked": locked, "loser": loser, "votes": m[winner][loser], "winner": winner}
 
 
-def ranked_pairs(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutcome:
+def ranked_pairs(
+    matrix: Sequence[Sequence[int]], tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """Tideman's ranked pairs.
 
     1. List every victory (``i`` beats ``j``) and sort by winning votes,
@@ -192,7 +238,7 @@ def ranked_pairs(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> Rule
     the winner is the same for every seed.
     """
     m = _checked(matrix)
-    return count_ranked_pairs(m, tie_order(len(m), tie_seed))
+    return count_ranked_pairs(m, tie_order(len(m), tie_seed, allow_unseeded=allow_unseeded))
 
 
 # -- Schulze -----------------------------------------------------------------
@@ -241,7 +287,9 @@ def count_schulze(m: Sequence[Sequence[int]], order: Sequence[int]) -> RuleOutco
     return RuleOutcome(ranking[0], ranking, order_used, details)
 
 
-def schulze(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutcome:
+def schulze(
+    matrix: Sequence[Sequence[int]], tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """The Schulze method (beatpath), winning votes.
 
     ``p[i][j]`` is the strength of the strongest path from ``i`` to ``j``
@@ -260,7 +308,7 @@ def schulze(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutco
     one potential winner.
     """
     m = _checked(matrix)
-    return count_schulze(m, tie_order(len(m), tie_seed))
+    return count_schulze(m, tie_order(len(m), tie_seed, allow_unseeded=allow_unseeded))
 
 
 # -- Minimax -----------------------------------------------------------------
@@ -283,7 +331,9 @@ def count_minimax(m: Sequence[Sequence[int]], order: Sequence[int]) -> RuleOutco
     return RuleOutcome(ranking[0], ranking, tie_used, details)
 
 
-def minimax(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutcome:
+def minimax(
+    matrix: Sequence[Sequence[int]], tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """Minimax (Simpson-Kramer), winning votes.
 
     A candidate's score is the winning votes of their worst defeat: the
@@ -298,7 +348,7 @@ def minimax(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutco
     than one, and that is what ``details["winner_tie_broken"]`` says.
     """
     m = _checked(matrix)
-    return count_minimax(m, tie_order(len(m), tie_seed))
+    return count_minimax(m, tie_order(len(m), tie_seed, allow_unseeded=allow_unseeded))
 
 
 # -- Copeland ----------------------------------------------------------------
@@ -325,7 +375,9 @@ def count_copeland(m: Sequence[Sequence[int]], order: Sequence[int]) -> RuleOutc
     return RuleOutcome(ranking[0], ranking, tie_used, details)
 
 
-def copeland(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutcome:
+def copeland(
+    matrix: Sequence[Sequence[int]], tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """Copeland's method.
 
     A candidate's score is the number of candidates they beat minus the number
@@ -340,4 +392,4 @@ def copeland(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutc
     more than one, and that is what ``details["winner_tie_broken"]`` says.
     """
     m = _checked(matrix)
-    return count_copeland(m, tie_order(len(m), tie_seed))
+    return count_copeland(m, tie_order(len(m), tie_seed, allow_unseeded=allow_unseeded))

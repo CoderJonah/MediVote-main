@@ -26,9 +26,24 @@ Limits
 * The search is **not constant time**: how long it takes depends on ``m``.
   It must only be given values that are about to be published anyway
   (decrypted tally totals).
+* A failed search is the expensive case: it walks every block up to
+  ``max_value`` before it raises.  Callers should pass the smallest bound
+  they know (the number of ballots), not :data:`MAX_VALUE`.
+
+Thread safety
+-------------
+:func:`solve` may be called from several threads at once.  A table is built
+under a lock, exactly once per size, published only when complete and never
+modified afterwards; lookups take no lock.  A thread that needs a table
+another thread is building waits for it instead of building a second copy,
+so the memory bound above holds under concurrency too.  The lock is a plain
+:class:`threading.Lock`: do not ``fork`` a process while another thread is
+inside its first :func:`solve` for a new size.
 """
 
 from __future__ import annotations
+
+import threading
 
 from ..errors import CryptoError
 from .group import G, Point
@@ -44,6 +59,9 @@ MAX_TABLE_SIZE = 2**16
 # Table size -> {x coordinate of j*G: (j << 1) | (y of j*G is odd)} for 1 <= j <= size.
 _TABLES: dict[int, dict[int, int]] = {}
 
+# Held while a table is built, so concurrent first calls build each size once.
+_TABLES_LOCK = threading.Lock()
+
 
 def _table_size(max_value: int) -> int:
     """Smallest allowed power of two ``T`` with ``T * T > max_value`` (clamped)."""
@@ -57,14 +75,17 @@ def _baby_table(size: int) -> dict[int, int]:
     """The cached baby-step table with ``size`` entries, built on first use."""
     table = _TABLES.get(size)
     if table is None:
-        table = {}
-        point = G
-        for j in range(1, size + 1):
-            table[point.x] = (j << 1) | (point.y & 1)
-            point = point + G
-        # Published only when complete, so a concurrent reader never sees a
-        # partial table; two threads building the same size just do it twice.
-        _TABLES[size] = table
+        with _TABLES_LOCK:
+            table = _TABLES.get(size)  # another thread may have built it meanwhile
+            if table is None:
+                table = {}
+                point = G
+                for j in range(1, size + 1):
+                    table[point.x] = (j << 1) | (point.y & 1)
+                    point = point + G
+                # Published only when complete: a reader never sees a partial
+                # table, and tables are never changed after this line.
+                _TABLES[size] = table
     return table
 
 

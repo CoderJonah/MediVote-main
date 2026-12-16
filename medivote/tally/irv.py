@@ -34,6 +34,32 @@ from the same position whatever order they went in.)
 
 If no ballot ranks anybody (no ballots, or only blank ones) there is no
 winner and no ranking.
+
+Which variant this is
+---------------------
+Rules called "instant runoff" or "ranked choice voting" differ in details
+that can change the winner.  This one, against the common alternatives
+(docs/TALLY_RULES.md has the worked examples):
+
+* **One elimination per round.**  No batch elimination of several trailing
+  candidates at once, and candidates without votes are not swept away
+  together before round 1.  (Eliminating together only candidates who could
+  not catch up even with each other's votes never changes the winner;
+  eliminating all candidates tied for last place together can.)
+* **Majority of continuing ballots.**  The winner needs more than half of
+  the ballots that still count in that round, not of the ballots cast.  With
+  truncated ballots the winner can therefore have fewer than half of all
+  ballots.  There is no requirement to reach a majority of all ballots and
+  no further round if nobody does.
+* **The count stops at the first majority**, even with three or more
+  candidates still standing.  Counting on to the last two never changes the
+  winner; it would only change the reported final-round numbers.
+* **Ties for elimination: earlier rounds, looking backwards, then the
+  tie-break order.**  Not by lot (what statutes usually say), not by the
+  first round forwards, not by eliminating all tied candidates.
+* **Exhausted ballots simply stop counting.**  A ballot is never invalidated
+  for what it leaves out; overvotes and skipped rankings do not exist here,
+  because a ranking is a list of distinct candidates.
 """
 
 from __future__ import annotations
@@ -163,8 +189,14 @@ def count_irv(grouped: Sequence[tuple[Ranking, int]], n: int, order: Sequence[in
         eliminated.append(loser)
 
 
-def irv(rankings: Sequence[Sequence[int]], n: int, tie_seed: bytes = b"") -> IRVResult:
-    """Instant-runoff count of ``rankings`` over ``n`` candidates (see the module docstring)."""
+def irv(
+    rankings: Sequence[Sequence[int]], n: int, tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> IRVResult:
+    """Instant-runoff count of ``rankings`` over ``n`` candidates (see the module docstring).
+
+    Raises :class:`TallyError` for an empty ``tie_seed`` unless
+    ``allow_unseeded=True`` is passed.
+    """
     check_candidate_count(n)
-    order = tie_order(n, tie_seed)
+    order = tie_order(n, tie_seed, allow_unseeded=allow_unseeded)
     return count_irv(group_rankings(normalise_rankings(rankings, n)), n, order)

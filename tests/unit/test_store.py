@@ -83,7 +83,7 @@ def test_empty_store(tmp_path, net):
         for height in (0, 1, -1):
             with pytest.raises(NotFound):
                 store.get_block(height)
-    assert sorted(os.listdir(tmp_path / "s")) == ["LOCK", "store.json"]
+    assert sorted(os.listdir(tmp_path / "s")) == ["HIGHWATER", "LOCK", "store.json"]
     meta = canonical_loads((tmp_path / "s" / "store.json").read_bytes())
     assert meta == {"chain_id": CHAIN, "format": 1, "genesis_hash": net.genesis.hash().hex()}
 
@@ -410,7 +410,7 @@ def test_torn_tail_is_truncated_and_reported(tmp_path, net, chain):
             start + HEADER_BYTES + 1, (start + end) // 2, end - 1]
     for number, cut in enumerate(cuts):
         directory = tmp_path / f"torn{number}"
-        fill(directory, net, chain[:4])
+        fill(directory, net, chain[:3])  # block 4 was being appended when the process died
         (directory / SEGMENT).write_bytes(whole[:cut])
         for verify in ("fast", "full"):
             with BlockStore(directory, net.genesis, verify=verify) as store:
@@ -428,8 +428,10 @@ def test_torn_tail_is_truncated_and_reported(tmp_path, net, chain):
 
 
 def test_torn_first_record_leaves_an_empty_store(tmp_path, net, chain):
-    fill(tmp_path, net, chain[:1])
-    whole = (tmp_path / SEGMENT).read_bytes()
+    fill(tmp_path / "source", net, chain[:1])
+    whole = (tmp_path / "source" / SEGMENT).read_bytes()
+    tmp_path = tmp_path / "torn"
+    BlockStore(tmp_path, net.genesis).close()  # nothing stored yet: the first append never completed
     (tmp_path / SEGMENT).write_bytes(whole[: len(whole) // 2])
     with BlockStore(tmp_path, net.genesis) as store:
         assert store.height == 0 and store.tip_hash == net.genesis.hash()
@@ -554,7 +556,14 @@ def test_damage_in_front_of_committed_records_is_never_mistaken_for_a_torn_tail(
     for cut in (1, 20, HEADER_BYTES, HEADER_BYTES + 30, len(next_record) - 1):
         refuses(lost_sector + next_record[:cut])
     refuses(lost_sector + bytes(100))
-    path.write_bytes(lost_sector)  # alone at the very end it is indistinguishable from a torn write
+    # Alone at the very end the bytes look exactly like a torn write.  The height mark knows that
+    # block 4 was acknowledged, so it is reported as damage and nothing is cut off ...
+    refuses(lost_sector)
+    with pytest.raises(StorageError, match="committed block is damaged"):
+        BlockStore(tmp_path, net.genesis)
+    # ... unless there is no mark (a store from before the mark existed, or an operator who
+    # deleted it to accept the loss): then only the bytes can decide, as they always did.
+    (tmp_path / "HIGHWATER").unlink()
     with BlockStore(tmp_path, net.genesis) as store:
         assert store.height == 3 and store.recovered_bytes == e4 - s4
     path.write_bytes(whole)
@@ -834,10 +843,13 @@ def test_append_fsyncs_before_it_returns(tmp_path, net, chain, monkeypatch):
 
 
 def test_recovery_makes_the_truncation_durable(tmp_path, net, chain, monkeypatch):
-    fill(tmp_path, net, chain[:3])
+    fill(tmp_path / "source", net, chain[:3])
+    start, end = record_bounds(tmp_path / "source")[-1]
+    whole = (tmp_path / "source" / SEGMENT).read_bytes()
+    tmp_path = tmp_path / "torn"
+    fill(tmp_path, net, chain[:2])  # the append of block 3 was interrupted seven bytes short
     path = tmp_path / SEGMENT
-    start, end = record_bounds(tmp_path)[-1]
-    path.write_bytes(path.read_bytes()[: end - 7])
+    path.write_bytes(whole[: end - 7])
     synced = []
     real_fsync = os.fsync
 
@@ -869,8 +881,9 @@ def test_a_new_segment_file_is_made_durable_before_a_block_goes_into_it(tmp_path
         for number, (block, commit) in enumerate(chain[:4], start=1):
             del synced[:]
             store.append(block, commit)
-            # blocks 1 and 3 open a new file: its directory entry is synced first, then the record
-            assert synced == (["directory", "file"] if number % 2 else ["file"]), number
+            # blocks 1 and 3 open a new file: its directory entry is synced first, then the record,
+            # and last of all the height mark (never before the record it speaks of)
+            assert synced == (["directory", "file", "file"] if number % 2 else ["file", "file"]), number
         monkeypatch.setattr(os, "fsync", real_fsync)
 
 
@@ -1034,8 +1047,10 @@ def test_crash_right_after_starting_a_segment(tmp_path, net, chain):
         assert store.height == 2 and store.recovered_bytes == 0
         store.append(*chain[2])
     assert len(record_bounds(tmp_path, "blocks-000002.seg")) == 1
-    # torn first record of a new segment
+    # torn first record of a new segment: two blocks stored, the third never completed
     half = (tmp_path / "blocks-000002.seg").read_bytes()[:40]
+    tmp_path = tmp_path / "torn"
+    fill(tmp_path, net, chain[:2], **options)
     (tmp_path / "blocks-000002.seg").write_bytes(half)
     with BlockStore(tmp_path, net.genesis, **options) as store:
         assert store.height == 2 and store.recovered_bytes == 40

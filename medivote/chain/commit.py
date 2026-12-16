@@ -29,10 +29,21 @@ MAX_ROUND = 2**31 - 1
 def vote_sign_bytes(
     chain_id: str, height: int, round_: int, vote_type: str, block_hash: Optional[bytes]
 ) -> bytes:
-    """Canonical bytes a validator signs to vote.  ``block_hash=None`` is a nil vote."""
-    if vote_type not in VOTE_TYPES:
+    """Canonical bytes a validator signs to vote.  ``block_hash=None`` is a nil vote.
+
+    Everything that tells one vote from another is inside: the chain, the
+    height, the round, prevote or precommit, and the block.  A signature over
+    these bytes can therefore not be moved to another chain, height, round,
+    vote type or block.
+    """
+    if not isinstance(vote_type, str) or vote_type not in VOTE_TYPES:
         raise ChainError("unknown vote type")
-    if block_hash is not None and len(block_hash) != HASH_BYTES:
+    if not isinstance(chain_id, str) or not chain_id:
+        raise ChainError("a chain id is required")
+    for value, limit in ((height, MAX_HEIGHT), (round_, MAX_ROUND)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
+            raise ChainError("vote height or round out of range")
+    if block_hash is not None and (not isinstance(block_hash, bytes) or len(block_hash) != HASH_BYTES):
         raise ChainError("block hash must be 32 bytes")
     return canonical_bytes(
         {
@@ -107,7 +118,7 @@ def verify_commit(commit: Commit, validators: ValidatorSet, chain_id: str) -> bo
     set and must verify, signatures must be ordered by validator key (one
     canonical encoding per signer set), and together they must hold a quorum.
     """
-    if not isinstance(commit, Commit):
+    if not isinstance(commit, Commit) or not isinstance(validators, ValidatorSet):
         return False
     for value, limit in ((commit.height, MAX_HEIGHT), (commit.round, MAX_ROUND)):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:

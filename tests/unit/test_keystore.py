@@ -107,9 +107,13 @@ def test_default_cost_is_2_to_the_15_and_works():
 
 @pytest.mark.slow
 def test_largest_accepted_cost_works():
-    """n = 2**20 needs 1 GiB of memory; checks the maxmem computation at the top of the range."""
+    """n = 2**20 needs 1 GiB of memory; checks the maxmem computation at the top of the range.
+
+    Costs above DEFAULT_MAX_DECRYPT_SCRYPT_N are only decrypted when the caller allows them
+    (security review: the cost field is not authenticated before the KDF runs).
+    """
     obj = encrypt_key(SECRET, PASSWORD, kind="k", scrypt_n=2**20)
-    assert decrypt_key(obj, PASSWORD) == ("k", SECRET)
+    assert decrypt_key(obj, PASSWORD, max_scrypt_n=2**20) == ("k", SECRET)
 
 
 def test_wrong_password(sealed):
@@ -288,7 +292,9 @@ def test_scrypt_n_accepted_values_reach_the_kdf(sealed, n, monkeypatch):
     monkeypatch.setattr(keystore.hashlib, "scrypt", fake)
     obj = encrypt_key(SECRET, PASSWORD, kind="k", scrypt_n=n)
     assert obj["n"] == n
-    assert decrypt_key(obj, PASSWORD) == ("k", SECRET)
+    # costs above the default decryption limit need the caller's explicit permission (security review)
+    allowed = max(n, keystore.DEFAULT_MAX_DECRYPT_SCRYPT_N)
+    assert decrypt_key(obj, PASSWORD, max_scrypt_n=allowed) == ("k", SECRET)
     assert seen == [(n, 8, 1, 32, 16)] * 2
 
 

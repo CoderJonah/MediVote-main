@@ -4,6 +4,17 @@ Validators are fixed in the genesis document.  A decision needs signatures
 carrying strictly more than two thirds of the total voting power, so two
 conflicting decisions would require more than one third of the power to sign
 both, which is the Byzantine fault bound the chain tolerates.
+
+Proposer selection is plain round robin over the sorted keys and ignores
+voting power.  That does not touch safety: which block becomes final is
+decided by the quorum rule alone, and a proposer can only offer a block, never
+finalise one.  It does bear on fairness and liveness when powers are unequal:
+a validator with 1% of the power proposes as often as one with 50%, so a
+faulty minority split over many low-power keys gets more than its share of
+proposals (rounds it can waste, transactions it can leave out until an honest
+proposer's turn).  The order is also predictable far in advance.  Keep powers
+roughly equal, or replace ``proposer`` with a weighted rotation, before
+relying on fairness.
 """
 
 from __future__ import annotations
@@ -43,6 +54,12 @@ class ValidatorSet:
     """An immutable, canonically ordered set of validators."""
 
     def __init__(self, validators: Sequence[Validator]) -> None:
+        if isinstance(validators, (str, bytes, bytearray, dict)):
+            raise ChainError("validators must be a sequence of Validator")
+        try:
+            validators = tuple(validators)
+        except TypeError as exc:
+            raise ChainError("validators must be a sequence of Validator") from exc
         if not 1 <= len(validators) <= MAX_VALIDATORS:
             raise ChainError("a chain needs between 1 and 200 validators")
         seen: set[bytes] = set()
@@ -88,20 +105,34 @@ class ValidatorSet:
         return len(self._validators)
 
     def __contains__(self, public_key: object) -> bool:
-        return public_key in self._power
+        # Only ``bytes`` can be a member; anything else (also the unhashable) is simply not one.
+        return isinstance(public_key, bytes) and public_key in self._power
 
     def power_of(self, public_key: bytes) -> int:
-        return self._power.get(public_key, 0)
+        return self._power[public_key] if public_key in self else 0
 
     def power_of_signers(self, signers: Iterable[bytes]) -> int:
-        """Total power of the *distinct* validators among ``signers``."""
-        return sum(self._power.get(pk, 0) for pk in set(signers))
+        """Total power of the *distinct* validators among ``signers``.
+
+        Keys that are not validators, and values that are not keys at all, count for nothing.
+        """
+        try:
+            distinct = {pk for pk in signers if isinstance(pk, bytes)}
+        except TypeError:  # not iterable
+            return 0
+        return sum(self._power.get(pk, 0) for pk in distinct)
 
     def has_quorum(self, signers: Iterable[bytes]) -> bool:
         return self.power_of_signers(signers) >= self.quorum_power
 
     def proposer(self, height: int, round_: int) -> bytes:
-        """Round-robin proposer for ``(height, round)`` over the sorted set."""
+        """Round-robin proposer for ``(height, round)`` over the sorted set.
+
+        Ignores voting power; see the module docstring for what that means.
+        """
+        for value in (height, round_):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ChainError("height and round must be integers")
         if height < 0 or round_ < 0:
             raise ChainError("height and round must be non-negative")
         return self._validators[(height + round_) % len(self._validators)].public_key

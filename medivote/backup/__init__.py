@@ -7,9 +7,13 @@ after loss or corruption without trusting the storage.
     archive        the archive format: create, verify, extract
     destinations   where archives are stored
     manager        replication, verification, retention and restore
+    chain          a node's data directory: consistent copy, chain re-verification
+                   on restore, rollback protection, key custodians
 
-This layer backs up a directory tree and knows nothing about blocks; chain
-re-verification after a restore plugs in through ``post_restore_check``.
+Everything exported here backs up a directory tree and knows nothing about
+blocks; chain re-verification after a restore plugs in through
+``post_restore_check``.  ``medivote.backup.chain`` is the one module that
+imports ``medivote.chain``, and it is imported by name, not from here.
 """
 
 from .archive import (
@@ -17,6 +21,7 @@ from .archive import (
     create_archive,
     extract_archive,
     read_archive_info,
+    read_unverified_archive_info,
     verify_archive,
 )
 from .destinations import Destination, LocalDirectoryDestination
@@ -49,6 +54,7 @@ __all__ = [
     "create_archive",
     "extract_archive",
     "read_archive_info",
+    "read_unverified_archive_info",
     "recover_secret",
     "share_from_text",
     "share_to_text",

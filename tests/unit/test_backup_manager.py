@@ -236,7 +236,7 @@ def test_object_names_sort_by_time(env):
     manager = env.manager()
     names = [env.backup_at(manager, when) for when in (MONDAY, MONDAY + 1000, MONDAY + DAY, MONDAY + 400 * DAY)]
     assert names == sorted(names) and len(set(names)) == 4
-    info = read_archive_info(env.path("a", names[0]))
+    info = read_archive_info(env.path("a", names[0]), trusted_signers=TRUSTED)
     assert archive_object_name(info) == names[0]
     zero = ArchiveInfo(b"\xab" * 32, "", 0, b"", 0, 0, b"")
     assert archive_object_name(zero) == "medivote-19700101T000000Z-abababab.mvbak"

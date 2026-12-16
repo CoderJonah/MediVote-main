@@ -35,6 +35,48 @@ Wire form and checks
 * All prover randomness, including the simulated challenges and responses,
   is hedged through :func:`sigma.derive_nonce`, so a weak random number
   generator alone does not give away which branch was simulated.
+
+Why it is sound (and what the tests pin down)
+---------------------------------------------
+* *Special soundness.*  Two accepting proofs with the same commitments and
+  different hashes differ in at least one branch challenge; in that branch
+  ``r = (s - s') / (c - c')`` satisfies ``a = r*G`` and ``b - v*G = r*K``.
+  A zero branch challenge is legitimate (a simulated branch may use any
+  challenge), which is why zero is accepted on the wire here although the
+  ring signature refuses it.
+* *Arithmetic.*  Every challenge and response must be a canonical scalar in
+  ``[0, N-1]``; the sum is taken modulo N.  Allowed values are compared
+  modulo N, so ``(0, N)`` is a list with a duplicate and is refused, while
+  ``(N, N + 1)`` is the same statement as ``(0, 1)``.
+* *Degenerate statements open nothing.*  ``K == G`` makes the ciphertext
+  readable by everybody but the proof still means what it says.  ``a == K``
+  needs the decryption key as randomness.  ``b == v*G`` with ``a`` not at
+  infinity is *not* an encryption of ``v``: that branch's second equation
+  becomes ``s*K = t2``, which fixes ``s`` before the challenge is known, so
+  the branch can only be simulated.
+* *No transfer.*  The key, both ciphertext components, the allowed list in
+  order and the context are hashed, so a proof does not verify for another
+  ciphertext (not even a rerandomisation), key, list or context.
+
+What the caller must get right
+------------------------------
+* A proof is bound to its ciphertext but a ballot is a set of ciphertexts
+  with proofs that anybody can read off the chain.  The ``context`` must
+  therefore include something only the casting ballot has, the key image of
+  its ring signature, as well as the election.  Otherwise a voter can submit
+  a copy of somebody else's ciphertexts and proofs as their own ballot,
+  which reveals a vote in a small election (the Helios ballot-copying
+  attack).
+* The ranking constraint for candidates ``i < j < k`` is that
+  ``x_ij + x_jk - x_ik`` is 0 or 1, proven on ``ct_ij + ct_jk - ct_ik`` with
+  the randomness combined the same way.  Of the eight bit patterns it
+  accepts the six transitive ones and refuses the two cycles (sum 2 and sum
+  -1); together with one bit proof per pair this admits exactly the ``n!``
+  strict rankings.  The verifier must recompute the combined ciphertext
+  itself and must demand a proof for every pair and every triple.
+* A combined ciphertext whose ``a`` is the point at infinity is refused by
+  the verifier.  Only the voter who chose the randomness can cause that, and
+  it only spoils their own ballot.
 """
 
 from __future__ import annotations
@@ -70,7 +112,15 @@ class SetMembershipProof:
     responses: tuple[int, ...]
 
     def to_obj(self) -> dict[str, list[str]]:
-        """``{"c": [hex64, ...], "s": [hex64, ...]}``."""
+        """``{"c": [hex64, ...], "s": [hex64, ...]}``.
+
+        Raises :class:`CryptoError` for a proof :meth:`from_obj` would not
+        read back: no branches or more than :data:`MAX_SET_SIZE`, a different
+        number of challenges and responses, or a scalar out of range.
+        """
+        size = len(self.challenges) if isinstance(self.challenges, tuple) else 0
+        if not 1 <= size <= MAX_SET_SIZE or not _well_formed(self, size):
+            raise CryptoError("set-membership proof cannot be encoded")
         return {
             "c": [scalar_to_hex(c) for c in self.challenges],
             "s": [scalar_to_hex(s) for s in self.responses],

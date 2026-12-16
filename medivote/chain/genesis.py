@@ -21,8 +21,10 @@ well-formed JSON value that is not a valid genesis document raises
 
 from __future__ import annotations
 
+import errno
 import os
 import secrets
+import stat
 from dataclasses import dataclass, field
 from typing import Any, Union
 
@@ -220,11 +222,16 @@ def fsync_directory(directory: PathLike) -> None:
 
 
 def write_file_atomic(path: PathLike, data: bytes) -> None:
-    """Replace ``path`` with ``data`` so that a crash leaves the old or the new content."""
+    """Replace ``path`` with ``data`` so that a crash leaves the old or the new content.
+
+    Whatever goes wrong (also an error that is not an ``OSError``, such as
+    ``data`` of the wrong type or an interrupt), no temporary file is left behind.
+    """
     target = os.fspath(path)
     directory = os.path.dirname(os.path.abspath(target))
     temporary = f"{target}.{secrets.token_hex(8)}.tmp"
     try:
+        # O_EXCL: the name is new, so a symbolic link planted at it is never followed.
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             view = memoryview(data)
@@ -235,20 +242,37 @@ def write_file_atomic(path: PathLike, data: bytes) -> None:
             os.close(fd)
         os.replace(temporary, target)
         fsync_directory(directory)
-    except OSError as exc:
+    except BaseException as exc:
         try:
             os.unlink(temporary)
         except OSError:
             pass
-        raise StorageError(f"could not write {target}: {exc}") from exc
+        if isinstance(exc, OSError):
+            raise StorageError(f"could not write {target}: {exc}") from exc
+        raise
 
 
-def read_file_bounded(path: PathLike, max_bytes: int) -> bytes:
-    """Read a whole file, refusing one that is longer than ``max_bytes``."""
+def _open_plain(name: str, flags: int) -> int:
+    # O_NONBLOCK: opening a FIFO must not wait for a writer.  O_NOFOLLOW: a link is not the file.
+    return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
+def read_file_bounded(path: PathLike, max_bytes: int, *, regular_file: bool = False) -> bytes:
+    """Read a whole file, refusing one that is longer than ``max_bytes``.
+
+    With ``regular_file=True`` the path itself must be a regular file.  A
+    symbolic link (which could lead anywhere), a FIFO (which would block for
+    ever) and a device (which never ends) are refused with ``StorageError``
+    without being read.
+    """
     try:
-        with open(path, "rb") as handle:
+        with open(path, "rb", opener=_open_plain if regular_file else None) as handle:
+            if regular_file and not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise StorageError(f"{os.fspath(path)} is not a regular file")
             data = handle.read(max_bytes + 1)
     except OSError as exc:
+        if regular_file and exc.errno == errno.ELOOP:
+            raise StorageError(f"{os.fspath(path)} is a symbolic link, not a regular file") from exc
         raise StorageError(f"could not read {os.fspath(path)}: {exc}") from exc
     if len(data) > max_bytes:
         raise StorageError(f"{os.fspath(path)} is larger than {max_bytes} bytes")

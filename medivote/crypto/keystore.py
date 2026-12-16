@@ -23,11 +23,22 @@ Things to know
   raise :class:`CryptoError` with :data:`DECRYPT_FAILED`.  The specific reason
   a file was rejected as malformed is kept on ``__cause__`` for debugging.
 * Key derivation needs about ``128 * 8 * n`` bytes of memory: 32 MiB at the
-  default ``n = 2**15`` and 1 GiB at the largest accepted ``n = 2**20``.  ``n``
-  is read from the file before anything is authenticated, so whoever can
-  write the file can make one decryption attempt cost that much.  If the
-  memory cannot be had, the error says so (:data:`KDF_FAILED`) instead of
-  blaming the password.
+  default ``n = 2**15`` and 1 GiB at the largest ``n = 2**20`` the format
+  allows.  ``n`` is read from the file before anything is authenticated, so
+  whoever can write the file chooses what one decryption attempt costs.
+  :func:`decrypt_key` therefore refuses, before any key derivation, a file
+  whose ``n`` is above ``max_scrypt_n``; the default limit is
+  :data:`DEFAULT_MAX_DECRYPT_SCRYPT_N` (``2**17``: 128 MiB, a few tenths of a
+  second).  A key that was deliberately written with a larger ``scrypt_n``
+  must be read with ``max_scrypt_n`` set at least as high: an explicit choice
+  of the caller, never of the file.  The refusal has its own message
+  (:data:`KDF_TOO_COSTLY`); it depends only on the cost field, which is public,
+  and on the caller's limit, never on the password.  If the memory for an
+  allowed cost cannot be had, the error says so (:data:`KDF_FAILED`) instead
+  of blaming the password.
+* :func:`load_keyfile` follows symbolic links, like any ordinary read.
+  :func:`save_keyfile` never writes through one: the final path component is
+  replaced, or refused, as a name.
 * Passwords are compared after Unicode NFKC normalisation, so the same
   password typed on different keyboards or systems gives the same key.  The
   NFKC tables grow with each Unicode version; a password made of characters
@@ -64,6 +75,10 @@ SCRYPT_DKLEN = 32
 MIN_SCRYPT_N = 2**10
 MAX_SCRYPT_N = 2**20
 DEFAULT_SCRYPT_N = 2**15
+# The largest cost decrypt_key accepts from a file unless the caller allows
+# more.  Four times the default cost, so the default written by encrypt_key
+# can be raised twice without breaking readers that kept this limit.
+DEFAULT_MAX_DECRYPT_SCRYPT_N = 2**17
 SALT_BYTES = 16
 NONCE_BYTES = 12
 TAG_BYTES = 16
@@ -75,6 +90,10 @@ FILE_MODE = 0o600
 
 DECRYPT_FAILED = "wrong password or corrupted key file"
 KDF_FAILED = "scrypt key derivation failed (not enough memory?)"
+KDF_TOO_COSTLY = (
+    "key file asks for more scrypt work than allowed; "
+    "pass max_scrypt_n to accept it if this key was written with a higher cost"
+)
 
 _TAG_AAD = "medivote/keystore/aad"
 _FIELDS = frozenset(
@@ -265,21 +284,38 @@ def encrypt_key(
     }
 
 
-def decrypt_key(obj: dict[str, Any], password: str) -> tuple[str, bytes]:
+def decrypt_key(
+    obj: dict[str, Any],
+    password: str,
+    *,
+    max_scrypt_n: int = DEFAULT_MAX_DECRYPT_SCRYPT_N,
+) -> tuple[str, bytes]:
     """Return ``(kind, secret)``.
 
     Raises :class:`CryptoError` with the message :data:`DECRYPT_FAILED` for a
     wrong password and for any object that is malformed or was modified, so a
     caller (or an attacker watching error messages) cannot tell them apart.
-    The only other failures are an unusable ``password`` argument and
-    :data:`KDF_FAILED` when scrypt cannot get its memory.
+    The only other failures are an unusable ``password`` or ``max_scrypt_n``
+    argument, :data:`KDF_TOO_COSTLY` when the file's scrypt cost is above
+    ``max_scrypt_n`` (decided before any key derivation, from the file's
+    public cost field alone), and :data:`KDF_FAILED` when scrypt cannot get
+    its memory.
+
+    ``max_scrypt_n`` bounds the work an unauthenticated file can demand: about
+    ``1024 * max_scrypt_n`` bytes of memory per attempt.  Raise it (up to
+    :data:`MAX_SCRYPT_N`) only for keys you know were written with a higher
+    ``scrypt_n``.
     After success ``obj["kind"]`` and ``obj["public"]`` are authentic.
     """
+    if not _valid_n(max_scrypt_n):
+        raise CryptoError("max_scrypt_n must be a power of two in [2**10, 2**20]")
     pw = _password_bytes(password)
     try:
         parsed = _parse(obj)
     except _Malformed as exc:
         raise CryptoError(DECRYPT_FAILED) from exc
+    if parsed.n > max_scrypt_n:
+        raise CryptoError(KDF_TOO_COSTLY)
     key = _derive(pw, parsed.salt, parsed.n)
     try:
         secret = AESGCM(key).decrypt(

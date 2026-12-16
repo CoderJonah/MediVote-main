@@ -24,6 +24,28 @@ same ballots get the same Borda result.  The convention rewards truncation
 (ranking only your favourite denies points to everyone else); that is a
 property of the rule, not of this code.
 
+**The alternatives, by name.**  For a ballot that ranks ``r`` of the ``n``
+candidates:
+
+* *this module*: the ranked candidates get ``n-1, n-2, ...`` as on a complete
+  ballot, the unranked get 0;
+* *modified Borda count*: the ranked candidates get ``r, r-1, ..., 1``, the
+  unranked 0, so a short ballot carries less weight;
+* *averaging* ("tournament style"): as this module for the ranked, and the
+  unranked share equally the points not handed out, so every ballot hands
+  out the same total;
+* Borda's own scale ``n, n-1, ..., 1`` with 1 for an unranked candidate is
+  this module's score plus one point per ballot: the same order.  Positional
+  rules with other weights (Dowdall's ``1, 1/2, 1/3, ...`` used in Nauru) are
+  different rules and are not offered.
+
+All of them agree on complete ballots (up to that constant).  On truncated
+ballots they can elect three different candidates from the same ballots.
+With complete ballots, and with averaging, the Borda count never elects a
+candidate who loses to every other candidate head to head; under this
+module's convention (and under the modified count) bullet votes can make
+such a candidate win.  See docs/TALLY_RULES.md, section 3.7.
+
 Ties.  The highest score wins and the ranking is by decreasing score.
 Candidates with equal scores are ordered by the tie-break order
 (:func:`medivote.tally.ties.tie_order`), earlier first, and ``tie_broken`` is
@@ -78,13 +100,17 @@ def count_borda(scores: Sequence[int], order: Sequence[int]) -> RuleOutcome:
     return RuleOutcome(ranking[0], ranking, tie_used, details)
 
 
-def borda(matrix: Sequence[Sequence[int]], tie_seed: bytes = b"") -> RuleOutcome:
+def borda(
+    matrix: Sequence[Sequence[int]], tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """Borda count from a pairwise matrix (row sums); see the module docstring."""
     scores = borda_scores_from_pairwise(matrix)
-    return count_borda(scores, tie_order(len(scores), tie_seed))
+    return count_borda(scores, tie_order(len(scores), tie_seed, allow_unseeded=allow_unseeded))
 
 
-def borda_from_rankings(rankings: Sequence[Sequence[int]], n: int, tie_seed: bytes = b"") -> RuleOutcome:
+def borda_from_rankings(
+    rankings: Sequence[Sequence[int]], n: int, tie_seed: bytes = b"", *, allow_unseeded: bool = False
+) -> RuleOutcome:
     """Borda count from rankings; always the same result as :func:`borda` on their pairwise matrix."""
     scores = borda_scores(rankings, n)
-    return count_borda(scores, tie_order(n, tie_seed))
+    return count_borda(scores, tie_order(n, tie_seed, allow_unseeded=allow_unseeded))

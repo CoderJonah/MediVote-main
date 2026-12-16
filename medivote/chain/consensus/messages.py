@@ -13,6 +13,11 @@ vote, and the value itself is bound through its collision-resistant id.
 ``verify_vote`` and ``verify_proposal`` check structure and the signature
 only.  Whether the signer is a validator, or the proposer of the round, is
 checked by :class:`~medivote.chain.consensus.core.ConsensusCore`.
+
+A :class:`ProposalHeader` is a proposal without the bytes of its value: the
+fields the proposer signed.  It is all that is needed to check the signature
+later, so evidence of an equivocating proposer and the write-ahead log carry
+headers instead of whole values.
 """
 
 from __future__ import annotations
@@ -284,6 +289,112 @@ def verify_proposal(
     except (ChainError, CryptoError, EncodingError):
         return False
     return sigs.verify(proposal.proposer, SIG_TAG_PROPOSAL, message, proposal.signature)
+
+
+# -- proposal headers ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProposalHeader:
+    """What a proposer signed for ``(height, round)``: the proposal without its value.
+
+    The value is bound through ``value_id``, the application's id of it, exactly
+    as in :func:`proposal_sign_bytes`.
+    """
+
+    height: int
+    round: int
+    value_id: bytes
+    valid_round: int
+    proposer: bytes
+    signature: bytes
+
+    @classmethod
+    def of(cls, proposal: Proposal, value_id: bytes) -> "ProposalHeader":
+        """The header of ``proposal``; ``value_id`` must be the application's id of its value."""
+        header = cls(
+            height=proposal.height,
+            round=proposal.round,
+            value_id=value_id,
+            valid_round=proposal.valid_round,
+            proposer=proposal.proposer,
+            signature=proposal.signature,
+        )
+        if not proposal_header_well_formed(header):
+            raise ConsensusError("a proposal header needs a well-formed proposal and a 32-byte value id")
+        return header
+
+    def with_value(self, value: bytes) -> Proposal:
+        """The full proposal again.  The caller vouches that ``value`` has this header's id."""
+        return Proposal(
+            height=self.height,
+            round=self.round,
+            value=value,
+            valid_round=self.valid_round,
+            proposer=self.proposer,
+            signature=self.signature,
+        )
+
+    def to_obj(self) -> dict[str, Any]:
+        return {
+            "height": self.height,
+            "proposer": to_hex(self.proposer),
+            "round": self.round,
+            "signature": to_hex(self.signature),
+            "valid_round": self.valid_round,
+            "value_id": to_hex(self.value_id),
+        }
+
+    @classmethod
+    def from_obj(cls, obj: Any) -> "ProposalHeader":
+        keys = {"height", "proposer", "round", "signature", "valid_round", "value_id"}
+        if not isinstance(obj, dict) or set(obj) != keys:
+            raise ConsensusError("malformed proposal header")
+        if not _is_int(obj["height"], 0, MAX_HEIGHT) or not _is_int(obj["round"], 0, MAX_ROUND):
+            raise ConsensusError("proposal height or round out of range")
+        if not _is_int(obj["valid_round"], -1, obj["round"] - 1):
+            raise ConsensusError("valid round must be -1 or an earlier round")
+        try:
+            value_id = from_hex(obj["value_id"], HASH_BYTES)
+            proposer = from_hex(obj["proposer"], sigs.PUBLIC_KEY_BYTES)
+            signature = from_hex(obj["signature"], sigs.SIGNATURE_BYTES)
+        except EncodingError as exc:
+            raise ConsensusError("malformed proposal header") from exc
+        return cls(
+            height=obj["height"],
+            round=obj["round"],
+            value_id=value_id,
+            valid_round=obj["valid_round"],
+            proposer=proposer,
+            signature=signature,
+        )
+
+
+def proposal_header_well_formed(header: object) -> bool:
+    """Structural check that never raises: types, ranges and lengths of every field."""
+    return (
+        isinstance(header, ProposalHeader)
+        and _is_int(header.height, 0, MAX_HEIGHT)
+        and _is_int(header.round, 0, MAX_ROUND)
+        and _is_int(header.valid_round, -1, header.round - 1)
+        and _is_bytes(header.value_id, HASH_BYTES)
+        and _is_bytes(header.proposer, sigs.PUBLIC_KEY_BYTES)
+        and _is_bytes(header.signature, sigs.SIGNATURE_BYTES)
+    )
+
+
+def verify_proposal_header(header: object, chain_id: str) -> bool:
+    """True iff ``header`` is well formed and signed by ``header.proposer`` for ``chain_id``."""
+    if not proposal_header_well_formed(header):
+        return False
+    assert isinstance(header, ProposalHeader)
+    try:
+        message = proposal_sign_bytes(
+            chain_id, header.height, header.round, header.value_id, header.valid_round
+        )
+    except (ChainError, CryptoError, EncodingError):
+        return False
+    return sigs.verify(header.proposer, SIG_TAG_PROPOSAL, message, header.signature)
 
 
 Message = Union[Proposal, Vote]

@@ -160,7 +160,11 @@ class SignGuard:
         directory = os.path.dirname(os.path.abspath(path))
         temporary = path + ".tmp"
         try:
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            # O_NOFOLLOW: a symbolic link planted at the temporary name must not make the
+            # guard overwrite the file it points to (and then become that link itself).
+            fd = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
             try:
                 view = memoryview(data)
                 while view:

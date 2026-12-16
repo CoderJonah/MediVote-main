@@ -35,6 +35,13 @@ What callers must do
   two functions take ``n`` to be the number of commitments they are given, so
   a list that stops after dealer ``m`` looks like a complete ``m``-dealer
   ceremony to them.
+* Check that ``commitment.index`` is the index of the trustee who actually
+  submitted it (the transaction's signer).  The proof of knowledge binds a
+  commitment to an index, not to a person: anyone can make a valid commitment
+  labelled with any index of the ceremony.
+* Treat a :class:`CryptoError` from :func:`joint_public_key`,
+  :func:`verification_key` or :func:`final_share` as "this attempt of the
+  ceremony failed", not as a crash: a dishonest dealer can provoke it (below).
 * Call :func:`verify_partial` on every partial decryption, with the
   verification key of trustee ``partial.index``, before
   :func:`combine_partials`, which does not verify anything.
@@ -44,11 +51,43 @@ What callers must do
 * A trustee multiplies whatever ``base`` it is handed by its share.  Deciding
   *which* bases may be decrypted, and when, is the caller's job.
 
+What one dishonest dealer can and cannot do
+-------------------------------------------
+Assuming every check above is made, a dealer (or any coalition of fewer than
+``threshold`` trustees) **cannot**:
+
+* choose the joint key or cancel the others' contributions (rogue key): its
+  ``C_0`` needs a proof of knowledge bound to this ceremony, its index and its
+  whole commitment, and proofs cannot be copied or adapted;
+* learn the joint secret or another trustee's final share;
+* give two trustees shares of different polynomials, or change the number of
+  trustees needed: every share is checked against the one published
+  commitment, which must have exactly ``threshold`` coefficients.
+
+It **can**:
+
+* *Bias the key.*  A dealer who publishes after seeing the other commitments
+  can try many polynomials and keep the one whose joint key it likes best:
+  about ``2**k`` attempts fix ``k`` bits of the encoded key.  This does not
+  help it decrypt, but the key is not uniformly distributed.  If that matters,
+  the protocol must make every dealer commit to a hash of its commitment
+  before any commitment is revealed; this module has no such round.
+* *Make the attempt fail.*  By sending a share that fails :func:`verify_share`
+  or sending nothing (the complaint procedure names the culprit), or by
+  publishing higher coefficients that cancel the other dealers' (for example
+  ``C_1 = -sum(other C_1)``).  Such a commitment passes
+  :func:`verify_commitment`, because only the constant term has a proof, and
+  makes :func:`joint_public_key` and :func:`verification_key` raise.  The
+  error does not say whose commitment caused it; that dealer is the one who
+  published last and, not knowing the discrete log of what it published, the
+  one who cannot deliver shares that verify.  A trustee that has already
+  received the others' shares can likewise make *its own* final share zero.
+
+Nothing a dealer does can make a ceremony that *completes* produce a key that
+fewer than ``threshold`` trustees can use.
+
 Known limits
 ------------
-* As in every joint-Feldman ceremony, dealers who publish last can bias the
-  distribution of the joint key (they see the others' commitments first).
-  They cannot learn the key or choose it.
 * The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 """
 

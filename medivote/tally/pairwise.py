@@ -10,6 +10,15 @@ The diagonal is zero.
 Every Condorcet rule and the Borda count can be computed from this matrix
 alone, which is what lets the ``pairwise`` ballot mode tally an election
 without ever opening an individual ballot.
+
+**Unranked candidates: which convention this is.**  A candidate a ballot
+leaves out is counted as ranked *below* every candidate it lists (and tied
+with the others it leaves out).  The common alternative, "no opinion", counts
+a ballot only for pairs in which it lists both candidates; the two give
+different matrices and can give different winners (worked example:
+docs/TALLY_RULES.md, section 2, "Unranked candidates").  Equal ranks other than
+that shared last place cannot be expressed: a ranking is a strict order of
+the candidates it lists.
 """
 
 from __future__ import annotations

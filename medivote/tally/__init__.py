@@ -4,6 +4,11 @@
 the entry point the chain uses; everything else is exported so that a result
 can be re-derived and inspected piece by piece.  Nothing in this package
 touches cryptography, the clock, ``random`` or floating point.
+
+docs/TALLY_RULES.md says exactly which variant of each rule is implemented,
+how it differs from the common alternatives, when ``condorcet_irv`` and
+``irv`` elect different candidates, and where the tie-break seed (which every
+call must supply) should come from.
 """
 
 from .ballots import (

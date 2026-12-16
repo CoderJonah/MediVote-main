@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from medivote.crypto import merkle
 from medivote.crypto.merkle import (
     EMPTY_ROOT,
     MAX_LEAVES,
@@ -322,3 +323,28 @@ def test_building_rejects_bad_arguments():
     for left, right in ((b"short", bytes(32)), (bytes(32), bytes(33)), (bytes(32), None), ("a" * 32, bytes(32))):
         with pytest.raises(CryptoError):
             node_hash(left, right)  # type: ignore[arg-type]
+
+
+# -- seal_root: the public way to finish a tree kept by the caller -----------
+
+
+def test_seal_root_matches_merkle_root_for_a_caller_built_tree() -> None:
+    leaves = [bytes([i]) * 3 for i in range(5)]
+    hashes = [merkle.leaf_hash(leaf) for leaf in leaves]
+    # RFC 6962 shape for five leaves: ((0,1),(2,3)),4
+    left = merkle.node_hash(merkle.node_hash(hashes[0], hashes[1]), merkle.node_hash(hashes[2], hashes[3]))
+    top = merkle.node_hash(left, hashes[4])
+    assert merkle.seal_root(5, top) == merkle.merkle_root(leaves)
+    assert merkle.seal_root(1, hashes[0]) == merkle.merkle_root(leaves[:1])
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.0, "1", 2**63])
+def test_seal_root_refuses_bad_sizes(size: object) -> None:
+    with pytest.raises(CryptoError):
+        merkle.seal_root(size, b"\x00" * 32)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("top", [b"", b"\x00" * 31, b"\x00" * 33, "00" * 32, None])
+def test_seal_root_refuses_bad_hashes(top: object) -> None:
+    with pytest.raises(CryptoError):
+        merkle.seal_root(1, top)  # type: ignore[arg-type]

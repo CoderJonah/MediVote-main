@@ -11,11 +11,57 @@
   off as a new one by renaming it;
 * a restore takes the newest backup that has a verifying copy, tries every
   destination, and puts nothing at the target until the archive has been
-  verified, extracted, read back and accepted by ``post_restore_check``;
+  verified, extracted, read back and accepted by ``post_restore_check``; a
+  backup the check rejects is dropped and the next older one is tried;
 * pruning only counts and only deletes backups it could verify.  Objects it
   cannot verify are left alone and never used up a retention slot, so a
   wrong key, a broken disk or planted files can never make it delete good
-  backups, and the newest verified backup is always kept.
+  backups, and the newest verified backup is always kept.  Retention is
+  applied twice, to all verified backups and to those that have the
+  required number of verified copies, and whatever either run keeps is
+  kept: a new backup that reached only one destination never expires an
+  older one that is properly replicated.
+
+What a destination can and cannot do
+------------------------------------
+A destination (or whoever controls it) chooses which objects it lists, what
+bytes it returns, and whether it really stores or deletes anything.  It
+cannot read a backup, alter one, or make one: every decision here rests on
+archives that verify under the backup key and a trusted signature, and on
+the creation time in the signed header, never on a listing, an object name
+or a storage timestamp.  That leaves it three things, none of which this
+class can prevent:
+
+* *Withholding.*  It can hide or damage the newer backups so that an older
+  genuine one is the newest that verifies.  ``restore`` then restores that
+  older backup and reports the failed copies; a caller that knows how far
+  the data had got must check that itself in ``post_restore_check``
+  (``medivote.backup.chain.restore_node`` has ``min_height`` for this).
+* *Lying consistently.*  A destination that stores nothing but answers the
+  read-back correctly (from a cache, say) is counted as a verified copy at
+  backup time.  Only a later ``verify_all`` from a different vantage point,
+  or a restore, shows it.  This is why ``min_copies`` is at least two.
+* *Size.*  Nothing bounds how many bytes a destination returns for one
+  object, so it can fill the working directory.
+
+Times are the *creator's*: a backup made while the node's clock was wrong
+keeps the wrong time for good.  One stamped far in the future stays "the
+newest" until an operator deletes it by hand.
+
+Restoring next to hostile neighbours
+------------------------------------
+``restore`` opens the parent of the destination once and works relative to
+that descriptor: the staging directory and the tree in it are held open
+from the moment they are made, fetched copies are kept in the manager's own
+working directory, and the final rename is checked to have put the very
+directory that was written at the destination.  A staging directory that
+is swapped for a link therefore fails the restore instead of redirecting
+it.  ``post_restore_check`` necessarily receives a *path*; the staging
+directory is confirmed to be the right one immediately before and after
+the call, which catches a swap but not one that is undone again while the
+check runs.  As with ``extract_archive``, someone who can rename entries in
+the parent directory can still replace the destination after the restore
+has returned, so restore into a directory only the operator can write to.
 
 Object names sort by time:
 ``medivote-<UTC yyyymmddThhmmssZ>-<first 8 hex of the archive id>.mvbak``.
@@ -51,15 +97,23 @@ from typing import Callable, Iterator, Sequence, Union
 from ..crypto.sigs import SigningKey
 from ..errors import BackupError
 from .archive import (
+    _DIR_OPEN,
+    _DIR_OPEN_NOFOLLOW,
     KEY_BYTES,
     MAX_CREATED_MS,
     ArchiveInfo,
+    _check_destination_at,
     _check_trusted,
-    _fsync_dir,
+    _discard_private_dir,
+    _is_same_directory,
+    _make_private_dir,
+    _move_into_place,
+    _open_archive,
+    _remove_contents,
+    _verify_open_archive,
+    _write_tree,
     check_restore_destination,
     create_archive,
-    extract_archive,
-    read_archive_info,
     verify_archive,
 )
 from .destinations import Destination, is_valid_object_name
@@ -71,6 +125,8 @@ DEFAULT_MIN_COPIES = 2
 _OBJECT_NAME = re.compile(r"medivote-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-[0-9a-f]{8}\.mvbak")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MS_PER_DAY = 86_400_000
+_STAGING_PREFIX = ".medivote-restore-"  # fixed and short: the destination's own name may be 255 bytes
+_TREE = "tree"
 
 
 def system_clock_ms() -> int:
@@ -198,6 +254,12 @@ class BackupRecord:
 
 @dataclass(frozen=True)
 class RestoreReport:
+    """What was restored, from where, and every copy or backup that was passed over on the way.
+
+    If ``failures`` is not empty and names a backup newer than
+    ``object_name``, an *older* backup was restored: look at why.
+    """
+
     object_name: str
     destination: str
     info: ArchiveInfo
@@ -273,6 +335,11 @@ class BackupManager:
     def required_copies(self) -> int:
         """Verified copies a backup needs: ``min_copies`` capped at the number of destinations."""
         return self._required
+
+    @property
+    def work_dir(self) -> str | None:
+        """Where archive files in transit are kept; ``None`` means the system temporary directory."""
+        return self._work_dir
 
     # -- internals -----------------------------------------------------------
 
@@ -405,6 +472,68 @@ class BackupManager:
         records, problems = self._survey()
         return [copy for record in records for copy in record.copies] + problems
 
+    def _holders(self, archive_name: str | None, failures: list[CopyStatus]) -> dict[str, list[Destination]]:
+        """Which destinations claim to hold which backup.  Claims only: nothing is believed yet."""
+        holders: dict[str, list[Destination]] = {}
+        for destination in self._destinations:
+            if archive_name is not None:
+                holders.setdefault(archive_name, []).append(destination)
+                continue
+            try:
+                names = {name for name in destination.list() if _name_time_ms(name) is not None}
+            except Exception as exc:
+                failures.append(CopyStatus(destination.name, "", False, f"could not list: {_describe(exc)}", None))
+                continue
+            for name in names:
+                holders.setdefault(name, []).append(destination)
+        return holders
+
+    @staticmethod
+    def _drop_tree(staging_fd: int, tree_fd: int) -> None:
+        """Remove a staged tree again.  Closes ``tree_fd``."""
+        if tree_fd >= 0:
+            _remove_contents(tree_fd)
+            os.close(tree_fd)
+        try:
+            os.rmdir(_TREE, dir_fd=staging_fd)
+        except OSError:
+            pass
+
+    def _stage(
+        self, destination: Destination, name: str, scratch: str, staging_fd: int, tree: str
+    ) -> tuple[ArchiveInfo, int]:
+        """Fetch one copy, verify it completely, and only then write its tree into the staging directory.
+
+        Returns the signed header information and an open descriptor of the
+        staged tree.  On any failure nothing is left in the staging directory.
+        The copy is fetched into ``scratch`` under a name of its own, so that
+        whatever one destination leaves there cannot get in the way of the next.
+        """
+        local = os.path.join(scratch, f"restore-{secrets.token_hex(8)}{ARCHIVE_SUFFIX}")
+        tree_fd = -1
+        made = False
+        try:
+            destination.get(name, local)
+            with _open_archive(local) as handle:
+                scan = _verify_open_archive(handle, self._key, frozenset(self._trusted))
+                info = scan.header.info()
+                if archive_object_name(info) != name:
+                    raise BackupError("the object name does not match the signed archive stored under it")
+                os.mkdir(_TREE, 0o700, dir_fd=staging_fd)
+                made = True
+                tree_fd = os.open(_TREE, _DIR_OPEN_NOFOLLOW, dir_fd=staging_fd)
+                _write_tree(handle, scan, self._key, tree, tree_fd)
+            return info, tree_fd
+        except BaseException:
+            if made:
+                self._drop_tree(staging_fd, tree_fd)
+            raise
+        finally:
+            try:
+                os.unlink(local)
+            except OSError:  # nothing was fetched, or the destination left something that is not a file
+                shutil.rmtree(local, ignore_errors=True)
+
     def restore(
         self,
         dest_dir: PathArg,
@@ -419,90 +548,118 @@ class BackupManager:
         extracts; every copy that failed on the way is in the report.  The
         tree is staged next to ``dest_dir``; ``post_restore_check`` is called
         with the staged directory and the tree is moved into place only if
-        it returns.  If it raises, or anything else fails,
-        :class:`BackupError` is raised and nothing is left at ``dest_dir``.
+        it returns.
+
+        If ``post_restore_check`` raises (any ``Exception``), that backup is
+        rejected: its other copies are the same signed content and are not
+        tried, and the next older backup is.  The rejection is in the
+        report's ``failures``.  When nothing can be restored
+        :class:`BackupError` is raised and nothing is left at ``dest_dir``;
+        if the check rejected a backup, the error says so and its cause is
+        the exception the check raised for the newest one.  A named backup
+        has no fallback.
         """
         dest = os.path.abspath(os.fspath(dest_dir))
-        parent = os.path.dirname(dest)
+        parent, base = os.path.split(dest)
         if archive_name is not None and _name_time_ms(archive_name) is None:
             raise BackupError(f"not a backup object name: {archive_name!r}")
-        staging: str | None = None
         failures: list[CopyStatus] = []
+        rejections: list[tuple[str, BaseException]] = []
+        parent_fd = staging_fd = tree_fd = -1
+        staging_name: str | None = None
         try:
             check_restore_destination(dest)
-            holders: dict[str, list[Destination]] = {}
-            for destination in self._destinations:
-                if archive_name is not None:
-                    holders.setdefault(archive_name, []).append(destination)
-                    continue
-                try:
-                    names = {name for name in destination.list() if _name_time_ms(name) is not None}
-                except Exception as exc:
-                    failures.append(
-                        CopyStatus(destination.name, "", False, f"could not list: {_describe(exc)}", None)
+            parent_fd = os.open(parent, _DIR_OPEN)
+            _check_destination_at(parent_fd, base, dest)
+            holders = self._holders(archive_name, failures)
+            staging_name, staging_fd = _make_private_dir(parent_fd, parent, _STAGING_PREFIX)
+            tree = os.path.join(parent, staging_name, _TREE)
+
+            def staging_is_ours() -> None:
+                assert staging_name is not None
+                if not (
+                    _is_same_directory(parent_fd, staging_name, staging_fd)
+                    and _is_same_directory(staging_fd, _TREE, tree_fd)
+                ):
+                    raise BackupError(
+                        "the staging directory was replaced while restoring; nothing was put in place "
+                        "(can someone else write to the parent of the destination?)"
                     )
-                    continue
-                for name in names:
-                    holders.setdefault(name, []).append(destination)
-            staging = tempfile.mkdtemp(prefix="." + os.path.basename(dest) + ".restore-", dir=parent)
-            tree = os.path.join(staging, "tree")
-            local = os.path.join(staging, "copy" + ARCHIVE_SUFFIX)
-            chosen: tuple[str, str, ArchiveInfo] | None = None
-            for name in sorted(holders, reverse=True):  # names sort by time: newest first
-                for destination in holders[name]:
-                    try:
-                        destination.get(name, local)
-                        if archive_object_name(read_archive_info(local)) != name:
-                            raise BackupError("the object name does not match the archive stored under it")
-                        info = extract_archive(local, tree, key=self._key, trusted_signers=self._trusted)
-                        if archive_object_name(info) != name:
-                            raise BackupError("the object name does not match the signed archive stored under it")
-                    except Exception as exc:
-                        failures.append(CopyStatus(destination.name, name, False, _describe(exc), None))
-                        shutil.rmtree(tree, ignore_errors=True)
-                        continue
-                    finally:
+
+            with self._scratch() as scratch:
+                for name in sorted(holders, reverse=True):  # names sort by time: newest first
+                    for destination in holders[name]:
                         try:
-                            os.unlink(local)
-                        except OSError:
-                            pass
-                    chosen = (name, destination.name, info)
-                    break
-                if chosen is not None:
-                    break
-            if chosen is None:
-                details = "; ".join(
-                    f"{failure.destination}/{failure.object_name or '*'}: {failure.error}" for failure in failures
-                )
-                raise BackupError(f"no backup copy could be verified and restored ({details or 'none found'})")
-            if post_restore_check is not None:
-                try:
-                    post_restore_check(Path(tree))
-                except Exception as exc:
-                    raise BackupError(f"post-restore check rejected {chosen[0]}: {_describe(exc)}") from exc
-            check_restore_destination(dest)
-            os.rename(tree, dest)
-            _fsync_dir(parent)
-            return RestoreReport(chosen[0], chosen[1], chosen[2], Path(dest), tuple(failures))
+                            info, tree_fd = self._stage(destination, name, scratch, staging_fd, tree)
+                        except Exception as exc:
+                            failures.append(CopyStatus(destination.name, name, False, _describe(exc), None))
+                            continue
+                        if post_restore_check is not None:
+                            staging_is_ours()
+                            try:
+                                post_restore_check(Path(tree))
+                            except Exception as exc:
+                                rejections.append((name, exc))
+                                failures.append(
+                                    CopyStatus(
+                                        destination.name,
+                                        name,
+                                        False,
+                                        f"post-restore check rejected it: {_describe(exc)}",
+                                        None,
+                                    )
+                                )
+                                self._drop_tree(staging_fd, tree_fd)
+                                tree_fd = -1
+                                break  # every copy of this backup has the same signed content
+                            staging_is_ours()
+                        _move_into_place(staging_fd, _TREE, parent_fd, base, tree_fd, dest)
+                        return RestoreReport(name, destination.name, info, Path(dest), tuple(failures))
+            details = "; ".join(
+                f"{failure.destination}/{failure.object_name or '*'}: {failure.error}" for failure in failures
+            )
+            if rejections:
+                name, cause = rejections[0]
+                message = f"post-restore check rejected {name}: {_describe(cause)}"
+                if len(holders) > 1:
+                    message += f"; no other backup could be restored either ({details})"
+                raise BackupError(message) from cause
+            raise BackupError(f"no backup copy could be verified and restored ({details or 'none found'})")
         except OSError as exc:
             raise BackupError(f"could not restore to {dest!r}: {exc}") from exc
         finally:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
+            if tree_fd >= 0:
+                os.close(tree_fd)
+            if staging_fd >= 0:
+                assert staging_name is not None
+                _discard_private_dir(parent_fd, staging_name, staging_fd)
+                os.close(staging_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
     def prune(self) -> list[str]:
         """Delete expired backups everywhere; returns the object names that are gone.
 
         Only backups with a verifying copy are counted or deleted, and the
-        newest of them is always kept.  Every deletion is attempted; if some
-        fail, :class:`PruneFailed` is raised afterwards carrying what was
-        deleted and what was not.
+        newest of them is always kept.  The policy is applied to all verified
+        backups and, separately, to those with at least
+        :attr:`required_copies` verified copies; a backup is deleted only if
+        both runs let it go.  Every deletion is attempted; if some fail,
+        :class:`PruneFailed` is raised afterwards carrying what was deleted
+        and what was not.
         """
         records, _ = self._survey()
         verified = [record for record in records if record.info is not None]  # newest first
         if not verified:
             return []
         keep = select_kept([(record.object_name, record.created_ms) for record in verified], self._retention)
+        replicated = [
+            (record.object_name, record.created_ms)
+            for record in verified
+            if len(record.verified_destinations) >= self._required
+        ]
+        if replicated:
+            keep |= select_kept(replicated, self._retention)
         keep.add(verified[0].object_name)
         by_name = {destination.name: destination for destination in self._destinations}
         deleted: list[str] = []

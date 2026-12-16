@@ -732,31 +732,37 @@ def test_nothing_deterministic_marks_the_signer_position() -> None:
 def test_nonce_and_simulated_responses_come_from_the_right_sources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Changed by the security review: the other members' responses used to be
+    # drawn with random_scalar(), straight from the generator.  They are now
+    # hedged like the nonce (secret key + fresh bytes + statement + position),
+    # so a failed or replayed generator no longer marks the signer.
+    derived: list[tuple[str, int]] = []
     drawn: list[int] = []
-    nonces: list[int] = []
-    real_random, real_nonce = random_scalar, sigma.derive_nonce
+    real_nonce, real_below = sigma.derive_nonce, secrets.randbelow
 
-    def counting_random() -> int:
-        drawn.append(real_random())
+    def counting_below(bound: int) -> int:
+        drawn.append(real_below(bound))
         return drawn[-1]
 
     def counting_nonce(secret: int, tag: str, *parts: bytes) -> int:
-        nonces.append(real_nonce(secret, tag, *parts))
-        return nonces[-1]
+        derived.append((tag, real_nonce(secret, tag, *parts)))
+        return derived[-1][1]
 
-    monkeypatch.setattr(lsag, "random_scalar", counting_random)
+    monkeypatch.setattr(secrets, "randbelow", counting_below)
     monkeypatch.setattr(lsag, "derive_nonce", counting_nonce)
+    assert not hasattr(lsag, "random_scalar")
     ring = KEYS[:5]
     for index in range(5):
-        drawn.clear()
-        nonces.clear()
+        derived.clear()
         signature = sign(MSG, ring, SECRETS[index], TAG)
-        assert len(nonces) == 1 and len(drawn) == 4
+        assert drawn == []  # nothing is taken from the generator without the secret mixed in
+        assert [tag for tag, _ in derived] == ["lsag"] + ["lsag/sim-response"] * 4
+        nonce = derived[0][1]
         others = [s for i, s in enumerate(signature.responses) if i != index]
-        assert sorted(others) == sorted(drawn)
+        assert sorted(others) == sorted(value for _, value in derived[1:])
         # the signer's response closes the ring with exactly the derived nonce
         cs = _ref_challenges(MSG, ring, signature, TAG)
-        assert (signature.responses[index] + cs[index] * SECRETS[index]) % N == nonces[0]
+        assert (signature.responses[index] + cs[index] * SECRETS[index]) % N == nonce
 
 
 def test_nonce_covers_the_whole_statement_when_the_rng_is_stuck(
@@ -765,7 +771,6 @@ def test_nonce_covers_the_whole_statement_when_the_rng_is_stuck(
     # If the nonce repeated while the challenge changed, two signatures would
     # give away the secret key: x = (s - s') / (c' - c).
     monkeypatch.setattr(secrets, "token_bytes", lambda size: bytes(size))
-    monkeypatch.setattr(lsag, "random_scalar", lambda: 7)
     x = SECRETS[0]
 
     def nonce(message: bytes, ring: list[Point], tag: bytes) -> int:

@@ -4,6 +4,7 @@ validators.  Each property is checked over many seeds; a longer randomized
 run is marked slow.
 """
 
+import os
 import random
 
 import pytest
@@ -600,3 +601,112 @@ def test_randomized_runs():
 def test_randomized_runs_long():
     for seed in range(1000, 1600):
         check_random_run(seed, sizes=(4, 5, 7, 10))
+
+
+# -- everything at once ----------------------------------------------------------------------------------
+
+
+def mixed_run(seed, directory, sizes=(4, 5, 7)):
+    """The random scenario above (Byzantine validators of every kind within the fault bound,
+    partitions, a network that loses, delays and duplicates until it stabilises) with crashes
+    on top: every honest validator may crash several times, half of the time in the middle of
+    a step, and comes back from its sign guard and write-ahead log.  One run in three also
+    prunes rounds that are far behind."""
+    sim = random_run(seed, sizes)
+    rng = random.Random(f"mixed:{seed}")
+    sim.guard_dir = sim.wal_dir = str(directory)
+    if rng.randrange(3) == 0:
+        sim.core_options["max_round_lookbehind"] = rng.choice([1, 2, 4])
+    horizon = max(sim.network.stable_at_ms, 600)
+    for index in sim.honest:
+        at = rng.randrange(0, 200)
+        for _ in range(rng.randrange(0, 4)):
+            at += rng.randrange(10, horizon // 2)
+            sim.schedule_crash(index, at, mid_step=rng.random() < 0.5)
+            at += rng.randrange(5, 300)
+            sim.schedule_restart(index, at)
+    return sim
+
+
+def check_mixed_run(seed, directory, sizes=(4, 5, 7)):
+    """Agreement after every single event; everything else that must hold when the network
+    stabilises and at the end; and the run does end with every honest validator decided."""
+    directory.mkdir()
+    sim = mixed_run(seed, directory, sizes)
+    checked = [0, 0]  # events seen, decisions checked
+
+    def after_every_event(sim):
+        checked[0] += 1
+        assert sim.agreement(), f"fork in run {seed} at {sim.now} ms: {sim.decision_log}"
+        if len(sim.decision_log) > checked[1]:
+            checked[1] = len(sim.decision_log)
+            assert sim.commits_verify(), seed
+
+    sim.step_hook = after_every_event
+    if sim.network.stable_at_ms:
+        sim.run(sim.network.stable_at_ms)
+        assert_safe(sim)
+    sim.run(LONG)
+    assert_safe(sim)
+    assert_live(sim)
+    assert checked[0] > 0 and checked[1] == len(sim.decision_log) >= len(sim.honest)
+    assert sim.proposal_evidence_against() <= set(sim.byzantine)
+    for node in sim.nodes:
+        if node.core is not None:
+            for evidence in node.core.proposal_evidence:
+                assert verify_evidence(evidence, sim.validators, sim.chain_id)
+    sim.close()
+    return {
+        "events": checked[0],
+        "byzantine": len(sim.byzantine),
+        "partitions": len(sim.network.partitions),
+        "crashes": len(sim.crash_log),
+        "crashes mid-step": sum(1 for _, _, mid_step, _, _ in sim.crash_log if mid_step),
+        "crashes while locked": sum(1 for _, _, _, decided, locked in sim.crash_log if not decided and locked >= 0),
+        "pruning": "max_round_lookbehind" in sim.core_options,
+        "accused of voting twice": len(sim.evidence_against()),
+        "accused of proposing twice": len(sim.proposal_evidence_against()),
+        "later rounds": max(decision.round for decision in sim.decisions().values()) > 0,
+    }
+
+
+def mixed_totals(seeds, tmp_path, sizes=(4, 5, 7)):
+    totals = {}
+    for seed in seeds:
+        for key, count in check_mixed_run(seed, tmp_path / str(seed), sizes).items():
+            totals[key] = totals.get(key, 0) + count
+    return totals
+
+
+@pytest.fixture
+def quick_disk(monkeypatch):
+    """No waiting for the disk: a simulated crash abandons objects, not the machine, so
+    nothing that was written can be lost and ``fsync`` is only time."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+
+
+def test_the_simulator_refuses_core_options_it_does_not_know():
+    with pytest.raises(TypeError):
+        Simulation(4, core_options={"max_round_lookbehnid": 2})
+    assert Simulation(4, core_options={"max_round_lookbehind": 2}).run(LONG).all_decided()
+
+
+def test_everything_at_once(tmp_path, quick_disk):
+    totals = mixed_totals(range(16), tmp_path)
+    # the runs do mix what they claim to mix
+    assert totals["byzantine"] >= 20 and totals["partitions"] >= 8 and totals["pruning"] >= 3
+    assert totals["crashes"] >= 60 and totals["crashes mid-step"] >= 20 and totals["crashes while locked"] >= 3
+    assert totals["accused of voting twice"] >= 5 and totals["accused of proposing twice"] >= 1
+    assert totals["later rounds"] >= 5
+
+
+@pytest.mark.slow
+def test_everything_at_once_long(tmp_path, quick_disk):
+    """About 400 runs with up to ten validators; agreement is asserted after each of some
+    300 000 events."""
+    totals = mixed_totals(range(3000, 3400), tmp_path, sizes=(4, 5, 7, 10))
+    assert totals["events"] >= 200_000
+    assert totals["byzantine"] >= 500 and totals["partitions"] >= 150 and totals["pruning"] >= 80
+    assert totals["crashes"] >= 2000 and totals["crashes mid-step"] >= 500 and totals["crashes while locked"] >= 150
+    assert totals["accused of voting twice"] >= 150 and totals["accused of proposing twice"] >= 40
+    assert totals["later rounds"] >= 100

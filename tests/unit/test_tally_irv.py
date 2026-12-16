@@ -86,7 +86,7 @@ def test_blank_ballots_are_exhausted_from_the_start():
     result = irv([()] * 3 + [(0, 1)] * 2 + [(1, 0)], 2, b"seed")
     assert result.winner == 0
     assert rounds_of(result) == [((2, 1), 3, 3, None, "none")]
-    full = tally("irv", 2, rankings=[()] * 3 + [(0, 1)] * 2 + [(1, 0)])
+    full = tally("irv", 2, rankings=[()] * 3 + [(0, 1)] * 2 + [(1, 0)], tie_seed=b"seed")
     assert full.ballots == 6 and full.winner == 0
 
 
@@ -247,7 +247,7 @@ def test_schulze_example_has_a_natural_tie():
 
 
 def test_result_objects():
-    result = irv(TENNESSEE, 4)
+    result = irv(TENNESSEE, 4, b"seed")
     assert isinstance(result, IRVResult) and all(isinstance(r, IRVRound) for r in result.rounds)
     assert result.to_obj() == {
         "ranking": [3, 0, 1, 2],
@@ -267,7 +267,7 @@ def test_result_objects():
     with pytest.raises(AttributeError):
         result.winner = 0
     with pytest.raises(TallyError):
-        irv(TENNESSEE, 3)  # a ballot names candidate 3
+        irv(TENNESSEE, 3, b"seed")  # a ballot names candidate 3
     with pytest.raises(TallyError):
         irv(TENNESSEE, 4, "seed")
 

@@ -61,10 +61,11 @@ SCHULZE_45_STRENGTHS = [
     [25, 28, 28, 31, 0],
 ]
 
-# Seeds used throughout.  Note that the empty seed happens to give the order
-# 0, 1, 2, 3, 4 for five candidates, so a test that used only b"" could not
-# tell "the tie-break order" from "the lowest index".
-SEEDS = [b"", b"seed", b"a", b"b", b"\x00", b"medivote", b"7", b"\xff" * 32]
+# Seeds used throughout.  The empty seed is not among them: it is refused
+# unless the caller passes allow_unseeded=True (see test_tally_review.py).  It
+# happens to give the order 0, 1, 2, 3, 4 for five candidates, so a test that
+# used only b"" could not tell "the tie-break order" from "the lowest index".
+SEEDS = [b"\x00\x00", b"seed", b"a", b"b", b"\x00", b"medivote", b"7", b"\xff" * 32]
 
 
 # -- Independent reference code -------------------------------------------------

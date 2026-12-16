@@ -10,9 +10,22 @@ Design points:
 
 * **One encoding.**  ``encode()`` is the canonical JSON of ``to_obj()`` and
   ``decode()`` accepts nothing else, so a transaction has exactly one byte
-  string and ``tx_id`` (a tagged hash of it) identifies it.  The id covers the
-  signature.  A signer could therefore publish the same content under several
-  ids by signing it again; stopping replays is the state machine's job.
+  string and ``tx_id`` (a tagged hash of it) identifies it.
+* **Two identifiers, on purpose.**  ``tx_id`` covers the signature: it names
+  exactly the bytes that are in a block and under ``tx_root``, and a copy of
+  somebody's transaction with a broken signature has a different id, so it
+  cannot take the real one's place in anything keyed by id.  The price is
+  that the id is not unique per *content*.  Nobody else is known to be able
+  to turn a valid signature into a second one (the verifier in use refuses
+  ``S >= L``, which is tested, and ``R`` and the signer's key both go into
+  what is signed), but the signer can: Ed25519 nonces are the signer's choice,
+  so the holder of the key can sign the same content again and get a second
+  id.
+  ``content_id`` therefore hashes everything *except* the signature and is
+  the same for every signature of one content.  Use ``tx_id`` to name bytes
+  (indexes, inclusion proofs, gossip) and ``content_id`` to recognise "this
+  was already said" (replay protection in the state machine and the mempool).
+  Stopping replays is still the state machine's job.
 * **Bound to the chain.**  ``chain_id`` is inside the signed bytes, so a
   transaction signed for one chain is worthless on another.
 * **Immutable.**  The payload is deep-copied into read-only containers when the
@@ -43,6 +56,7 @@ MAX_PAYLOAD_DEPTH = 16
 SIG_TAG_TX = "chain/tx"
 
 _TAG_TX_ID = "medivote/tx/id"
+_TAG_TX_CONTENT = "medivote/tx/content"
 _CHAIN_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _TX_TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _TX_KEYS = frozenset({"chain_id", "payload", "signature", "signer", "type"})
@@ -144,6 +158,7 @@ class Tx:
     _encoded: bytes = field(init=False, repr=False, default=b"")
     _tx_id: bytes = field(init=False, repr=False, default=b"")
     _signature_ok: Optional[bool] = field(init=False, repr=False, default=None)
+    _content_id: Optional[bytes] = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         if not is_chain_id(self.chain_id):
@@ -186,6 +201,22 @@ class Tx:
     def tx_id(self) -> bytes:
         """32-byte identifier: a tagged hash of ``encode()``."""
         return self._tx_id
+
+    @property
+    def content_id(self) -> bytes:
+        """32-byte identifier of what the transaction says: a tagged hash of ``sign_bytes()``.
+
+        Unlike ``tx_id`` it does not cover the signature, so it is the same for
+        every signature the signer may produce over the same chain id, type,
+        payload and signer.  Two transactions with one ``content_id`` are the
+        same statement by the same sender; whether a second one is a replay is
+        for the state machine to decide.  A signed and an unsigned transaction
+        never share a ``content_id`` (the signer is part of the content).
+        """
+        if self._content_id is None:
+            object.__setattr__(self, "_content_id", tagged_hash(_TAG_TX_CONTENT, self.sign_bytes()))
+        assert self._content_id is not None
+        return self._content_id
 
     @property
     def is_signed(self) -> bool:

@@ -17,6 +17,13 @@ network, which is fine for a simulation and would be wrong for secrets.
   validator keys and may send anything to anyone.
 * Honest validators can crash and restart; with ``guard_dir`` each has a
   persistent :class:`SignGuard`, otherwise a restart forgets what was signed.
+  With ``wal_dir`` each also has a :class:`WriteAheadLog`, so a restart
+  continues where the validator stopped.  A crash can be scheduled to happen
+  in the middle of a step (``mid_step=True``): the node then dies while it is
+  handing out the actions of its next step, after everything was written to
+  disk and before some or all of it was sent.
+* ``step_hook``, if set, is called after every event, which is how the tests
+  assert agreement at every step and not only at the end.
 
 The same seed and configuration always produce the same run.
 """
@@ -35,6 +42,7 @@ from ...crypto.sigs import SigningKey
 from ..commit import PRECOMMIT, PREVOTE, verify_commit
 from ..validators import Validator, ValidatorSet
 from .core import (
+    DEFAULT_MAX_ROUND_LOOKAHEAD,
     Action,
     Broadcast,
     ConsensusCore,
@@ -44,8 +52,11 @@ from .core import (
     Timeout,
     TimeoutConfig,
 )
-from .messages import Message, Proposal, Vote, sign_proposal, sign_vote
+from .messages import DEFAULT_MAX_VALUE_BYTES, Message, Proposal, Vote, sign_proposal, sign_vote
 from .signguard import SignGuard
+from .wal import WriteAheadLog
+
+CORE_OPTIONS = ("max_value_bytes", "max_round_lookahead", "max_round_lookbehind")
 
 SIM_TIMEOUTS = TimeoutConfig(propose_ms=200, prevote_ms=100, precommit_ms=100, delta_ms=50)
 
@@ -397,6 +408,9 @@ class SimNode:
     decision: Optional[Decision] = None
     decided_at: Optional[int] = None
     sent: list[Message] = field(default_factory=list)  # everything this node ever broadcast
+    wal: Optional[WriteAheadLog] = None
+    crash_pending: bool = False  # dies while handing out the actions of its next step
+    restarts: int = 0
 
 
 _DELIVER, _TIMEOUT, _GOSSIP, _CRASH, _RESTART = range(5)
@@ -416,6 +430,7 @@ class Simulation:
         height: int = 1,
         guard_dir: Optional[str] = None,
         core_options: Optional[Mapping[str, int]] = None,
+        wal_dir: Optional[str] = None,
     ) -> None:
         self.n = n
         self.seed = seed
@@ -424,7 +439,11 @@ class Simulation:
         self.network = network or NetworkConfig()
         self.timeouts = timeouts
         self.guard_dir = guard_dir
+        self.wal_dir = wal_dir
         self.core_options = dict(core_options or {})
+        unknown = sorted(set(self.core_options) - set(CORE_OPTIONS))
+        if unknown:
+            raise TypeError(f"unknown core options: {unknown}")
         self.rng = random.Random(seed)
         self.keys = [
             SigningKey(hashlib.sha256(b"medivote-sim-key:%d:%d" % (seed, i)).digest()) for i in range(n)
@@ -439,7 +458,10 @@ class Simulation:
         self.now = 0
         self.stats = {"sent": 0, "delivered": 0, "dropped": 0, "blocked": 0, "duplicated": 0, "gossiped": 0}
         self.decision_log: list[tuple[int, int, bytes]] = []  # (time, node, value id), every Decide
+        # every crash: (time, node, died in the middle of a step, had decided, its locked round)
+        self.crash_log: list[tuple[int, int, bool, bool, int]] = []
         self.drop_filter: Optional[Callable[[int, int, Message, int], bool]] = None
+        self.step_hook: Optional[Callable[["Simulation"], None]] = None  # called after every event
         self._queue: list[tuple[int, int, int, tuple[object, ...]]] = []
         self._seq = 0
         self._lifecycle_pending = 0  # crashes and restarts that are scheduled but not done
@@ -462,10 +484,15 @@ class Simulation:
     def honest(self) -> list[int]:
         return [i for i in range(self.n) if i not in self.byzantine]
 
-    def schedule_crash(self, index: int, at_ms: int) -> None:
-        """Honest validator ``index`` loses its memory at ``at_ms`` and stays down."""
+    def schedule_crash(self, index: int, at_ms: int, *, mid_step: bool = False) -> None:
+        """Honest validator ``index`` loses its memory at ``at_ms`` and stays down.
+
+        With ``mid_step`` it dies during the first step after ``at_ms`` that produces
+        actions: a random number of them (possibly none) are carried out, the rest are
+        lost, although whatever they needed on disk is on disk.
+        """
         self._lifecycle_pending += 1
-        self._push(at_ms, _CRASH, (index,))
+        self._push(at_ms, _CRASH, (index, mid_step))
 
     def schedule_restart(self, index: int, at_ms: int) -> None:
         """A crashed validator comes back at ``at_ms`` with a new core (and its guard file, if any)."""
@@ -473,19 +500,39 @@ class Simulation:
         self._push(at_ms, _RESTART, (index,))
 
     def _new_core(self, index: int) -> ConsensusCore:
+        node = self.nodes[index]
         guard = None
         if self.guard_dir is not None:
             guard = SignGuard(os.path.join(self.guard_dir, f"validator-{index}.json"))
+        if node.wal is not None:
+            node.wal.close()
+            node.wal = None
+        options = self.core_options
+        max_value_bytes = options.get("max_value_bytes", DEFAULT_MAX_VALUE_BYTES)
+        if self.wal_dir is not None:
+            node.wal = WriteAheadLog(
+                os.path.join(self.wal_dir, f"validator-{index}.wal"), max_value_bytes=max_value_bytes
+            )
         return ConsensusCore(
             chain_id=self.chain_id,
             height=self.height,
             validators=self.validators,
             key=self.keys[index],
-            app=self.nodes[index].app,
+            app=node.app,
             sign_guard=guard,
             timeouts=self.timeouts,
-            **self.core_options,
+            max_value_bytes=max_value_bytes,
+            max_round_lookahead=options.get("max_round_lookahead", DEFAULT_MAX_ROUND_LOOKAHEAD),
+            wal=node.wal,
+            max_round_lookbehind=options.get("max_round_lookbehind"),
         )
+
+    def close(self) -> None:
+        """Close the write-ahead logs (their files stay)."""
+        for node in self.nodes:
+            if node.wal is not None:
+                node.wal.close()
+                node.wal = None
 
     def _start(self) -> None:
         self._started = True
@@ -532,10 +579,22 @@ class Simulation:
                 self._crash(*payload)  # type: ignore[arg-type]
             else:
                 self._restart(*payload)  # type: ignore[arg-type]
+            if self.step_hook is not None:
+                self.step_hook(self)
         return self
 
     def _apply(self, index: int, actions: list[Action]) -> None:
         node = self.nodes[index]
+        if node.crash_pending and actions:
+            # The node dies part of the way through carrying these out.
+            carried_out = self.rng.randrange(len(actions))
+            self._apply_actions(node, actions[:carried_out])
+            self._kill(node)
+            return
+        self._apply_actions(node, actions)
+
+    def _apply_actions(self, node: SimNode, actions: list[Action]) -> None:
+        index = node.index
         for action in actions:
             if isinstance(action, Broadcast):
                 node.sent.append(action.message)
@@ -613,20 +672,37 @@ class Simulation:
                         self._send(src.index, dst.index, message)
         self._push(self.now + self.network.gossip_interval_ms, _GOSSIP, ())
 
-    def _crash(self, index: int) -> None:
-        self._lifecycle_pending -= 1
-        node = self.nodes[index]
-        assert node.adversary is None
+    def _kill(self, node: SimNode) -> None:
+        if node.core is not None:
+            self.crash_log.append(
+                (self.now, node.index, node.crash_pending, node.core.decided is not None, node.core.locked_round)
+            )
+        node.crash_pending = False
         node.up = False
         node.core = None  # everything in memory is lost
         node.epoch += 1
+        if node.wal is not None:
+            node.wal.close()
+            node.wal = None
+
+    def _crash(self, index: int, mid_step: bool = False) -> None:
+        self._lifecycle_pending -= 1
+        node = self.nodes[index]
+        assert node.adversary is None
+        if mid_step and node.up and node.core is not None and node.core.decided is None:
+            node.crash_pending = True  # dies in _apply
+            return
+        self._kill(node)
 
     def _restart(self, index: int) -> None:
         self._lifecycle_pending -= 1
         node = self.nodes[index]
+        if node.crash_pending:
+            self._kill(node)  # it had nothing to say since; it dies now and comes back
         if node.up:
             return
         node.up = True
+        node.restarts += 1
         node.core = self._new_core(index)
         self._apply(index, node.core.start())
 
@@ -680,6 +756,14 @@ class Simulation:
         for node in self.nodes:
             if node.core is not None:
                 accused.update(self._index[evidence.validator] for evidence in node.core.evidence)
+        return accused
+
+    def proposal_evidence_against(self) -> set[int]:
+        """Validators that some honest node holds proposer-equivocation evidence against."""
+        accused: set[int] = set()
+        for node in self.nodes:
+            if node.core is not None:
+                accused.update(self._index[evidence.validator] for evidence in node.core.proposal_evidence)
         return accused
 
     def fingerprint(self) -> str:

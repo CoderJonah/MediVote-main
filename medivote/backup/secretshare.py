@@ -38,13 +38,35 @@ Two different safeguards, for two different failures:
 
 Text form, for paper: ``mvshare1-`` followed by the unpadded lower-case
 base32 of the share in groups of four separated by dashes.  Reading it back
-ignores white space and letter case and is otherwise strict, including the
-canonical form of the final base32 character.
+ignores white space and the case of ASCII letters and is otherwise strict,
+including the canonical form of the final base32 character; characters
+outside ASCII are refused, also those that would turn into an ASCII letter
+when lower-cased (the Kelvin sign).
+
+Recovery with more shares than the threshold
+--------------------------------------------
+Any ``threshold`` shares fix the polynomial, so when more are given every
+further share must lie on the polynomial through the first ``threshold`` of
+them, and recovery fails if one does not.  Together with the digest this
+gives:
+
+* shares that were damaged, or forged by holders who together know fewer
+  than ``threshold`` shares, make recovery **fail**; they make it return a
+  wrong secret only by guessing a 128-bit digest;
+* if at least ``threshold`` of the shares given are genuine, the result is the
+  right secret or an error **whatever the other shares are**, even when they
+  were forged by people who know the secret (``threshold`` or more holders
+  working together, or any single holder when the threshold is 1).
+
+What cannot be had: when fewer than ``threshold`` genuine shares are present,
+people who know the secret can supply consistent shares of a different one.
+They could also simply use the secret, so nothing is lost by that.  Recovery
+does not say *which* share is wrong when the shares disagree: leave shares out
+one at a time to find it.
 
 Limits: this is plain (not verifiable) secret sharing, so the dealer is
-trusted, and a holder who lies about a share can make recovery *fail* but
-cannot make it return a wrong secret.  Python cannot wipe memory, and the
-table lookups are not constant time.
+trusted.  Python cannot wipe memory, and the table lookups are not constant
+time.
 """
 
 from __future__ import annotations
@@ -176,6 +198,19 @@ def _decode(data: bytes) -> _Share:
     )
 
 
+def _interpolate(shares: Sequence[_Share], x: int) -> bytes:
+    """The value at ``x`` of the polynomial of lowest degree through ``shares`` (distinct indices)."""
+    value = bytes(len(shares[0].payload))
+    for share in shares:
+        numerator, denominator = 1, 1
+        for other in shares:
+            if other.index != share.index:
+                numerator = _mul(numerator, other.index ^ x)
+                denominator = _mul(denominator, other.index ^ share.index)
+        value = _xor(value, _scale(share.payload, _mul(numerator, _inv(denominator))))
+    return value
+
+
 # -- public API --------------------------------------------------------------
 
 
@@ -209,8 +244,10 @@ def recover_secret(shares: Sequence[bytes]) -> bytes:
     """Rebuild the secret from at least ``threshold`` shares of one split.
 
     Raises :class:`BackupError` for a damaged share, shares from different
-    splits, the same share twice, too few shares, or shares that do not
-    reconstruct the original secret.
+    splits, the same share twice, too few shares, shares that disagree with
+    each other (when more than ``threshold`` are given), or shares that do
+    not reconstruct the original secret.  It never returns a secret other
+    than the one that was split, except as the module docstring spells out.
     """
     if isinstance(shares, (bytes, bytearray, str)) or not isinstance(shares, Sequence):
         raise BackupError("shares must be a sequence of byte strings")
@@ -231,17 +268,18 @@ def recover_secret(shares: Sequence[bytes]) -> bytes:
         seen.add(share.index)
     if len(parsed) < first.threshold:
         raise BackupError(f"too few shares: need {first.threshold}, got {len(parsed)}")
-    # Lagrange interpolation at x = 0 through every share given.  Extra shares
-    # that do not lie on the polynomial change the result, which the digest
-    # check below then rejects.
-    wrapped = bytes(len(first.payload))
-    for share in parsed:
-        numerator, denominator = 1, 1
-        for other in parsed:
-            if other.index != share.index:
-                numerator = _mul(numerator, other.index)
-                denominator = _mul(denominator, other.index ^ share.index)
-        wrapped = _xor(wrapped, _scale(share.payload, _mul(numerator, _inv(denominator))))
+    # The first ``threshold`` shares fix the polynomial.  Every further share
+    # must lie on it: interpolating through all of them instead would let one
+    # forged share move the result wherever its author wants, and the digest
+    # stops that only for an author who does not know the secret.
+    basis = parsed[: first.threshold]
+    for extra in parsed[first.threshold :]:
+        if not hmac.compare_digest(_interpolate(basis, extra.index), extra.payload):
+            raise BackupError(
+                "the shares do not reconstruct the secret: they disagree with each other, "
+                "so at least one of them is wrong"
+            )
+    wrapped = _interpolate(basis, 0)
     secret, digest = wrapped[:-WRAP_DIGEST_BYTES], wrapped[-WRAP_DIGEST_BYTES:]
     if not hmac.compare_digest(_wrap_digest(first.set_id, first.threshold, secret), digest):
         raise BackupError("the shares do not reconstruct the secret: at least one of them is wrong")
@@ -261,7 +299,10 @@ def share_from_text(text: str) -> bytes:
         raise BackupError("share text must be a string")
     if len(text) > 2 * _MAX_TEXT_CHARS:
         raise BackupError("share text is too long")
-    cleaned = "".join(text.split()).lower()
+    cleaned = "".join(text.split())
+    if not cleaned.isascii():  # before lower(): the Kelvin sign would become a plain "k"
+        raise BackupError("share text contains characters that are never used (only ASCII is)")
+    cleaned = cleaned.lower()
     if not cleaned.startswith(TEXT_PREFIX):
         raise BackupError(f"share text must start with {TEXT_PREFIX!r}")
     groups = cleaned[len(TEXT_PREFIX) :].split("-")

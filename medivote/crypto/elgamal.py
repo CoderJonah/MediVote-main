@@ -26,6 +26,12 @@ Security notes
   example ``ct - ct``).  Such a value is fine to compute with but has no wire
   encoding: :meth:`Ciphertext.to_obj` raises, exactly like
   :meth:`Point.to_bytes`.
+* A sum whose ``a`` is the point at infinity carries its total in the clear
+  (``b`` is then ``m * G``) and gives a threshold decryption nothing to work
+  on.  It takes randomness that cancels, so every contributor would have to
+  cooperate; the tally should treat it as an error rather than decrypt it.
+* The key ``G`` (secret key 1) is accepted like any other point.  Whoever
+  fixes the election key must make sure it comes out of the key ceremony.
 * The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
 """
 

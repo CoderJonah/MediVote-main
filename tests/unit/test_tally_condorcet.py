@@ -550,10 +550,10 @@ def test_rules_validate_their_matrix_and_seed(name):
     rule = CONDORCET_RULES[name]
     for bad in (None, "abc", [[0, 1], [1]], [[0, -1], [0, 0]], [[1, 0], [0, 0]], [[0, 5, 0], [0, 0, 5], [5, 0, 0]], [[0]]):
         with pytest.raises(TallyError):
-            rule(bad)
+            rule(bad, b"seed")
     with pytest.raises(TallyError):
         rule(TENNESSEE_PAIRWISE, "seed")
-    assert rule(tuple(map(tuple, TENNESSEE_PAIRWISE))) == rule(TENNESSEE_PAIRWISE)
+    assert rule(tuple(map(tuple, TENNESSEE_PAIRWISE)), b"seed") == rule(TENNESSEE_PAIRWISE, b"seed")
     for function in (condorcet_winner, smith_set):
         for bad in (None, "abc", [[0, 1], [1]], [[0, 5, 0], [0, 0, 5], [5, 0, 0]], [[0]]):
             with pytest.raises(TallyError):

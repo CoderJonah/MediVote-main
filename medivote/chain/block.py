@@ -28,7 +28,7 @@ from ..codec import MAX_SAFE_INT, canonical_bytes, canonical_loads, from_hex, ha
 from ..crypto.merkle import merkle_root
 from ..crypto.sigs import PUBLIC_KEY_BYTES, SIGNATURE_BYTES
 from ..errors import ChainError, EncodingError, MediVoteError, ValidationError
-from .commit import HASH_BYTES, Commit, CommitSig, verify_commit
+from .commit import HASH_BYTES, MAX_HEIGHT, MAX_ROUND, Commit, CommitSig, verify_commit
 from .genesis import MAX_BLOCK_TXS_LIMIT, Genesis
 from .tx import Tx, is_chain_id
 from .validators import MAX_VALIDATORS
@@ -65,10 +65,14 @@ def commit_is_well_formed(commit: object) -> bool:
     Says nothing about its signatures.  ``Commit`` itself does not validate
     what it is built from, and ``verify_commit`` may raise on values that have
     no canonical encoding, so everything here checks the shape first.
+
+    The bounds are exactly those of ``Commit.from_obj``, so a commit that is
+    well formed here always survives an encode/decode round trip (a block
+    holding it can be decoded again).
     """
     if not isinstance(commit, Commit):
         return False
-    if not _is_int(commit.height, 0, MAX_SAFE_INT) or not _is_int(commit.round, 0, MAX_SAFE_INT):
+    if not _is_int(commit.height, 0, MAX_HEIGHT) or not _is_int(commit.round, 0, MAX_ROUND):
         return False
     if not _is_bytes(commit.block_hash, HASH_BYTES) or not isinstance(commit.signatures, tuple):
         return False

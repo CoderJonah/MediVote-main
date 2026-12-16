@@ -1,0 +1,310 @@
+"""Verifiable decryption shares, proven a batch at a time.
+
+After an election closes, every trustee has to multiply many public points by
+its share ``s_i`` of the election key and prove that it did so honestly:
+
+* in ``encrypted_ranking`` mode one point per ballot, the ephemeral point of
+  the ballot's sealed box;
+* in ``pairwise`` mode one point per pair of candidates, the ``a`` component
+  of that pair's summed ciphertext.
+
+The chain fixes the ordered list of these *bases*.  A trustee publishes its
+points for a run of consecutive positions as one :class:`DecryptionBatch`
+carrying a single proof, and any ``threshold`` trustees' points are combined
+into ``secret * base`` (:func:`combine`), which opens the box or the total.
+
+The batch proof
+---------------
+For bases ``B_0..B_{m-1}``, points ``D_0..D_{m-1}`` and the trustee's
+verification key ``V = s * G``, the claim is ``D_k = s * B_k`` for every ``k``.
+Instead of ``m`` Chaum-Pedersen proofs there is one, over a random linear
+combination::
+
+    seed  = H(context, V, m, B_0..B_{m-1}, D_0..D_{m-1})
+    rho_k = challenge(seed, k)                      (never zero)
+    B*    = sum(rho_k * B_k)        D* = sum(rho_k * D_k)
+    proof = DLEQ(G, V; B*, D*)      with context H(context, seed)
+
+``context`` is :func:`batch_context`: the election, the trustee and the
+position of the batch's first base.  The coefficients are fixed only after
+every point is, so if even one ``D_k`` is not ``s * B_k`` the two sums have
+different discrete logs except with probability about ``2**-256`` per attempt,
+and then the proof cannot be made.  Verifying costs two multi-scalar
+multiplications of ``m`` terms instead of ``4 * m`` scalar multiplications.
+
+What the caller must do
+-----------------------
+* A trustee multiplies whatever it is handed.  Give :func:`make_batch` only
+  bases the chain has accepted (boxes that passed ``kem.verify_box`` under the
+  election key, ciphertexts with valid ballot proofs) and only once the
+  election has closed: a decryption share of anything else is a decryption
+  oracle.
+* Call :func:`verify_batch` with the verification key of ``batch.trustee``
+  (from ``dkg.ceremony_result``), looked up from the index inside the batch
+  and not from whoever delivered it, and with exactly the bases at positions
+  ``batch.first_position ..``.  Accept a batch only from that trustee.
+* :func:`combine` verifies nothing: give it only points from accepted batches,
+  the same positions from every trustee, and the ceremony's threshold.
+
+The arithmetic is not constant time (see :mod:`medivote.crypto.group`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+from ..codec import MAX_SAFE_INT, tagged_hash
+from ..crypto import shamir
+from ..crypto.group import G, N, Point, base_mul, multi_mul
+from ..crypto.sigma import SigmaProof, challenge, dleq_prove, dleq_verify
+from ..crypto.threshold import MAX_TRUSTEES
+from ..errors import CryptoError, EncodingError, ValidationError
+
+MAX_BATCH = 512
+MAX_POSITION = MAX_SAFE_INT
+MAX_ELECTION_ID_BYTES = 128
+
+_TAG_CONTEXT = "medivote/decryption/context"
+_TAG_STATEMENT = "medivote/decryption/statement"
+_TAG_PROOF = "medivote/decryption/proof"
+_CHALLENGE_RHO = "decryption/batch-coefficient"
+
+
+def _is_index(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_TRUSTEES
+
+
+def _is_position(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_POSITION
+
+
+def _is_scalar(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < N
+
+
+def _usable(point: object) -> bool:
+    return isinstance(point, Point) and not point.is_infinity
+
+
+def _proof_ok(proof: object) -> bool:
+    return isinstance(proof, SigmaProof) and _is_scalar(proof.c) and _is_scalar(proof.s)
+
+
+def _points_ok(points: object) -> bool:
+    """Between 1 and MAX_BATCH group elements, none of them the identity."""
+    return (
+        isinstance(points, (list, tuple))
+        and 1 <= len(points) <= MAX_BATCH
+        and all(_usable(point) for point in points)
+    )
+
+
+def batch_context(election_id: bytes, trustee: int, first_position: int) -> bytes:
+    """What a batch is bound to: the election, the trustee and where it starts.
+
+    A batch therefore cannot be replayed in another election, under another
+    trustee's name or at another offset.  Raises :class:`CryptoError` unless
+    ``election_id`` is 1..128 bytes, ``trustee`` is in 1..255 and
+    ``first_position`` is in ``0..2**53 - 1``.
+    """
+    if not isinstance(election_id, bytes) or not 1 <= len(election_id) <= MAX_ELECTION_ID_BYTES:
+        raise CryptoError("an election id is between 1 and 128 bytes")
+    if not _is_index(trustee):
+        raise CryptoError("trustee index must be an integer in 1..255")
+    if not _is_position(first_position):
+        raise CryptoError("first position must be an integer in 0..2**53-1")
+    return tagged_hash(
+        _TAG_CONTEXT, election_id, bytes([trustee]), first_position.to_bytes(8, "big")
+    )
+
+
+def _statement(
+    context: bytes, verification_key: Point, bases: Sequence[Point], points: Sequence[Point]
+) -> bytes:
+    """Digest of the whole claim: every base, every point, the key, the count, the context."""
+    return tagged_hash(
+        _TAG_STATEMENT,
+        context,
+        verification_key.to_bytes(),
+        len(bases).to_bytes(4, "big"),
+        *(base.to_bytes() for base in bases),
+        *(point.to_bytes() for point in points),
+    )
+
+
+def _coefficient(seed: bytes, k: int) -> int:
+    """The ``k``-th coefficient of the linear combination; never zero.
+
+    A zero coefficient would leave ``D_k`` unconstrained, so the (never
+    observed) zero is skipped by hashing again with the next counter.
+    """
+    attempt = 0
+    while True:
+        rho = challenge(_CHALLENGE_RHO, seed, k.to_bytes(4, "big"), attempt.to_bytes(4, "big"))
+        if rho:
+            return rho
+        attempt += 1
+
+
+def _proof_context(context: bytes, seed: bytes) -> bytes:
+    return tagged_hash(_TAG_PROOF, context, seed)
+
+
+@dataclass(frozen=True)
+class DecryptionBatch:
+    """Trustee ``trustee``'s points for the bases at ``first_position ..``.
+
+    ``points[k]`` is the trustee's share times the base at position
+    ``first_position + k``; ``proof`` covers all of them at once.  A batch
+    built by hand is not validated here: :func:`verify_batch` rejects anything
+    unusable.
+    """
+
+    trustee: int
+    first_position: int
+    points: tuple[Point, ...]
+    proof: SigmaProof
+
+    def to_obj(self) -> dict[str, Any]:
+        return {
+            "first_position": self.first_position,
+            "points": [point.to_hex() for point in self.points],
+            "proof": self.proof.to_dict(),
+            "trustee": self.trustee,
+        }
+
+    @classmethod
+    def from_obj(cls, obj: Any) -> "DecryptionBatch":
+        """Strict decoding; raises :class:`ValidationError`.  Verifies no proof."""
+        if not isinstance(obj, dict) or set(obj) != {"first_position", "points", "proof", "trustee"}:
+            raise ValidationError("malformed decryption batch")
+        if not _is_index(obj["trustee"]):
+            raise ValidationError("trustee index must be an integer in 1..255")
+        raw = obj["points"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_BATCH:
+            raise ValidationError("a decryption batch has between 1 and 512 points")
+        first = obj["first_position"]
+        if not _is_position(first) or first + len(raw) - 1 > MAX_POSITION:
+            raise ValidationError("decryption batch positions must lie in 0..2**53-1")
+        try:
+            points = tuple(Point.from_hex(item) for item in raw)
+            proof = SigmaProof.from_dict(obj["proof"])
+        except (CryptoError, EncodingError) as exc:
+            raise ValidationError("malformed decryption batch") from exc
+        return cls(trustee=obj["trustee"], first_position=first, points=points, proof=proof)
+
+
+def make_batch(
+    election_id: bytes, trustee: int, share: int, first_position: int, bases: Sequence[Point]
+) -> DecryptionBatch:
+    """Multiply every base by ``share`` and prove all the products at once.
+
+    ``share`` is the trustee's final share from the key generation ceremony
+    and ``bases`` the chain's bases at positions ``first_position ..`` (at
+    most :data:`MAX_BATCH`).  Raises :class:`CryptoError` for an empty or
+    oversized batch, a base that is the identity, a share outside
+    ``[1, N-1]`` or an invalid election id, trustee index or position.
+    """
+    context = batch_context(election_id, trustee, first_position)
+    if not _is_scalar(share) or share == 0:
+        raise CryptoError("share must be an integer in [1, N-1]")
+    if not _points_ok(bases):
+        raise CryptoError("a batch has between 1 and 512 bases, none of them the identity")
+    if first_position + len(bases) - 1 > MAX_POSITION:
+        raise CryptoError("batch positions must lie in 0..2**53-1")
+    points = tuple(base * share for base in bases)
+    seed = _statement(context, base_mul(share), bases, points)
+    combined_base = multi_mul((_coefficient(seed, k), base) for k, base in enumerate(bases))
+    if combined_base.is_infinity:
+        # Needs a relation among the bases that also survives the hash.
+        raise CryptoError("degenerate batch: the combined base is the identity")
+    proof = dleq_prove(share, G, combined_base, _proof_context(context, seed))
+    return DecryptionBatch(
+        trustee=trustee, first_position=first_position, points=points, proof=proof
+    )
+
+
+def verify_batch(
+    election_id: bytes, verification_key: Point, bases: Sequence[Point], batch: DecryptionBatch
+) -> bool:
+    """True iff every ``batch.points[k]`` is ``bases[k]`` times the share behind the key.
+
+    ``verification_key`` **must** be the key of trustee ``batch.trustee`` and
+    ``bases`` the chain's bases at positions ``batch.first_position ..``, one
+    per point.  Returns ``False`` for anything else, including an empty or
+    oversized batch and any identity point; never raises.
+    """
+    if not isinstance(batch, DecryptionBatch):
+        return False
+    try:
+        context = batch_context(election_id, batch.trustee, batch.first_position)
+    except CryptoError:
+        return False
+    if not _usable(verification_key) or not _proof_ok(batch.proof):
+        return False
+    if not isinstance(batch.points, tuple) or not _points_ok(batch.points):
+        return False
+    if not _points_ok(bases) or len(bases) != len(batch.points):
+        return False
+    if batch.first_position + len(bases) - 1 > MAX_POSITION:
+        return False
+    seed = _statement(context, verification_key, bases, batch.points)
+    coefficients = [_coefficient(seed, k) for k in range(len(bases))]
+    combined_base = multi_mul(zip(coefficients, bases))
+    combined_point = multi_mul(zip(coefficients, batch.points))
+    # dleq_verify refuses the identity, so a degenerate combination fails.
+    return dleq_verify(
+        G,
+        verification_key,
+        combined_base,
+        combined_point,
+        batch.proof,
+        _proof_context(context, seed),
+    )
+
+
+def combine(threshold: int, contributions: Mapping[int, Sequence[Point]]) -> list[Point]:
+    """Combine trustees' points into ``secret * base`` for every base.
+
+    ``contributions`` maps a trustee index to that trustee's points for one
+    ordered list of bases; every trustee's list must have the same length.
+    Exactly ``threshold`` trustees are used, those with the lowest indices,
+    each weighted by its Lagrange coefficient.  Returns one point per base
+    (an empty list for no bases).
+
+    Raises :class:`CryptoError` for fewer than ``threshold`` trustees, lists
+    of different lengths, an identity point or a combined point that is the
+    identity.
+
+    This function does **not** verify anything.  Every point must come from a
+    batch accepted by :func:`verify_batch`, and ``threshold`` must be the
+    ceremony's: a single wrong point, or a lower threshold, yields an
+    unrelated group element and no error.
+    """
+    if not _is_index(threshold):
+        raise CryptoError("threshold must be an integer in 1..255")
+    if not isinstance(contributions, Mapping):
+        raise CryptoError("contributions map trustee indices to their points")
+    lengths: set[int] = set()
+    for index, points in contributions.items():
+        if not _is_index(index):
+            raise CryptoError("a trustee index is an integer in 1..255")
+        if not isinstance(points, (list, tuple)) or not all(_usable(point) for point in points):
+            raise CryptoError("a contribution is a list of points, none of them the identity")
+        lengths.add(len(points))
+    if len(contributions) < threshold:
+        raise CryptoError("not enough trustees to reach the threshold")
+    if len(lengths) != 1:
+        raise CryptoError("every trustee must contribute the same number of points")
+    count = lengths.pop()
+    chosen = sorted(contributions)[:threshold]
+    weights = [shamir.lagrange_coefficient(index, chosen) for index in chosen]
+    columns = [contributions[index] for index in chosen]
+    combined: list[Point] = []
+    for k in range(count):
+        point = multi_mul((weight, column[k]) for weight, column in zip(weights, columns))
+        if point.is_infinity:
+            raise CryptoError("combined decryption shares are the identity")
+        combined.append(point)
+    return combined

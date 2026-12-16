@@ -58,30 +58,30 @@ def test_registry():
 @pytest.mark.parametrize("rule", ["plurality", "", "IRV", "irv ", None, 3, b"irv", ("irv",), ["irv"]])
 def test_unknown_rule(rule):
     with pytest.raises(TallyError):
-        tally(rule, 4, rankings=TENNESSEE)
+        tally(rule, 4, rankings=TENNESSEE, tie_seed=b"seed")
     with pytest.raises(TallyError):
-        tally(rule, 4, pairwise=TENNESSEE_PAIRWISE)
+        tally(rule, 4, pairwise=TENNESSEE_PAIRWISE, tie_seed=b"seed")
 
 
 @pytest.mark.parametrize("rule", RULES)
 def test_exactly_one_of_rankings_and_pairwise(rule):
     with pytest.raises(TallyError, match="exactly one"):
-        tally(rule, 4)
+        tally(rule, 4, tie_seed=b"seed")
     with pytest.raises(TallyError, match="exactly one"):
-        tally(rule, 4, rankings=None, pairwise=None)
+        tally(rule, 4, rankings=None, pairwise=None, tie_seed=b"seed")
     with pytest.raises(TallyError, match="exactly one"):
-        tally(rule, 4, rankings=TENNESSEE, pairwise=TENNESSEE_PAIRWISE)
+        tally(rule, 4, rankings=TENNESSEE, pairwise=TENNESSEE_PAIRWISE, tie_seed=b"seed")
     with pytest.raises(TallyError, match="exactly one"):
-        tally(rule, 4, rankings=[], pairwise=[[0] * 4] * 4)
+        tally(rule, 4, rankings=[], pairwise=[[0] * 4] * 4, tie_seed=b"seed")
     with pytest.raises(TypeError):
-        tally(rule, 4, TENNESSEE)  # the ballots must be passed by keyword
+        tally(rule, 4, TENNESSEE, tie_seed=b"seed")  # the ballots must be passed by keyword
 
 
 @pytest.mark.parametrize("rule", RANKING_ONLY_RULES)
 def test_ranking_rules_refuse_a_bare_matrix(rule):
-    with pytest.raises(TallyError):
-        tally(rule, 4, pairwise=TENNESSEE_PAIRWISE)
-    assert tally(rule, 4, rankings=TENNESSEE).winner is not None
+    with pytest.raises(TallyError, match="needs the rankings"):
+        tally(rule, 4, pairwise=TENNESSEE_PAIRWISE, tie_seed=b"seed")
+    assert tally(rule, 4, rankings=TENNESSEE, tie_seed=b"seed").winner is not None
 
 
 @pytest.mark.parametrize("rule", RULES)
@@ -95,7 +95,7 @@ def test_errors_are_tally_errors(rule):
         {"rankings": TENNESSEE, "tie_seed": "seed"},
     ):
         with pytest.raises(TallyError) as caught:
-            tally(rule, 4, **kwargs)
+            tally(rule, 4, **{"tie_seed": b"seed", **kwargs})
         assert isinstance(caught.value, MediVoteError)
 
 
@@ -259,7 +259,7 @@ def test_result_is_frozen_hashable_and_comparable():
 
 
 def test_to_obj_refuses_anything_canonical_json_cannot_carry():
-    result = tally("borda", 2, rankings=[(0, 1)])
+    result = tally("borda", 2, rankings=[(0, 1)], tie_seed=b"seed")
     for junk in (1.5, b"bytes", {1, 2}, object()):
         broken = dataclasses.replace(result, details={"x": junk})
         with pytest.raises(TallyError):
@@ -273,11 +273,11 @@ def test_ballot_count():
     blanks = [(0, 1, 2)] * 3 + [()] * 2 + [(1,)]
     m = pairwise_matrix(blanks, 3)
     for rule in RULES:
-        assert tally(rule, 3, rankings=blanks).ballots == 6  # blank ballots are ballots
+        assert tally(rule, 3, rankings=blanks, tie_seed=b"seed").ballots == 6  # blank ballots are ballots
     for rule in MATRIX_RULES:
         # A matrix cannot show the blank ballots: 4 is the most preferences any pair has.
-        assert tally(rule, 3, pairwise=m).ballots == 4
-        assert tally(rule, 4, pairwise=TENNESSEE_PAIRWISE).ballots == 100
+        assert tally(rule, 3, pairwise=m, tie_seed=b"seed").ballots == 4
+        assert tally(rule, 4, pairwise=TENNESSEE_PAIRWISE, tie_seed=b"seed").ballots == 100
 
 
 # -- no preferences -------------------------------------------------------------
@@ -558,23 +558,23 @@ def test_largest_counts_still_encode():
         else:
             assert result.ranking == tuple(range(64)) and result.tie_broken is False
         assert canonical_loads(canonical_bytes(result.to_obj())) == result.to_obj()
-    assert tally("borda", 64, pairwise=top).details["scores"][0] == 63 * MAX_BALLOTS
+    assert tally("borda", 64, pairwise=top, tie_seed=b"seed").details["scores"][0] == 63 * MAX_BALLOTS
     top[0][1] += 1
     with pytest.raises(TallyError):
-        tally("borda", 64, pairwise=top)
+        tally("borda", 64, pairwise=top, tie_seed=b"seed")
 
 
 def test_too_many_ballots(monkeypatch):
     import medivote.tally.ballots as ballots_module
 
     monkeypatch.setattr(ballots_module, "MAX_BALLOTS", 3)
-    assert tally("irv", 2, rankings=[(0, 1)] * 3).ballots == 3
+    assert tally("irv", 2, rankings=[(0, 1)] * 3, tie_seed=b"seed").ballots == 3
     with pytest.raises(TallyError):
-        tally("irv", 2, rankings=[(0, 1)] * 4)
+        tally("irv", 2, rankings=[(0, 1)] * 4, tie_seed=b"seed")
 
 
 def test_to_obj_refuses_non_string_keys():
-    result = tally("borda", 2, rankings=[(0, 1)])
+    result = tally("borda", 2, rankings=[(0, 1)], tie_seed=b"seed")
     with pytest.raises(TallyError):
         dataclasses.replace(result, details={1: "x"}).to_obj()
     with pytest.raises(TallyError):
@@ -596,4 +596,4 @@ def test_sixty_four_candidates():
             blind = tally(rule, 64, pairwise=m, tie_seed=b"seed")
             assert (blind.winner, blind.ranking) == (result.winner, result.ranking)
     with pytest.raises(TallyError):
-        tally("irv", 65, rankings=[])
+        tally("irv", 65, rankings=[], tie_seed=b"seed")

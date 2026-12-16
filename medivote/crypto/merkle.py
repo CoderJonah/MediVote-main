@@ -63,6 +63,21 @@ def _seal(size: int, top: bytes) -> bytes:
     return tagged_hash(_TAG_ROOT, size.to_bytes(8, "big"), top)
 
 
+def seal_root(size: int, top: bytes) -> bytes:
+    """Root of a tree of ``size`` leaves whose top node hash is ``top``.
+
+    For callers that keep their own tree of ``leaf_hash`` / ``node_hash``
+    values (the chain state does, to update it incrementally) and need exactly
+    the root :func:`merkle_root` would give.  ``size`` must be at least one:
+    the empty tree's root is :data:`EMPTY_ROOT`.
+    """
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size < 2**63:
+        raise CryptoError("a Merkle tree size is an integer of at least one")
+    if not isinstance(top, (bytes, bytearray)) or len(top) != HASH_BYTES:
+        raise CryptoError("a Merkle tree hash is 32 bytes")
+    return _seal(size, bytes(top))
+
+
 EMPTY_ROOT: bytes = _seal(0, tagged_hash(_TAG_EMPTY))
 
 

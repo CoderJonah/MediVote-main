@@ -36,8 +36,27 @@ What the caller must provide
 * Never compute :func:`shared_point` for, or publish a decryption share of, a
   box that did not pass :func:`verify_box` under the right recipient and
   context.  ``open_*`` check this themselves.
+* The shared point of a box is as good as its key, for ever.  Publishing it
+  (a trustee's complaint, a tally) opens that box and every other box with
+  the same ephemeral point and recipient, under any context.  Only the sealer
+  can make such a sibling box (it needs ``r``), and the sealer could compute
+  the shared point anyway (``r * K``), so nothing leaks that the sealer did
+  not choose to expose; boxes with another ephemeral point or recipient are
+  unaffected.  A sealer who wants two boxes to stay independent just uses
+  :func:`seal` twice.
 * The plaintext length is visible (ciphertext length minus 16).  Use
-  :func:`pad` when the length must not leak.
+  :func:`pad` when the length must not leak.  Nothing else about the
+  plaintext is visible, and there is no padding to probe: decryption is
+  authenticated, and the only failures are "box does not verify" and "tag
+  does not match".
+* Sealing needs a working random number generator.  The ephemeral scalar is
+  hedged (hashed together with the recipient, context and plaintext), so a
+  generator that *repeats* costs only this: sealing exactly the same
+  plaintext to the same recipient and context twice gives the same box.  A
+  generator whose output an attacker *knows* is not survivable: the attacker
+  recomputes the scalar for each plaintext it wants to test, and opens the
+  box once it guesses right.  Low-entropy plaintexts such as rankings have
+  no defence against that.
 * AES-GCM is not key committing: a dishonest sealer can build a ciphertext
   that authenticates under more than one key.  That is harmless here because
   the key is a function of the box and its one true shared point, so anyone

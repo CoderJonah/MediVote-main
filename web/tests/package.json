@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Entry point so that `node --test web/tests/` works: Node 22 loads a directory argument as a module instead of searching it for test files.",
+  "main": "run_all.mjs"
+}

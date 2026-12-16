@@ -41,6 +41,71 @@ What the caller must get right
 * One key means one image; nothing here stops a person who got two keys onto
   the roll from voting twice.  That is the registrar's job.
 
+What the roll and the chain must enforce
+----------------------------------------
+The signature proves only "the holder of one ring key made this image".
+Everything else is the caller's:
+
+* **One roll entry per eligible person**, each with a proof of possession
+  bound to the election.  Keys that are *related* are as bad as two unrelated
+  keys of one person and this module cannot tell them apart from honest
+  ones: with ``P`` and ``-P`` both on the roll (in one ring or in two) the
+  holder of ``x`` signs once as ``x`` with image ``I`` and once as ``N - x``
+  with image ``-I``, and both ballots are accepted; ``P`` and ``P + G`` give
+  ``I`` and ``I + H`` in the same way.  A proof of possession stops a third
+  party from registering a key derived from somebody else's, but not a
+  person from registering twice.  The roll can cheaply refuse a key whose x
+  coordinate is already present (that catches ``-P``); the general case needs
+  the registrar's process.  The check belongs on the roll, when a key is
+  added: a ring that refused such a pair at verification time would let one
+  registrant make every ballot of that ring unverifiable.
+* **Distinct keys across the whole roll**, not only inside a ring.  The image
+  does not depend on the ring, so a key that sits in two rings still has one
+  nullifier, but it pads both anonymity sets.
+* **The ring comes from the chain, never from the ballot.**  ``verify`` checks
+  the signature against the ring it is handed; the caller must hand it one
+  of the election's sealed rings, in the sealed order.  Rings of one member
+  (and very small rings) give no anonymity.
+* **The nullifier is the pair (link tag, 33-byte key image) and nothing
+  else.**  The compressed encoding is unique, so one image is one byte
+  string.  secp256k1 has prime order (cofactor 1): there is no small-order
+  point to add to an image, so an image cannot be re-encoded or shifted into
+  a second accepted nullifier for the same key.
+
+Malleability
+------------
+* A third party cannot turn a valid signature into a different valid one:
+  the image, the ring, the tag and the message enter every challenge, every
+  response feeds the next challenge of the walk, and ``verify`` accepts only
+  canonical scalars (``0 < s < N``) and the canonical point encoding.
+  Changing any bit of ``(I, c_0, s_0 .. s_{n-1})`` breaks the walk.
+* The *signer* can always sign the same message again and gets a different
+  signature with the same image.  That is harmless exactly as long as double
+  voting is decided on the image alone.  Never key the nullifier set, or
+  ballot uniqueness, on a transaction hash or on the signature bytes: a
+  re-signed ballot has a new hash and the same image.
+
+Signer anonymity inside ``sign``
+--------------------------------
+* The signer's position is found by comparing every member, the walk does
+  the same group operations and hashes for every position, and the output
+  layout is fixed (``c_0`` is always the challenge of member 0, responses are
+  in ring order).
+* The nonce and every other member's response are derived with
+  :func:`sigma.derive_nonce` from the secret key, 32 fresh random bytes, the
+  statement, the attempt number and the member's position.  If the random
+  number generator fails or its state is replayed (a restored snapshot, two
+  machines cloned from one image), an observer who knows its output still
+  cannot tell the simulated responses from the real one, and two signatures
+  by different signers or on different statements share no response.  Drawing the simulated responses straight from the
+  generator would hand them out in ring order starting after the signer:
+  one voter's two signatures would differ only at the signer's position,
+  and two voters' signatures would show the same values shifted by the
+  distance between them.
+* A retry (a hash or response came out as zero, probability about 2**-256)
+  derives everything again under a new attempt number, so nothing is reused
+  even with a stuck generator.
+
 Limits
 ------
 * Anonymity is computational (decisional Diffie-Hellman) and holds inside the
@@ -66,7 +131,6 @@ from .group import (
     base_mul,
     hash_to_point,
     multi_mul,
-    random_scalar,
     scalar_from_hex,
     scalar_to_hex,
 )
@@ -75,6 +139,7 @@ from .sigma import challenge, derive_nonce
 MAX_RING_SIZE = 1024
 
 _LSAG = "lsag"  # Fiat-Shamir and nonce tag of this proof type
+_LSAG_SIMULATED = _LSAG + "/sim-response"  # derivation tag of the other members' responses
 _LINK_BASE = "ring/link"  # hash-to-point tag of the per-election base H
 _RING_DIGEST = "medivote/ring/digest"
 
@@ -105,7 +170,13 @@ def _is_scalar(value: object) -> bool:
 
 def _members(ring: Sequence[Point]) -> tuple[Point, ...]:
     """Validate ``ring`` and return an immutable snapshot of its members."""
-    if not isinstance(ring, Sequence) or len(ring) > MAX_RING_SIZE:
+    if not isinstance(ring, Sequence):
+        raise CryptoError(f"a ring is a sequence of at most {MAX_RING_SIZE} points")
+    try:
+        size = len(ring)
+    except OverflowError as exc:  # range(10**30) is a Sequence whose len() raises
+        raise CryptoError(f"a ring is a sequence of at most {MAX_RING_SIZE} points") from exc
+    if size > MAX_RING_SIZE:
         raise CryptoError(f"a ring is a sequence of at most {MAX_RING_SIZE} points")
     members = tuple(ring)
     if not 1 <= len(members) <= MAX_RING_SIZE:
@@ -247,10 +318,19 @@ def _attempt(
     secret: int,
     base: Point,
     image: Point,
+    attempt: int,
 ) -> RingSignature | None:
-    """One run of the signing algorithm; ``None`` if it hit an unusable value."""
+    """One run of the signing algorithm; ``None`` if it hit an unusable value.
+
+    Every scalar the signer picks, the nonce and the other members' responses
+    alike, comes from :func:`sigma.derive_nonce`: a hash of the secret key,
+    fresh random bytes, the statement, the attempt number and (for a
+    response) the member's position.  The work done and the randomness
+    consumed are the same for every signer position.
+    """
     size = len(members)
-    nonce = derive_nonce(secret, _LSAG, *statement)
+    round_ = attempt.to_bytes(4, "big")
+    nonce = derive_nonce(secret, _LSAG, *statement, round_)
     c = _next_challenge(statement, base_mul(nonce), base * nonce)
     c0 = 0
     responses = [0] * size
@@ -260,7 +340,7 @@ def _attempt(
             return None
         if i == 0:
             c0 = c
-        s = random_scalar()
+        s = derive_nonce(secret, _LSAG_SIMULATED, *statement, round_, i.to_bytes(4, "big"))
         responses[i] = s
         c = _next_challenge(
             statement,
@@ -298,10 +378,12 @@ def sign(message: bytes, ring: Sequence[Point], secret: int, link_tag: bytes) ->
     base = link_base(tag)
     image = base * x
     statement: _Statement = (_digest(members), tag, image.to_bytes(), msg)
+    attempt = 0
     while True:  # a second pass needs a hash or a response to come out as zero
-        signature = _attempt(statement, members, positions[0], x, base, image)
+        signature = _attempt(statement, members, positions[0], x, base, image, attempt)
         if signature is not None:
             return signature
+        attempt = (attempt + 1) % 2**32
 
 
 def verify(

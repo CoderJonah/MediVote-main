@@ -72,7 +72,7 @@ def test_validate_ranking_rejects(bad):
     with pytest.raises(TallyError):
         pairwise_matrix([bad], 3)
     with pytest.raises(TallyError):
-        tally("irv", 3, rankings=[(0, 1, 2), bad])
+        tally("irv", 3, rankings=[(0, 1, 2), bad], tie_seed=b"seed")
 
 
 @pytest.mark.parametrize("bad_n", [0, 1, 65, -3, True, "3", 3.0, None])
@@ -84,9 +84,9 @@ def test_candidate_count_limits(bad_n):
     with pytest.raises(TallyError):
         pairwise_matrix([], bad_n)
     with pytest.raises(TallyError):
-        tie_order(bad_n, b"")
+        tie_order(bad_n, b"seed")
     with pytest.raises(TallyError):
-        tally("borda", bad_n, rankings=[])
+        tally("borda", bad_n, rankings=[], tie_seed=b"seed")
     with pytest.raises(TallyError):
         validate_pairwise([[0, 0], [0, 0]], bad_n)
 
@@ -102,7 +102,7 @@ def test_rankings_container_must_be_a_list_or_tuple(bad):
     with pytest.raises(TallyError):
         normalise_rankings(bad, 2)
     with pytest.raises(TallyError):
-        tally("irv", 2, rankings=bad)
+        tally("irv", 2, rankings=bad, tie_seed=b"seed")
 
 
 def test_normalise_and_group():
@@ -191,7 +191,7 @@ def test_validate_pairwise_rejects_malformed(matrix):
     with pytest.raises(TallyError):
         validate_pairwise(matrix, 2)
     with pytest.raises(TallyError):
-        tally("borda", 2, pairwise=matrix)
+        tally("borda", 2, pairwise=matrix, tie_seed=b"seed")
 
 
 @pytest.mark.parametrize("total", [4, 0, -1, True, 5.0, "5", MAX_BALLOTS + 1])
@@ -224,7 +224,7 @@ def test_validate_pairwise_rejects_impossible_triangles():
         with pytest.raises(TallyError):
             validate_pairwise(cycle, 3)
         with pytest.raises(TallyError):
-            tally("schulze", 3, pairwise=cycle)
+            tally("schulze", 3, pairwise=cycle, tie_seed=b"seed")
     # Just over two to one, in either direction.
     with pytest.raises(TallyError):
         validate_pairwise([[0, 3, 1], [0, 0, 2], [0, 1, 0]], 3)  # 0>1>2>0: 3+2+0=5, reverse 0+1+1=2
@@ -258,12 +258,13 @@ def test_pairwise_ballots():
 
 def test_tie_order_known_answers():
     # Pinned: this order is part of consensus and must never change silently.
-    assert tie_order(5, b"") == (0, 1, 2, 3, 4)
-    assert tie_order(8, b"") == (0, 7, 1, 2, 3, 5, 6, 4)
+    # (The empty seed has to be asked for by name: see test_tally_review.py.)
+    assert tie_order(5, b"", allow_unseeded=True) == (0, 1, 2, 3, 4)
+    assert tie_order(8, b"", allow_unseeded=True) == (0, 7, 1, 2, 3, 5, 6, 4)
     assert tie_order(5, b"seed") == (4, 2, 0, 1, 3)
     assert tie_order(8, b"seed") == (5, 4, 6, 2, 0, 7, 1, 3)
     assert tie_order(5, b"\x00") == (3, 1, 4, 0, 2)
-    assert tie_order(2) == tie_order(2, b"")
+    assert tie_order(2, allow_unseeded=True) == tie_order(2, b"", allow_unseeded=True)
 
 
 def test_tie_order_matches_the_documented_formula():
@@ -278,7 +279,7 @@ def test_tie_order_matches_the_documented_formula():
 def test_tie_order_depends_on_the_seed_and_not_on_n():
     assert len({tie_order(6, seed) for seed in SEEDS}) == len(SEEDS)
     # b"" and b"\x00" are different seeds (the seed is length-prefixed in the hash).
-    assert tie_order(6, b"") != tie_order(6, b"\x00") != tie_order(6, b"\x00\x00")
+    assert tie_order(6, b"", allow_unseeded=True) != tie_order(6, b"\x00") != tie_order(6, b"\x00\x00")
     # Adding candidates never reorders the existing ones.
     for seed in SEEDS:
         big = tie_order(64, seed)

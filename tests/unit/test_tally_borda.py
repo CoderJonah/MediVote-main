@@ -120,14 +120,14 @@ def test_no_preferences_no_winner():
 def test_invalid_input():
     for bad in (None, "abc", [[0, 1], [1]], [[0, -1], [0, 0]], [[1, 0], [0, 0]], [[0, 5, 0], [0, 0, 5], [5, 0, 0]], [[0]]):
         with pytest.raises(TallyError):
-            borda(bad)
+            borda(bad, b"seed")
         with pytest.raises(TallyError):
             borda_scores_from_pairwise(bad)
     for bad_n in (1, 65, True, "3", None):
         with pytest.raises(TallyError):
             borda_scores([], bad_n)
         with pytest.raises(TallyError):
-            borda_from_rankings([], bad_n)
+            borda_from_rankings([], bad_n, b"seed")
     with pytest.raises(TallyError):
         borda_scores([(0, 0)], 2)
     with pytest.raises(TallyError):

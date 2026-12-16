@@ -28,6 +28,7 @@ from medivote.backup.archive import (
     create_archive,
     extract_archive,
     read_archive_info,
+    read_unverified_archive_info,
     verify_archive,
 )
 from medivote.crypto.sigs import SigningKey
@@ -272,7 +273,7 @@ def test_round_trip_of_a_tree(tmp_path, tree):
     assert names_in(tmp_path) == ["backup.mvbak", "source"]  # no temporary file left
     assert stat.S_IMODE(os.stat(out).st_mode) == 0o600
 
-    assert read_archive_info(out) == info
+    assert read_unverified_archive_info(out) == info
     assert read_archive_info(out, trusted_signers=TRUSTED) == info
     assert verify_archive(out, key=KEY, trusted_signers=TRUSTED) == info
     assert verify_archive(out, key=KEY, trusted_signers=[OTHER_SIGNER.public_key, SIGNER.public_key]) == info
@@ -464,7 +465,7 @@ def test_untrusted_signer(tmp_path, small):
         with pytest.raises(BackupError, match="not trusted"):
             read_archive_info(small, trusted_signers=trusted)
     assert not (tmp_path / "out").exists()
-    assert read_archive_info(small).signer == SIGNER.public_key  # an unauthenticated claim is still readable
+    assert read_unverified_archive_info(small).signer == SIGNER.public_key  # an unauthenticated claim is still readable
 
 
 @pytest.mark.parametrize("bad", [SIGNER.public_key, "abc", None, [b"short"], [SIGNER.public_key, "x"], [SIGNER.public_key.hex()], 5])
@@ -719,7 +720,7 @@ def test_malformed_headers_are_rejected(tmp_path, small, change):
     change(header)
     small.write_bytes(join_archive(compact(header), frames, signer=SIGNER))
     for check in (
-        lambda: read_archive_info(small),
+        lambda: read_unverified_archive_info(small),
         lambda: read_archive_info(small, trusted_signers=TRUSTED),
         lambda: verify_archive(small, key=KEY, trusted_signers=TRUSTED),
         lambda: extract_archive(small, tmp_path / "out", key=KEY, trusted_signers=TRUSTED),
@@ -746,7 +747,7 @@ def test_headers_that_are_not_canonical_json(tmp_path, small, raw_header):
     _, frames, _ = split_archive(small.read_bytes())
     small.write_bytes(join_archive(raw_header, frames, signer=SIGNER))
     with pytest.raises(BackupError, match="header"):
-        read_archive_info(small)
+        read_unverified_archive_info(small)
     with pytest.raises(BackupError, match="header"):
         verify_archive(small, key=KEY, trusted_signers=TRUSTED)
 
@@ -756,17 +757,17 @@ def test_header_must_be_canonical_and_bounded(tmp_path, small):
     spaced = json.dumps(json.loads(header_json), sort_keys=True).encode()  # same value, extra spaces
     small.write_bytes(join_archive(spaced, frames, signer=SIGNER))
     with pytest.raises(BackupError, match="not canonical"):
-        read_archive_info(small)
+        read_unverified_archive_info(small)
     unsorted = json.dumps(json.loads(header_json), sort_keys=False, separators=(",", ":")).encode()[::-1]
     small.write_bytes(join_archive(unsorted, frames, signer=SIGNER))
     with pytest.raises(BackupError):
-        read_archive_info(small)
+        read_unverified_archive_info(small)
     small.write_bytes(MAGIC + b"{" + b" " * 10_000_000)  # never read past the header limit
     with pytest.raises(BackupError, match="truncated or too long"):
-        read_archive_info(small)
+        read_unverified_archive_info(small)
     small.write_bytes(MAGIC + header_json)  # no newline, no payload
     with pytest.raises(BackupError, match="truncated or too long"):
-        read_archive_info(small)
+        read_unverified_archive_info(small)
 
 
 def test_things_that_are_not_archives(tmp_path, small):
@@ -781,7 +782,7 @@ def test_things_that_are_not_archives(tmp_path, small):
     ):
         victim.write_bytes(content)
         for check in (
-            lambda: read_archive_info(victim),
+            lambda: read_unverified_archive_info(victim),
             lambda: verify_archive(victim, key=KEY, trusted_signers=TRUSTED),
             lambda: extract_archive(victim, tmp_path / "out", key=KEY, trusted_signers=TRUSTED),
         ):
@@ -789,14 +790,14 @@ def test_things_that_are_not_archives(tmp_path, small):
                 check()
     for missing in (tmp_path / "no-such-file", tmp_path):  # absent, and a directory
         with pytest.raises(BackupError):
-            read_archive_info(missing)
+            read_unverified_archive_info(missing)
         with pytest.raises(BackupError):
             verify_archive(missing, key=KEY, trusted_signers=TRUSTED)
         with pytest.raises(BackupError):
             extract_archive(missing, tmp_path / "out", key=KEY, trusted_signers=TRUSTED)
     os.mkfifo(tmp_path / "pipe")  # opening a pipe must not hang
     with pytest.raises(BackupError, match="not a regular file"):
-        read_archive_info(tmp_path / "pipe")
+        read_unverified_archive_info(tmp_path / "pipe")
     assert not (tmp_path / "out").exists()
 
 
@@ -804,7 +805,7 @@ def test_unauthenticated_info_is_only_a_claim(tmp_path, small):
     data = bytearray(small.read_bytes())
     data[-1] ^= 1
     small.write_bytes(data)
-    assert read_archive_info(small).label == "small"  # reads the header and nothing else
+    assert read_unverified_archive_info(small).label == "small"  # reads the header and nothing else
     with pytest.raises(BackupError, match="signature is not valid"):
         read_archive_info(small, trusted_signers=TRUSTED)
 
@@ -1141,9 +1142,12 @@ def test_fuzzed_headers_only_ever_fail_cleanly(tmp_path, small):
             mutate(rng, header)
         small.write_bytes(join_archive(compact(header), frames, signer=SIGNER))
         infos = []
-        for trusted in (None, TRUSTED):
+        for read in (
+            lambda: read_unverified_archive_info(small),
+            lambda: read_archive_info(small, trusted_signers=TRUSTED),
+        ):
             try:
-                infos.append(read_archive_info(small, trusted_signers=trusted))
+                infos.append(read())
             except BackupError:
                 infos.append(None)
         assert infos[0] == infos[1]
@@ -1434,7 +1438,9 @@ def test_a_failure_while_writing_leaves_nothing(tmp_path, small, monkeypatch):
     assert len(calls) == 2 and not target.exists() and names_in(tmp_path) == before
 
     monkeypatch.setattr(archive._TreeWriter, "end_file", real_end)
-    monkeypatch.setattr(archive.os, "rename", lambda *a: (_ for _ in ()).throw(OSError(39, "Directory not empty")))
+    monkeypatch.setattr(
+        archive.os, "rename", lambda *a, **k: (_ for _ in ()).throw(OSError(39, "Directory not empty"))
+    )
     with pytest.raises(BackupError, match="Directory not empty"):
         extract_archive(small, target, key=KEY, trusted_signers=TRUSTED)
     assert not target.exists() and names_in(tmp_path) == before
@@ -1486,7 +1492,7 @@ def test_restored_files_are_synced_before_the_rename(tmp_path, small, monkeypatc
     events = []
     real_fsync, real_rename = os.fsync, os.rename
     monkeypatch.setattr(archive.os, "fsync", lambda fd: events.append("fsync") or real_fsync(fd))
-    monkeypatch.setattr(archive.os, "rename", lambda a, b: events.append("rename") or real_rename(a, b))
+    monkeypatch.setattr(archive.os, "rename", lambda *a, **k: events.append("rename") or real_rename(*a, **k))
     extract_archive(small, tmp_path / "target", key=KEY, trusted_signers=TRUSTED)
     assert events.count("rename") == 1
     renamed_at = events.index("rename")
