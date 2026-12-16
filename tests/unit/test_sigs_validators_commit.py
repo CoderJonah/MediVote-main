@@ -109,3 +109,37 @@ def test_commit_decoding_is_strict():
             Commit.from_obj(bad)
     with pytest.raises(ChainError):
         vote_sign_bytes(CHAIN, 1, 0, "other", None)
+
+
+def test_small_order_keys_are_rejected_everywhere():
+    from medivote.crypto.sigs import is_weak_public_key
+
+    identity = (1).to_bytes(32, "little")  # the neutral element: signatures by anyone verify under OpenSSL
+    assert is_weak_public_key(identity)
+    assert is_weak_public_key(bytes(32))  # y = 0, order 4
+    assert not is_weak_public_key(SigningKey.generate().public_key)
+    # R = identity, S = 0 verifies for the identity key in plain Ed25519: we must refuse it
+    forged = identity + bytes(32)
+    assert not verify(identity, "a", b"msg", forged)
+    with pytest.raises(ChainError):
+        ValidatorSet([Validator(identity)])
+
+
+def test_verify_commit_never_raises_on_hostile_values():
+    keys, vs = _set(4)
+    good = _commit(keys, vs)
+    for bad in (
+        Commit(2**60, 0, good.block_hash, good.signatures),
+        Commit(5, 2**40, good.block_hash, good.signatures),
+        Commit(True, 0, good.block_hash, good.signatures),
+        Commit(5, 0, "nothex", good.signatures),  # type: ignore[arg-type]
+        Commit(5, 0, good.block_hash, list(good.signatures)),  # type: ignore[arg-type]
+        Commit(5, 0, good.block_hash, good.signatures * 3),
+        Commit(5, 0, good.block_hash, ("x",)),  # type: ignore[arg-type]
+    ):
+        assert verify_commit(bad, vs, CHAIN) is False
+    obj = good.to_obj()
+    with pytest.raises(ChainError):
+        Commit.from_obj({**obj, "height": 2**60})
+    with pytest.raises(ChainError):
+        Commit.from_obj({**obj, "signatures": obj["signatures"] * 100})

@@ -15,13 +15,15 @@ from typing import Any, Optional
 from ..codec import canonical_bytes, from_hex, to_hex
 from ..crypto import sigs
 from ..errors import ChainError, EncodingError
-from .validators import ValidatorSet
+from .validators import MAX_VALIDATORS, ValidatorSet
 
 PREVOTE = "prevote"
 PRECOMMIT = "precommit"
 VOTE_TYPES = (PREVOTE, PRECOMMIT)
 SIG_TAG_VOTE = "consensus/vote"
 HASH_BYTES = 32
+MAX_HEIGHT = 2**53 - 1
+MAX_ROUND = 2**31 - 1
 
 
 def vote_sign_bytes(
@@ -72,7 +74,7 @@ class Commit:
         try:
             if not isinstance(obj, dict) or set(obj) != {"block_hash", "height", "round", "signatures"}:
                 raise ChainError("malformed commit")
-            if not isinstance(obj["signatures"], list):
+            if not isinstance(obj["signatures"], list) or len(obj["signatures"]) > MAX_VALIDATORS:
                 raise ChainError("malformed commit signatures")
             sigs_out = []
             for item in obj["signatures"]:
@@ -85,8 +87,8 @@ class Commit:
                     )
                 )
             height, round_ = obj["height"], obj["round"]
-            for value in (height, round_):
-                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            for value, limit in ((height, MAX_HEIGHT), (round_, MAX_ROUND)):
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
                     raise ChainError("malformed commit height or round")
             return cls(
                 height=height,
@@ -105,14 +107,24 @@ def verify_commit(commit: Commit, validators: ValidatorSet, chain_id: str) -> bo
     set and must verify, signatures must be ordered by validator key (one
     canonical encoding per signer set), and together they must hold a quorum.
     """
-    if not isinstance(commit, Commit) or commit.height < 0 or commit.round < 0:
+    if not isinstance(commit, Commit):
         return False
-    if len(commit.block_hash) != HASH_BYTES or not commit.signatures:
+    for value, limit in ((commit.height, MAX_HEIGHT), (commit.round, MAX_ROUND)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
+            return False
+    if not isinstance(commit.block_hash, bytes) or len(commit.block_hash) != HASH_BYTES:
         return False
-    message = vote_sign_bytes(chain_id, commit.height, commit.round, PRECOMMIT, commit.block_hash)
+    if not isinstance(commit.signatures, tuple) or not 0 < len(commit.signatures) <= len(validators):
+        return False
+    try:
+        message = vote_sign_bytes(chain_id, commit.height, commit.round, PRECOMMIT, commit.block_hash)
+    except (ChainError, EncodingError):
+        return False
     previous: Optional[bytes] = None
     signers = []
     for entry in commit.signatures:
+        if not isinstance(entry, CommitSig) or not isinstance(entry.validator, bytes):
+            return False
         if previous is not None and entry.validator <= previous:
             return False  # unsorted or duplicate
         previous = entry.validator

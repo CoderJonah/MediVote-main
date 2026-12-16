@@ -1,0 +1,81 @@
+# Continuous integration for MediVote 2.
+#
+# It runs the commands CONTRIBUTING.md tells contributors to run locally.
+# It needs no secrets and uses only the two official actions named below.
+# The code under legacy/ is not built, tested or type checked.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The token handed to the jobs can read the repository and nothing else.
+permissions:
+  contents: read
+
+# A newer run for the same branch or pull request cancels the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and type check (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Quoted on purpose: an unquoted 3.10 would be read as the number 3.1.
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install tools
+        run: pip install cryptography pytest mypy
+
+      - name: Tests
+        run: python -m pytest
+
+      - name: Type check
+        run: python -m mypy medivote --ignore-missing-imports
+
+  slow:
+    name: Slow tests (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install tools
+        run: pip install cryptography pytest
+
+      # pytest exits with status 5 when the marker selects no test at all.
+      # That is not a failure of any test, so it passes here with a notice.
+      # Every other non-zero status fails the job.
+      - name: Slow tests
+        run: |
+          status=0
+          python -m pytest -m slow || status=$?
+          if [ "$status" -eq 5 ]; then
+            echo "::notice::No test is marked slow yet (pytest exit status 5)."
+            exit 0
+          fi
+          exit "$status"

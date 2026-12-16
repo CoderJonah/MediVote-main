@@ -78,3 +78,14 @@ def test_proof_serialisation_roundtrip_and_strictness():
                 {"c": "ff" * 32, "s": proof.to_dict()["s"]}]:
         with pytest.raises(CryptoError):
             SigmaProof.from_dict(bad)
+
+
+def test_bool_is_not_a_scalar_in_a_proof():
+    from medivote.crypto.group import base_mul, random_scalar
+    from medivote.crypto.sigma import SigmaProof, schnorr_prove, schnorr_verify
+
+    x = random_scalar()
+    proof = schnorr_prove(x, b"ctx")
+    assert schnorr_verify(base_mul(x), proof, b"ctx")
+    assert schnorr_verify(base_mul(x), SigmaProof(proof.c, True), b"ctx") is False  # type: ignore[arg-type]
+    assert schnorr_verify(base_mul(x), SigmaProof(False, proof.s), b"ctx") is False  # type: ignore[arg-type]

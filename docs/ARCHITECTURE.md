@@ -134,8 +134,8 @@ medivote/verifier.py, cli.py     universal verifier and command line
 legacy/                          the previous code base, kept for reference
 ```
 
-Imports only point downward in that list (crypto never imports chain, and
-so on).
+A module imports only from layers listed above it (crypto never imports
+chain, the tally never imports anything but codec and errors, and so on).
 
 ## 7. Conventions every module follows
 

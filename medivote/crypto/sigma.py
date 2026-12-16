@@ -82,6 +82,8 @@ def _in_range(proof: SigmaProof) -> bool:
         isinstance(proof, SigmaProof)
         and isinstance(proof.c, int)
         and isinstance(proof.s, int)
+        and not isinstance(proof.c, bool)
+        and not isinstance(proof.s, bool)
         and 0 <= proof.c < N
         and 0 <= proof.s < N
     )

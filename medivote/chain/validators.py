@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from ..codec import from_hex, hash_obj, to_hex
-from ..crypto.sigs import PUBLIC_KEY_BYTES
+from ..crypto.sigs import PUBLIC_KEY_BYTES, is_weak_public_key
 from ..errors import ChainError, EncodingError
 
 MAX_VALIDATORS = 200
@@ -51,6 +51,8 @@ class ValidatorSet:
                 raise ChainError("not a Validator")
             if not isinstance(v.public_key, bytes) or len(v.public_key) != PUBLIC_KEY_BYTES:
                 raise ChainError("validator key must be 32 bytes")
+            if is_weak_public_key(v.public_key):
+                raise ChainError("validator key is a small-order point")
             if isinstance(v.power, bool) or not isinstance(v.power, int) or not 1 <= v.power <= MAX_POWER:
                 raise ChainError("validator power out of range")
             if not isinstance(v.name, str) or len(v.name) > 64:

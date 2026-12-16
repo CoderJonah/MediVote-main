@@ -13,6 +13,7 @@ purpose can never be replayed as another kind of message.
 from __future__ import annotations
 
 import secrets
+from typing import Optional
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -27,6 +28,50 @@ from ..errors import CryptoError
 SEED_BYTES = 32
 PUBLIC_KEY_BYTES = 32
 SIGNATURE_BYTES = 64
+
+# -- small-order public keys ---------------------------------------------------
+#
+# Edwards25519 has eight points of small order.  For a "public key" that is one
+# of them, anyone can produce signatures that verify, so such a key must never
+# be accepted as a signer, validator, administrator, registrar or trustee.
+# OpenSSL does not reject them, so we do.
+
+_ED_P = 2**255 - 19
+_ED_D = -121665 * pow(121666, -1, _ED_P) % _ED_P
+
+
+def _ed_sqrt(a: int) -> Optional[int]:
+    """A square root of ``a`` modulo p = 2^255 - 19, or None if there is none."""
+    a %= _ED_P
+    x = pow(a, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - a) % _ED_P:
+        x = x * pow(2, (_ED_P - 1) // 4, _ED_P) % _ED_P
+    return None if (x * x - a) % _ED_P else x
+
+
+def _small_order_ys() -> frozenset[int]:
+    root = _ed_sqrt(1 + _ED_D)
+    if root is None:  # pragma: no cover - a fact about the curve
+        raise AssertionError("1 + d is a square on Edwards25519")
+    ys = {0, 1, _ED_P - 1}
+    for y_squared in ((root - 1) * pow(_ED_D, -1, _ED_P), (-root - 1) * pow(_ED_D, -1, _ED_P)):
+        y = _ed_sqrt(y_squared)
+        if y is not None:
+            ys.update((y, _ED_P - y))
+    if len(ys) != 5:  # pragma: no cover - a fact about the curve
+        raise AssertionError("Edwards25519 has exactly five small-order y coordinates")
+    return frozenset(ys)
+
+
+_ED_SMALL_ORDER_Y = _small_order_ys()
+
+
+def is_weak_public_key(public_key: object) -> bool:
+    """True iff ``public_key`` is an Ed25519 key of small order, for which anyone can sign."""
+    if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != PUBLIC_KEY_BYTES:
+        return False
+    y = int.from_bytes(bytes(public_key), "little") & ((1 << 255) - 1)
+    return y % _ED_P in _ED_SMALL_ORDER_Y
 
 
 def _digest(tag: str, message: bytes) -> bytes:
@@ -78,6 +123,8 @@ def verify(public_key: bytes, tag: str, message: bytes, signature: bytes) -> boo
     if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != PUBLIC_KEY_BYTES:
         return False
     if not isinstance(signature, (bytes, bytearray)) or len(signature) != SIGNATURE_BYTES:
+        return False
+    if is_weak_public_key(public_key):
         return False
     try:
         digest = _digest(tag, message)
