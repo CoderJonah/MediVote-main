@@ -82,6 +82,7 @@ Every listing verifies every copy, which reads each archive in full.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -158,6 +159,32 @@ def _name_time_ms(name: object) -> int | None:
         return None
     millis = (moment - _EPOCH) // timedelta(milliseconds=1)
     return millis if 0 <= millis <= MAX_CREATED_MS else None
+
+
+#: Errors that only a write can give: the place being written to is full, over a limit or read-only.
+_LOCAL_WRITE_ERRNOS = frozenset(
+    number
+    for number in (errno.ENOSPC, errno.EFBIG, errno.EROFS, getattr(errno, "EDQUOT", None))
+    if number is not None
+)
+
+
+def _local_write_error(exc: BaseException) -> OSError | None:
+    """The ``OSError`` behind ``exc`` that says this machine could not *write*, if there is one.
+
+    A restore only ever writes locally (the working directory and the
+    staging directory next to the destination); backup storage is only read.
+    So a full disk, a quota, a file size limit or a read-only file system is
+    never the fault of a backup copy, and no other copy would do better.
+    """
+    current: BaseException | None = exc
+    for _ in range(8):
+        if current is None:
+            return None
+        if isinstance(current, OSError) and current.errno in _LOCAL_WRITE_ERRNOS:
+            return current
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _describe(exc: BaseException) -> str:
@@ -588,12 +615,17 @@ class BackupManager:
 
             with self._scratch() as scratch:
                 for name in sorted(holders, reverse=True):  # names sort by time: newest first
+                    unwritable: list[tuple[str, OSError, Exception]] = []
+                    rejected = False
                     for destination in holders[name]:
                         try:
                             info, tree_fd = self._stage(destination, name, scratch, staging_fd, tree)
                         except Exception as exc:
+                            full = _local_write_error(exc)
+                            if full is not None:
+                                unwritable.append((destination.name, full, exc))
                             failures.append(CopyStatus(destination.name, name, False, _describe(exc), None))
-                            continue
+                            continue  # another destination's copy of the same backup may do (and fit)
                         if post_restore_check is not None:
                             staging_is_ours()
                             try:
@@ -611,10 +643,26 @@ class BackupManager:
                                 )
                                 self._drop_tree(staging_fd, tree_fd)
                                 tree_fd = -1
+                                rejected = True
                                 break  # every copy of this backup has the same signed content
                             staging_is_ours()
                         _move_into_place(staging_fd, _TREE, parent_fd, base, tree_fd, dest)
                         return RestoreReport(name, destination.name, info, Path(dest), tuple(failures))
+                    if unwritable and not rejected:
+                        # No copy of this backup could be restored, and for at least one that was
+                        # because this machine could not write, not because the copy is bad.  Going
+                        # on to an older backup (smaller, so it might fit) would hand back an older
+                        # state of the data because a disk is full.
+                        where = ", ".join(sorted({destination_name for destination_name, _, _ in unwritable}))
+                        first = unwritable[0]
+                        raise BackupError(
+                            f"could not write while restoring {name} from {where} "
+                            f"({first[1].strerror or first[1]}): the working directory or the directory the "
+                            "restore goes into is full, over a limit or read-only.  No older backup was tried "
+                            "(a full disk must not hand back an older state), and nothing was put in place.  "
+                            "Make room and run it again; if that copy is far larger than your backups are, it "
+                            "is not one of yours: leave that source out"
+                        ) from first[2]
             details = "; ".join(
                 f"{failure.destination}/{failure.object_name or '*'}: {failure.error}" for failure in failures
             )

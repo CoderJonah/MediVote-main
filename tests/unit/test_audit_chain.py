@@ -581,10 +581,16 @@ def test_the_honest_transcript_verifies_and_reports_itself():
     report = audit(obj, world)
     assert report.verdict == VERDICT_VERIFIED and report.ok and report.failures() == () and report.failed_areas() == ()
     out = report.to_obj()
-    assert set(out) == {"checks", "election_id", "failure_reason", "finished_height", "height", "outcome", "published", "recomputed", "verdict"}
+    assert set(out) == {
+        "checks", "election_id", "failure_reason", "finished_height", "genesis_hash", "height", "outcome",
+        "published", "recomputed", "scope", "verdict",
+    }  # fmt: skip  (round 6 added genesis_hash and scope)
+    assert out["genesis_hash"] == world.genesis.hash().hex() and out["scope"] is None
     assert canonical_bytes(out)  # nothing in a report is outside canonical JSON
     lines = report.summary().splitlines()
-    assert lines[0] == "verdict: verified" and len(lines) == len(report.checks) + 2
+    # verdict, genesis (round 6: which genesis document the verdict is under), election, then the checks
+    assert lines[0] == "verdict: verified" and len(lines) == len(report.checks) + 3
+    assert lines[1] == "genesis: " + world.genesis.hash().hex() and lines[2].startswith("election: tallied")
     assert report.check("chain.commits").passed and report.check("no.such.check") is None
 
 

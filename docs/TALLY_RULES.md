@@ -27,8 +27,11 @@ seed · 6 Where the seed should come from · 7 How this was checked · Sources
 | `borda` | pairwise matrix | not always | yes | with complete ballots no; with truncated ballots **yes** |
 
 ("Beats head to head", "Smith set": section 2.  "Needs rankings" means the
-rule cannot be used in the `pairwise` ballot mode, where individual ballots
-are never opened.)
+rule cannot be used in the `pairwise` ballot mode, where honest trustees
+open only totals.  "Default" means the rule the code names as its default,
+`medivote.tally.DEFAULT_RULE`.  No election gets a rule without naming one:
+every election definition has a `tally_rule`, and `medivote tally run`
+requires `--rule`.)
 
 What that means in practice:
 
@@ -322,7 +325,7 @@ report therefore uses the words "centre squeeze" only when the ballots prove
 it; see section 8.3.)
 
 **Worked example** (Lippman, city-council example; 854 voters; think of the
-candidates on a line Elle - Don - Key):
+candidates on a line Elle, Don, Key):
 
     342  Elle > Don > Key
     214  Don > Key > Elle
@@ -358,7 +361,7 @@ the median voter's favourite.  The same on the other side.)  So under these
 assumptions a Condorcet winner exists, there are no cycles, and it is the
 median voter's favourite.
 
-In the example above the ballots are single-peaked on the line Elle - Don -
+In the example above the ballots are single-peaked on the line Elle, Don,
 Key.  Sorted along it, voters 1 to 342 favour Elle, 343 to 556 Don and 557 to
 854 Key; the number of voters is even, but both middle voters (427 and 428)
 favour Don, and Don is the Condorcet winner.  `condorcet_irv` elects him;
@@ -501,11 +504,27 @@ be final before anyone can know the seed; and the election definition must
 state how the seed is derived, so that it is not a choice made at tally
 time.  A seed of 32 bytes is ample.
 
-This review covers `medivote/tally` only.  At the time of writing nothing
-outside the package calls `tally()`, so there is no seed derivation in the
-protocol to check yet; the recommendation above is a design proposal built
-on functions that exist.  It is not implemented, and it should be reviewed
-by whoever owns the protocol and the cryptography before it is.
+**What is built.**  The election on the chain uses this recommendation with
+one change (`medivote/election/handlers.py`, `tie_break_base` and
+`tie_seed_from`):
+
+    H        = hash to the curve of (election identifier, digest of the accepted ballots)
+    tie_seed = tagged hash of (election identifier, encoding of x·H)
+
+`H` is hashed under a tag of its own (`election/tie-break-base`).  Because
+the digest covers every accepted ballot, `H` and with it the seed are fixed
+only when the ballot box closes, not when the key ceremony ends.  The
+trustees publish their shares of `x·H` as position 0 of the decryption, in
+the same batches and with the same proof as the ballots
+(`medivote/protocol/decryption.py`), so no separate step can be withheld.
+The definition does not state how the seed is derived; it is the same for
+every election on the chain.  A threshold of trustees acting together can
+compute the seed before the count, and, since they can also read the
+ballots, can know before they publish anything which way a tie would go.
+They cannot change it.
+
+`medivote tally run` takes the seed from the command line (`--seed`), so a
+count made by hand is only as fair as the seed it is given.
 
 
 ## 7. How this was checked
@@ -687,7 +706,7 @@ this, never the verdict.
   voter and the theorem are about the others, and the report says how many
   were left out.  The reason is that the theorem does not survive
   truncation: three voters who name only A, only B and only C "fit" the
-  line A - B - C, the middle voter's favourite is B, and B beats nobody
+  line A, B, C, the middle voter's favourite is B, and B beats nobody
   (1-1 against each).  With no complete ballot there is nothing to check
   and the report says that.
 * *An even number of voters.*  There are then two middle voters.  If they
@@ -752,14 +771,16 @@ the first round, and prefers nobody to anybody.
 ### 8.5 Ballot modes: which rules work where
 
 An election in the `encrypted_ranking` ballot mode opens each ballot's
-ranking after mixing, so every rule and everything in this section is
-available.
+ranking after the election closes, so every rule and everything in this
+section is available.  The ballots are not mixed: each opened ranking stays
+next to its ring and key image.
 
-An election in the `pairwise` ballot mode never opens a ballot: only the
-head-to-head totals (the pairwise matrix) are ever decrypted.  Therefore:
+An election in the `pairwise` ballot mode opens no ballot on the chain: the
+chain accepts decryption shares only for the head-to-head totals (the
+pairwise matrix).  Therefore:
 
-* **The default rule `condorcet_irv`, and `irv`, are refused for such an
-  election** when it is created ("the condorcet_irv rule needs the
+* **The named default rule `condorcet_irv`, and `irv`, are refused for such
+  an election** when it is created ("the condorcet_irv rule needs the
   rankings: use encrypted_ranking mode"): an instant runoff cannot be
   computed from head-to-head totals.  An election in `pairwise` mode must
   name its rule.

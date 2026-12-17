@@ -54,6 +54,7 @@ COMMANDS = {
     ("store", "verify"), ("store", "show"),
     ("backup", "key-new"), ("backup", "key-split"), ("backup", "key-recover"),
     ("backup", "create"), ("backup", "list"), ("backup", "verify"), ("backup", "restore"),
+    ("backup", "allow-signing"),
     ("tally", "run"), ("tally", "rules"),
     ("node", "init"), ("node", "run"), ("node", "status"),
     ("election", "create"), ("election", "status"), ("election", "trustee-step"), ("election", "registration"),
@@ -573,6 +574,16 @@ def test_json_output_has_exactly_the_documented_keys_for_every_command(site, cap
         process.proc.kill()
     assert check("node", "run", code, "".join(line + "\n" for line in process.seen))["height"] == height
     assert "Traceback" not in restored_err, restored_err
+    # The operator's word on how far the lost validator can have signed, for that restored directory.  A
+    # refusal (here: a restored height that is not this directory's) prints nothing on standard output.
+    code, out, err = run(
+        capsys, "backup", "allow-signing", node.data, "--json",
+        "--network-height", str(height + 3), "--restored-height", str(height + 1),
+    )
+    assert code == 1 and out == "" and err.strip(), (code, out, err)
+    allowed = cli("backup", "allow-signing", node.data, "--network-height", str(height + 3), "--restored-height", str(height))
+    assert allowed["restored_height"] == height and allowed["network_height"] == height + 3
+    assert allowed["signed_through"] == height + 4 and allowed["signs_again_from"] == height + 5
 
     # election: one node in this process and one whole election through the ten commands, the way
     # test_cli_election.py runs it.  Every object a command printed on the way (a transaction sent, nothing
@@ -665,6 +676,7 @@ def failing(tmp_path):
         ("backup", "list"): (["--from", missing, *key, *trusted], 1),
         ("backup", "verify"): (["--from", missing, *key, *trusted], 1),
         ("backup", "restore"): (["--from", missing, *key, *trusted, "--into", tmp_path / "r", "--genesis", missing / "g.json"], 1),
+        ("backup", "allow-signing"): ([missing, "--network-height", "9", "--restored-height", "4"], 1),
         ("tally", "run"): (["--rule", "irv", "--candidates", "A,B", "--ballots", missing / "b.txt", "--seed", "00"], 1),
         ("tally", "rules"): (["unexpected"], 2),
         ("node", "init"): ([tmp_path / "data", "--genesis", missing / "genesis.json", "--password-file", pw], 1),

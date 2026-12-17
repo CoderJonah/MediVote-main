@@ -97,7 +97,7 @@ from ..chain.tx import Tx
 from ..codec import MAX_SAFE_INT, canonical_bytes, canonical_loads, tagged_hash
 from ..crypto.sigs import SigningKey
 from ..errors import ChainError, MediVoteError, ValidationError
-from .aio import stop_tasks, within
+from .aio import stop_accepting, stop_tasks, within
 from .channel import Channel, ChannelError, HandshakeError, open_channel
 from .config import NodeConfig, PeerConfig
 
@@ -265,6 +265,7 @@ class P2P:
         self._handshakes_from: dict[str, int] = {}  # remote address -> its unfinished inbound handshakes
         self._server: Optional[asyncio.base_events.Server] = None
         self._tasks: list[asyncio.Task[None]] = []
+        self._accepting: set[asyncio.Task[Any]] = set()  # inbound handshakes under way (asyncio's own tasks)
         self._sync_wake = asyncio.Event()
         self._stopped = False
         #: Why peers were disconnected, newest last (bounded); for tests and diagnosis.
@@ -304,11 +305,18 @@ class P2P:
         self._stopped = True
         server, self._server = self._server, None
         if server is not None:
-            server.close()
+            stop_accepting(server)  # closed below, one turn of the loop later (see ``aio``)
         tasks, self._tasks = self._tasks, []
         for peer in list(self._peers.values()):
             self._drop(peer, "stopping")
             tasks.extend(peer.tasks)
+        # An inbound connection in the middle of its handshake belongs to nobody yet.  Left alone
+        # it would live on for up to the handshake time limit after the node has stopped.
+        tasks.extend(self._accepting)
+        if server is not None:
+            await asyncio.sleep(0)  # the first wait: every peer is dropped by now
+            server.close()
+            tasks.extend(self._accepting)  # a handshake that began in that turn
         # Cancels each, and again if one does not end; bounded, so a stop always returns.
         await stop_tasks(tasks, what="task of the peer-to-peer layer")
         if server is not None:
@@ -365,6 +373,9 @@ class P2P:
             return
         self._handshakes += 1
         self._handshakes_from[source] = self._handshakes_from.get(source, 0) + 1
+        task = asyncio.current_task()
+        if task is not None:
+            self._accepting.add(task)
         try:
             channel = await open_channel(
                 reader,
@@ -382,6 +393,8 @@ class P2P:
             _LOG.info("refused an inbound connection: %s", exc)
             return
         finally:
+            if task is not None:
+                self._accepting.discard(task)
             self._handshakes -= 1
             left = self._handshakes_from.get(source, 1) - 1
             if left > 0:

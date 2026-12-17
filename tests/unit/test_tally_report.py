@@ -959,7 +959,7 @@ def test_envelope_is_checked_strictly():
     refused({**fresh(), "extra": 1})
     for version in (0, 2, "1", True, None, 1.5):
         refused({**fresh(), "version": version})
-    for title in ("", " padded", "two\nlines", "tab\there", 7, None, "x" * 81, "bell\x07"):
+    for title in ("", " padded", "two\nlines", "tab\there", 7, None, "x" * (MAX_NAME_LENGTH + 1), "bell\x07"):
         refused({**fresh(), "title": title})
     for facts in (None, [], "facts", 7, {1: 2}):
         refused({**fresh(), "facts": facts})

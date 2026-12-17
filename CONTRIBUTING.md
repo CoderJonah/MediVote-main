@@ -4,8 +4,10 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before you write code.  It
 is the design the code is built to.  Where the code and that document
 disagree, that is a bug in one of them: fix it and say which.
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) specifies the cryptography as built,
-and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) says what holds and what
-does not.
+[`docs/TRANSACTIONS.md`](docs/TRANSACTIONS.md) the election on the chain,
+and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) says what each attacker
+can and cannot do.  [`docs/STATUS.md`](docs/STATUS.md) says where things
+stand.
 
 [`SECURITY.md`](SECURITY.md) says what state the project is in and how to
 report a vulnerability.  Do not report one through a public issue or pull
@@ -23,8 +25,12 @@ pip install cryptography pytest mypy
 That is the whole tool chain.  The JavaScript uses Node built-ins only:
 there is nothing to install for it and no build step.
 
-`pyproject.toml` allows Python 3.11 and newer.  So far the tests have been
-run only on Python 3.13; 3.11 and 3.12 are untested.
+`pyproject.toml` allows Python 3.11 and newer, and the code must work on
+3.11, 3.12 and 3.13.  Do not use syntax or library features newer than 3.11.
+Never call `asyncio.wait_for` in `medivote/` (on 3.11 it can lose a
+cancellation): use `medivote.node.aio.within`, and
+`medivote.node.aio.stop_tasks` to cancel and wait.
+`tests/unit/test_node_aio.py` enforces the first of these.
 
 The code under `medivote/` may use only the Python standard library and the
 `cryptography` package (goal 5 in section 1 of the architecture).  A new
@@ -55,23 +61,26 @@ The same through `make`:
 Things to know:
 
 * The pytest settings are in `pyproject.toml`.
-* The fast Python tests took two to four minutes in the runs made for
-  this file.  The tests marked slow are left out of `make check`; run them with `make test-slow` when you change
-  what they cover.  A plain `python3 -m pytest` runs both.
-* `tests/interop/` starts `node` to check the JavaScript code against the
-  Python code.  Those tests are skipped when `node` is not on the `PATH`,
-  so a green Python run on a machine without Node has not checked
-  interoperability.
-* Three JavaScript tests are skipped unless the environment variable
+* The fast Python tests take several minutes.  While you work, run the test
+  files of the part you are changing.  The tests marked slow are left out of
+  `make check`; run them with `make test-slow` when you change what they
+  cover.  A plain `python3 -m pytest` runs both.
+* `tests/interop/` and `tests/integration/test_web_against_node.py` start
+  `node` to check the JavaScript code against the Python code.  Those tests
+  are skipped when `node` is not on the `PATH`, so a green Python run on a
+  machine without Node has not checked interoperability.
+* Some tests start nodes that talk to each other on 127.0.0.1.  They depend
+  on timing; if one fails on a busy machine, run it again alone before you
+  believe it.
+* Some JavaScript tests are skipped unless the environment variable
   `MEDIVOTE_SLOW` is set to `1`.
 * Markers are strict: a marker that is not declared in `pyproject.toml` is an
   error.  Mark long-running tests with `@pytest.mark.slow`.
 * The type check must report no errors.  Use type hints everywhere.
-* The workflow in `.github/workflows/ci.yml` is written to run the fast
-  tests and the type check on Python 3.11, 3.12 and 3.13, the slow tests
-  once on 3.13, and the JavaScript tests on Node 22.  **It has never run on
-  GitHub**, so do not read a missing red mark as a pass.  Run `make check`
-  yourself before you open a pull request.
+* The workflow in `.github/workflows/ci.yml` runs on every push and pull
+  request: the fast tests and the type check on Python 3.11, 3.12 and 3.13,
+  the slow tests once on 3.13, and the JavaScript tests on Node 22.  Run
+  `make check` yourself before you open a pull request.
 
 ## The layering rule
 
@@ -83,16 +92,22 @@ Section 6 of the architecture lists the code from the foundation upwards:
 4. `medivote/protocol/`
 5. `medivote/chain/`
 6. `medivote/backup/`
+7. `medivote/audit/`
+8. `medivote/client/`
+9. `medivote/election/`
+10. `medivote/node/`
+11. `medivote/cli/`
 
 **A module may import from its own layer and from the layers listed before
 it, never from a layer listed after it.**  `crypto` never imports `chain`.
 If a lower layer seems to need something from a higher one, the thing is in
 the wrong place: move it down or pass it in as an argument.
 
-Section 6 of the architecture also says what each package imports today.
-The packages that are planned and not in this tree (`medivote/election/`,
-`medivote/node/`, `medivote/cli/`, `medivote/audit/`) sit above the six
-layers listed here.
+Section 6 of the architecture also says what each package imports today,
+and `tests/unit/test_docs.py` fails when a package imports from a layer
+listed after it.  The auditor (`medivote/audit/`) must stay independent of
+the code it checks: it imports nothing from `medivote/chain/` or
+`medivote/election/`.
 
 Nothing under `medivote/`, `tests/`, `tools/` or `web/` imports from
 `legacy/`, and the files under `legacy/` are not edited (see
@@ -134,7 +149,11 @@ interoperability tests under `tests/interop/` use `subprocess` to start
 
 The documents are held to one rule: **every statement must be true of the
 code in the tree, and somebody must have checked it.**  Run every command
-you show.  Name only functions, files and numbers that exist.  Back a
+you show.  Name only functions, files and numbers that exist;
+`tests/unit/test_docs.py` checks the links, the file names and the commands
+in the documents at the top of the repository and in most of `docs/`.  Do
+not write counts of tests or results of a run into a document: they go
+stale.  Back a
 security claim with a named test or module, or write it as a limit ("not
 implemented", "not reviewed", "assumed").  Understating is fine;
 overstating is not.  When you change code, change the documents that

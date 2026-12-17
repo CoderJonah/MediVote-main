@@ -63,6 +63,24 @@ from medivote.tally import tally
 RANKED = "encrypted_ranking"
 PAIRWISE = "pairwise"
 
+_library_audit_election = audit_election
+
+
+def audit_election(transcript: Any, params: Any = None) -> AuditReport:  # noqa: F811
+    """The library's ``audit_election``, asked to audit records of the older form.
+
+    Every record :func:`build` makes is of that form (no commitment hashes,
+    no proofs of the shares, no ring seed), which the library refuses unless
+    ``AuditParams.accept_unseeded`` is set (round 6; the refusal itself and
+    what the library does with something that is not an ``AuditParams`` are
+    tested in ``test_review_audit.py``).  The tests below are about the checks
+    the two forms share, so they all go through this.
+    """
+    if not isinstance(params, AuditParams):
+        params = AuditParams()
+    return _library_audit_election(transcript, replace(params, accept_unseeded=True))
+
+
 # The centre squeeze: candidate 1 beats both others head to head, instant
 # runoff eliminates 1 first and elects 0.  condorcet_irv and irv disagree.
 SQUEEZE = ((0, 1, 2), (0, 1, 2), (2, 1, 0), (2, 1, 0), (1, 0, 2))
@@ -330,6 +348,7 @@ def test_honest_election_verifies(mode: str) -> None:
     names = [check.name for check in report.checks]
     assert len(set(names)) == len(names)
     expected = [
+        "record.version",  # round 6: a record without a ring seed is audited only when asked, and says so
         "definition.valid",
         "definition.binding",
         "ceremony.commitments",
@@ -393,8 +412,9 @@ def test_report_encodes_canonically() -> None:
     obj = report.to_obj()
     assert canonical_bytes(obj)
     assert obj["verdict"] == "verified" and obj["election_id"] == ranked().election_id.hex()
-    assert obj["checks"][0] == {
-        "detail": report.checks[0].detail,
+    assert obj["checks"][0]["name"] == "record.version"  # round 6: the older form, audited as asked
+    assert obj["checks"][1] == {
+        "detail": report.checks[1].detail,
         "name": "definition.valid",
         "passed": True,
         "skipped": False,
@@ -1123,7 +1143,9 @@ def test_invalid_definition_stops_everything() -> None:
         report = audit_election(replace(b.transcript, election=replace(b.config, **change)))
         assert failed(report) == ("definition.valid",), change
         assert report.election_id is None and report.recomputed is None
-        assert all(c.skipped for c in report.checks[1:]) and len(report.checks) > 5
+        # checks[0] is record.version (round 6), checks[1] the failed definition.valid
+        assert report.checks[0].name == "record.version" and report.checks[1].name == "definition.valid"
+        assert all(c.skipped for c in report.checks[2:]) and len(report.checks) > 6
     for junk in (None, 5, "election", b.config.to_obj()):
         weird: Any = junk
         report = audit_election(replace(b.transcript, election=weird))

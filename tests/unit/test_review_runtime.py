@@ -1957,3 +1957,978 @@ def test_the_memory_of_refused_ids_is_bounded_with_the_rejections(toy4):
     assert len(pool._rejects) == 3 and len(pool._rejected_tx_ids) == 3
     pool.forget_rejects()
     assert pool._rejects == {} and pool._rejected_tx_ids == {} and pool.rejected_by_id(wrong.tx_id) is None
+
+
+# ==================================================================================================
+# ROUND 6
+# ==================================================================================================
+#
+# Round 6 review of the node and chain runtime: stopping, floods, slow blocks, real processes.
+#
+# What is proven here, by the item of the review it belongs to:
+#
+# * **Stopping.**  Nothing of a node outlives ``stop``: a connection to the HTTP server that begins,
+#   or finishes its request, after the stop is not answered (the store behind the handlers is
+#   closed by then), and an inbound peer connection in the middle of its handshake is ended at
+#   once instead of living on for the handshake time limit.
+# * **The sign guard.**  ``ChainDriver.close()`` (and a driver that halts, or that fails while it is
+#   built) frees the lock on the guard file at once, also while something still refers to the
+#   driver.
+# * **One sender and the check budget.**  A remote address gets a share of the work a node spends on
+#   validating transactions between two blocks; an honest transaction from another address is
+#   accepted while one address floods.
+# * **A block that takes long to execute.**  Four nodes, each on a loop of its own: a block whose
+#   execution takes longer than the propose, prevote and precommit time-outs together is still
+#   committed (in a later round, because the time-outs grow), every node executes every block it
+#   sees once, and the chain goes on.
+# * **Real processes** (slow): a second ``medivote node run`` on a data directory in use is refused
+#   and the first is unharmed; SIGTERM at twenty random moments under load always ends the process
+#   with status 0 within a bound, the node always starts again, and no two runs ever signed
+#   different messages for one slot.
+
+import asyncio
+import concurrent.futures
+import dataclasses
+import fcntl
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from medivote.chain.app import ChainApp
+from medivote.chain.consensus import SignGuard
+from medivote.chain.consensus.wal import signed_slots as wal_signed_slots
+from medivote.chain.driver import ChainDriver
+from medivote.chain.genesis import Genesis
+from medivote.chain.store import BlockStore
+from medivote.chain.tx import unsigned_tx
+from medivote.errors import StorageError, ValidationError
+from medivote.node.config import Limits, NodeConfig, PeerConfig, Timeouts
+from medivote.node.layout import open_data_dir
+from medivote.node.rpc import DEFAULT_ADDRESS_SHARE, LOCAL_SOURCE, OTHER_SOURCES, RpcServer, source_key
+from medivote.node.service import Node
+
+from .test_cli_node import Process, fetch, site, stored, until  # noqa: F401  (``site`` is a fixture)
+from .test_node_support import FAST, LOOPBACK, PARAMS, PASSWORD, Chain, Cluster, http, install, now_ms, wait_for
+
+FLOODER = "198.51.100.7"  # addresses from the ranges set aside for documentation: nothing is sent to them
+HONEST = "203.0.113.9"
+
+
+def run_loop(coro):
+    return asyncio.run(coro)
+
+
+def quiet_chain(n=4):
+    """A chain whose block interval is ten minutes: nothing a test does falls into a new check window."""
+    chain = Chain(n=n)
+    params = dataclasses.replace(PARAMS, block_interval_ms=600_000)
+    chain.genesis = Genesis(chain.chain_id, now_ms() - 1000, chain.validators, (chain.admin.public_key,), params)
+    return chain
+
+
+# ==================================================================================================
+# 1. one sender and the check budget
+# ==================================================================================================
+
+
+def test_the_account_of_a_sender_is_its_address_and_an_ipv6_sender_counts_by_its_64():
+    assert source_key("127.0.0.1") == source_key("127.8.9.1") == source_key("::1") == LOCAL_SOURCE
+    assert source_key("::ffff:127.0.0.1") == LOCAL_SOURCE  # IPv4 arriving on an IPv6 socket
+    assert source_key("192.0.2.1") == "192.0.2.1" != source_key("192.0.2.2")
+    assert source_key("::ffff:192.0.2.1") == "192.0.2.1"  # the same sender on a dual-stack socket
+    a, b, c = source_key("2001:db8:1:2::5"), source_key("2001:db8:1:2:ffff:ffff:ffff:ffff"), source_key("2001:db8:1:3::5")
+    assert a == b == "2001:db8:1:2::/64" and c == "2001:db8:1:3::/64"
+    assert source_key("fe80::1%eth0") == source_key("fe80::2%eth1") == "fe80::/64"
+    for bad in ("", "localhost", "999.1.1.1", "1.2.3", None, 7, b"127.0.0.1", ("127.0.0.1",), "127.0.0.1 ", "0x7f.1"):
+        assert source_key(bad) == OTHER_SOURCES, bad  # nobody is local by a name that is not an address
+    assert LOCAL_SOURCE != OTHER_SOURCES and source_key("0.0.0.0") == "0.0.0.0"
+
+
+class Counter:
+    """A driver over the toy chain with a clock of its own, and an ``RpcServer`` that is never started."""
+
+    def __init__(self, tmp_path, *, budget, share=None, costly=0):
+        self.chain = quiet_chain()
+        genesis = self.chain.genesis
+        self.clock = [genesis.genesis_time_ms + 5000]
+        self.looked_at = []
+        self.store = BlockStore(tmp_path / "blocks", genesis)
+        app = ChainApp(genesis)
+        install(app)
+        if costly:
+
+            def refuse(state, ctx):
+                self.looked_at.append(ctx.tx.payload["n"])
+                raise ValidationError("no such ring")
+
+            app.register("costly", refuse, signed=False, cost=costly)
+        self.driver = ChainDriver(
+            genesis=genesis, store=self.store, app=app, key=None, guard_dir=None,
+            clock_ms=lambda: self.clock[0], check_budget=budget,
+        )  # fmt: skip
+        extra = {} if share is None else {"tx_check_address_share": share}
+        self.server = RpcServer(driver=self.driver, **extra)
+        self.made = 0
+
+    def post(self, source, tx=None):
+        """POST a transaction (a new valid one unless given) as ``source``; the status and the error code."""
+        if tx is None:
+            self.made += 1
+            tx = self.chain.bump(f"c{self.made}", 1)
+        body = json.dumps({"tx": tx.encode().hex()}).encode()
+        account = LOCAL_SOURCE if source == LOCAL_SOURCE else source_key(source)  # as ``_serve`` hands it over
+        response = self.server._dispatch("POST", "/v1/txs", body, account)
+        answer = json.loads(response.body)
+        return response.status, (answer.get("error") or {}).get("code"), response.retry_after
+
+    def costly_tx(self, n):
+        return unsigned_tx(self.chain.chain_id, "costly", {"n": n})
+
+    def close(self):
+        self.driver.close()
+        self.store.close()
+
+
+def test_one_address_gets_a_share_of_the_check_budget_and_the_others_keep_theirs(tmp_path):
+    node = Counter(tmp_path, budget=8, share=4)  # two units for each remote address
+    try:
+        assert node.driver.check_budget == 8 and node.driver.check_spent == 0
+        flood = [node.post(FLOODER) for _ in range(10)]
+        assert [status for status, _, _ in flood] == [200, 200] + [503] * 8
+        assert flood[2][1:] == ("mempool_full", 600)  # the answer of a node without room: come back after a block
+        assert node.driver.check_spent == 2 and len(node.driver.mempool) == 2  # the refused ones cost the node nothing
+        assert node.post(HONEST)[0] == 200  # another address is served while the first is over its share
+        # an IPv6 sender cannot multiply its share by moving inside its /64
+        assert node.post("2001:db8:1:2::5")[0] == 200 and node.post("2001:db8:1:2:ffff::9")[0] == 200
+        assert node.post("2001:db8:1:2:aaaa::1")[0] == 503 and node.post("2001:db8:1:3::1")[0] == 200
+        assert node.post(FLOODER)[0] == 503
+        # this machine has no share: it is stopped by the node's budget only (6 of 8 units are spent)
+        assert [node.post(LOCAL_SOURCE)[0] for _ in range(4)] == [200, 200, 503, 503]
+        assert node.driver.check_spent == 8
+        assert node.post(HONEST)[0] == 503  # now it is the node's budget that is spent, for everybody
+    finally:
+        node.close()
+
+
+def test_without_a_share_one_address_spends_the_whole_budget(tmp_path):
+    """The same flood against ``tx_check_address_share=1``: this is what the share is for."""
+    node = Counter(tmp_path, budget=8, share=1)
+    try:
+        assert [node.post(FLOODER)[0] for _ in range(10)] == [200] * 8 + [503] * 2
+        assert node.post(HONEST)[0] == 503
+    finally:
+        node.close()
+
+
+def test_transactions_that_are_refused_count_against_the_share_and_the_rest_is_not_looked_at(tmp_path):
+    """An invalid ballot costs its sender nothing and the node its whole check.  Here: 2 units each."""
+    node = Counter(tmp_path, budget=16, costly=2)  # the default share: a quarter, four units for an address
+    try:
+        assert DEFAULT_ADDRESS_SHARE == 4
+        answers = [node.post(FLOODER, node.costly_tx(n)) for n in range(8)]
+        assert [status for status, _, _ in answers] == [400, 400] + [503] * 6
+        assert answers[0][1] == "invalid_tx" and answers[2][1] == "mempool_full"
+        assert node.looked_at == [0, 1]  # six of the eight were refused without being looked at
+        assert node.driver.check_spent == 4
+        assert node.post(HONEST)[0] == 200 and node.post(HONEST, node.costly_tx(100))[0] == 400
+        # A sender's first transaction is always looked at, whatever it costs ...
+        assert node.post("192.0.2.33", node.costly_tx(200))[0] == 400 and node.looked_at[-1] == 200
+        # ... and what is queued already is answered as ever, also for an address over its share.
+        queued = node.chain.bump("queued", 1)
+        assert node.post(HONEST, queued)[0] == 200
+        before = node.driver.check_spent
+        assert node.post(FLOODER, queued)[0] == 200 and node.driver.check_spent == before
+    finally:
+        node.close()
+
+
+def test_the_accounts_start_again_when_the_driver_starts_its_own_again(tmp_path):
+    node = Counter(tmp_path, budget=8, share=4)
+    try:
+        window = node.driver.check_window()
+        assert [node.post(FLOODER)[0] for _ in range(3)] == [200, 200, 503]
+        assert node.driver.check_window() == window  # asking changes nothing
+        node.clock[0] += 599_000
+        assert node.post(FLOODER)[0] == 503  # not yet a block interval of the clock
+        node.clock[0] += 2000
+        assert node.driver.check_window() != window and node.driver.check_spent == 0
+        assert [node.post(FLOODER)[0] for _ in range(3)] == [200, 200, 503]
+        # The window can also begin inside the call that submits: what that call cost is then the
+        # only thing in the new account.
+        node.clock[0] += 601_000
+        node.server._spent_window = node.driver._check_epoch  # as if the server had looked a moment ago
+        assert [node.post(FLOODER)[0] for _ in range(3)] == [200, 200, 503]
+        assert node.server._spent_by == {FLOODER: 2}
+    finally:
+        node.close()
+
+
+def test_the_table_of_senders_is_bounded_and_the_rest_share_one_account(tmp_path, monkeypatch):
+    from medivote.node import rpc as rpc_module
+
+    monkeypatch.setattr(rpc_module, "MAX_SOURCES", 3)
+    node = Counter(tmp_path, budget=1000, share=500)  # two units for an address
+    try:
+        for last in (1, 2, 3):
+            assert node.post(f"192.0.2.{last}")[0] == 200
+        assert [node.post(f"192.0.2.{last}")[0] for last in (10, 11, 12)] == [200, 200, 503]  # one account for all three
+        assert set(node.server._spent_by) == {"192.0.2.1", "192.0.2.2", "192.0.2.3", OTHER_SOURCES}
+        assert node.post("192.0.2.1")[0] == 200  # who has an account keeps it
+    finally:
+        node.close()
+
+
+def test_a_server_over_a_driver_without_a_budget_has_no_shares_and_a_bad_share_is_refused(tmp_path):
+    node = Counter(tmp_path, budget=None)
+    try:
+        assert node.driver.check_budget is None
+        assert [node.post(FLOODER)[0] for _ in range(20)] == [200] * 20
+        for bad in (0, -1, True, 1.5, "4", None):
+            with pytest.raises(ValidationError):
+                RpcServer(driver=node.driver, tx_check_address_share=bad)
+    finally:
+        node.close()
+
+
+def test_the_share_is_a_limit_of_the_configuration_and_an_older_configuration_still_loads(tmp_path):
+    assert Limits().tx_check_address_share == 4
+    assert NodeConfig().to_obj()["limits"]["tx_check_address_share"] == 4
+    assert NodeConfig.decode(b"{}").limits.tx_check_address_share == 4
+    old = NodeConfig().to_obj()
+    del old["limits"]["tx_check_address_share"]  # written before the key existed
+    assert NodeConfig.decode(json.dumps(old).encode()).limits.tx_check_address_share == 4
+    for bad in (0, -1, True, 1_000_001, "4"):
+        with pytest.raises(ValidationError):
+            Limits(tx_check_address_share=bad)
+    cluster = Cluster(tmp_path / "data", chain=quiet_chain(), limits=Limits(tx_check_address_share=9))
+    cluster.create(0, cluster.chain.keys[0])
+    node = Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+    try:
+        assert node.rpc._address_share == 9
+    finally:
+        run_loop(node.stop())
+
+
+def test_an_honest_transaction_from_another_address_is_accepted_while_one_address_floods(tmp_path, monkeypatch):
+    """Through the real HTTP server.  Every connection of a test comes from 127.0.0.1, so the one
+    function that reads the address of a connection is told what to say; ``source_key`` and the
+    accounts are the real ones."""
+    current = [LOCAL_SOURCE]
+    monkeypatch.setattr(RpcServer, "_source_of", staticmethod(lambda writer: source_key(current[0])))
+
+    async def scenario():
+        chain = quiet_chain()  # one of four validators: no blocks, so one check window for the whole test
+        cluster = Cluster(tmp_path / "data", chain=chain, limits=Limits(tx_check_budget=40, tx_check_address_share=4))
+        node = await cluster.start(0)
+        try:
+            port, made = node.rpc_port, 0
+
+            async def post(source, valid):
+                nonlocal made
+                made += 1
+                current[0] = source
+                tx = chain.bump(f"e{made}", 1 if valid else 7)  # 7: "not the next value", refused by the handler
+                status, _, body = await http(port, "POST", "/v1/txs", {"tx": tx.encode().hex()})
+                return status
+
+            flood, honest = [], []
+            for burst in range(5):
+                flood += [await post(FLOODER, False) for _ in range(40)]
+                honest.append(await post(HONEST, True))
+            # the flooder had ten units' worth looked at and was turned away 190 times ...
+            assert flood[:10] == [400] * 10 and set(flood[10:]) == {503}
+            # ... and every honest transaction got in, with most of the node's budget still unspent
+            assert honest == [200] * 5 and len(node.driver.mempool) == 5
+            assert node.driver.check_spent == 15 and node.failure is None
+        finally:
+            await cluster.stop_all()
+
+    run_loop(scenario())
+
+
+# ==================================================================================================
+# 2. nothing of a node outlives its stop
+# ==================================================================================================
+
+
+class FakeTransport:
+    def __init__(self):
+        self.aborted = self.closed = False
+
+    def abort(self):
+        self.aborted = True
+
+    def close(self):
+        self.closed = True
+
+    def is_closing(self):
+        return self.aborted or self.closed
+
+    def set_write_buffer_limits(self, high=None, low=None):
+        pass
+
+
+class FakeWriter:
+    def __init__(self):
+        self.transport = FakeTransport()
+        self.written = []
+
+    def get_extra_info(self, name, default=None):
+        return (LOOPBACK, 5) if name == "peername" else default
+
+    def write(self, data):
+        self.written.append(data)
+
+    async def drain(self):
+        pass
+
+    def can_write_eof(self):
+        return False
+
+    def close(self):
+        self.transport.close()
+
+
+def test_a_connection_that_begins_or_ends_its_request_after_the_stop_is_not_answered(tmp_path):
+    """``stop`` cancels the connections it knows.  One that was accepted in the same turn of the loop
+    has not begun and is not among them; it would go on to read a request and run a handler over
+    a store that is closed."""
+    request = b"GET /v1/count HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+    async def scenario():
+        cluster = Cluster(tmp_path / "data", chain=quiet_chain())
+        cluster.create(0, cluster.chain.keys[0])
+        node = Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+        calls = []
+        node.add_route("GET", "/v1/count", lambda request: calls.append(1) or {"n": len(calls)})
+        await node.start()
+        try:
+            status, _, _ = await http(node.rpc_port, "GET", "/v1/count")
+            assert status == 200 and calls == [1]
+
+            # (a) a request that is complete only after the server was told to stop
+            reader, writer = asyncio.StreamReader(), FakeWriter()
+            reader.feed_data(request[:-2])
+            waiting = asyncio.ensure_future(node.rpc._serve(reader, writer))
+            await asyncio.sleep(0.02)
+            assert not waiting.done() and node.rpc._open == 1
+            node.rpc._stopped = True  # what stop() does first; the task stands for one a cancellation did not end
+            reader.feed_data(request[-2:])
+            await asyncio.wait_for(waiting, 5)
+            assert calls == [1] and writer.written == [] and writer.transport.is_closing()
+            assert node.rpc._open == 0 and not node.rpc._connections
+            node.rpc._stopped = False
+
+            # (b) a connection whose task begins after the stop
+            await node.rpc.stop()
+            reader, writer = asyncio.StreamReader(), FakeWriter()
+            reader.feed_data(request)
+            reader.feed_eof()
+            await asyncio.wait_for(node.rpc._serve(reader, writer), 5)
+            assert calls == [1] and writer.written == [] and writer.transport.aborted
+            assert node.rpc._open == 0 and not node.rpc._connections
+
+            # a server that is started again answers again
+            await node.rpc.start()
+            status, _, _ = await http(node.rpc_port, "GET", "/v1/count")
+            assert status == 200 and calls == [1, 1]
+        finally:
+            await node.stop()
+
+    run_loop(scenario())
+
+
+def test_stop_ends_an_inbound_handshake_that_is_under_way(tmp_path):
+    """The task of an inbound connection is asyncio's, not the node's.  Until it has authenticated
+    it was in nobody's list, and after ``stop`` it lived on for the handshake time limit."""
+
+    async def scenario():
+        timeouts = dataclasses.replace(FAST, handshake_ms=60_000)
+        cluster = Cluster(tmp_path / "data", chain=quiet_chain(), timeouts=timeouts)
+        node = await cluster.start(0)
+        p2p = node.p2p
+        reader, writer = await asyncio.open_connection(LOOPBACK, node.p2p_port)  # says nothing
+        try:
+            await wait_for(lambda: p2p._handshakes == 1, what="the handshake to begin")
+            assert len(p2p._accepting) == 1 and p2p._handshakes_from == {LOOPBACK: 1}
+            task = next(iter(p2p._accepting))
+            started = time.monotonic()
+            await cluster.stop_all()
+            assert task.done() and not p2p._accepting  # ended by the stop, not by the time limit
+            assert p2p._handshakes == 0 and p2p._handshakes_from == {}
+            try:
+                rest = await asyncio.wait_for(reader.read(-1), 5)  # the node's end of the connection is gone
+            except ConnectionError:
+                rest = b""
+            assert len(rest) <= 200 and time.monotonic() - started < 10
+        finally:
+            writer.close()
+
+    run_loop(scenario())
+
+
+def test_a_connection_that_arrives_after_the_stop_takes_no_handshake_slot(tmp_path):
+    async def scenario():
+        cluster = Cluster(tmp_path / "data", chain=quiet_chain())
+        node = await cluster.start(0)
+        p2p = node.p2p
+        await cluster.stop_all()
+        writer = FakeWriter()
+        await asyncio.wait_for(p2p._accept(asyncio.StreamReader(), writer), 5)
+        assert writer.transport.closed and p2p._handshakes == 0 and not p2p._accepting and not p2p.peers
+
+    run_loop(scenario())
+
+
+# ==================================================================================================
+# 3. the sign guard is free when the driver is closed
+# ==================================================================================================
+
+
+def guard_lock_is_free(node):
+    """Whether another process could take the validator's guard file now.
+
+    ``flock`` belongs to an open file, not to a process: a second descriptor in this process is
+    refused exactly as one in another process would be.
+    """
+    name = f"signguard-{node.public_key.hex()}.json.lock"
+    fd = os.open(os.path.join(node.layout.guard_dir, name), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
+def validator_node(tmp_path):
+    cluster = Cluster(tmp_path / "data", chain=quiet_chain())
+    cluster.create(0, cluster.chain.keys[0])
+    return cluster, Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+
+
+def test_closing_a_driver_frees_the_sign_guard_at_once_and_not_when_it_is_collected(tmp_path):
+    cluster, node = validator_node(tmp_path)
+    try:
+        driver = node.driver  # stays referenced: nothing here depends on the garbage collector
+        assert not guard_lock_is_free(node)
+        driver.close()
+        assert guard_lock_is_free(node)
+        assert driver.halted is not None and driver.last_signed is None
+        driver.close()  # twice is harmless
+        with pytest.raises(StorageError):  # and a guard that was closed authorizes nothing
+            driver._guard.authorize(1, 0, "prevote", bytes(32))
+    finally:
+        run_loop(node.stop())
+    again = Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+    try:
+        assert not guard_lock_is_free(again)
+    finally:
+        run_loop(again.stop())
+    assert guard_lock_is_free(again)
+
+
+def test_a_driver_that_halts_or_that_cannot_be_built_does_not_keep_the_sign_guard(tmp_path, monkeypatch):
+    cluster, node = validator_node(tmp_path)
+    try:
+        node.driver._halt("a test stopped it")
+        assert guard_lock_is_free(node)
+    finally:
+        run_loop(node.stop())
+
+    def broken(self, height, **kwargs):
+        raise StorageError("the log of this height cannot be opened")
+
+    monkeypatch.setattr(ChainDriver, "_new_core", broken)
+    with pytest.raises(StorageError) as caught:
+        Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+    # The traceback in ``caught`` still refers to the half-built driver; its guard is closed all the same.
+    assert caught.value is not None and guard_lock_is_free(node)
+    monkeypatch.undo()
+    again = Node(cluster.directory(0), password=PASSWORD, install_handlers=install)
+    run_loop(again.stop())
+
+
+# ==================================================================================================
+# 4. a block that takes longer to execute than the time-outs
+# ==================================================================================================
+
+SLOW_BLOCK_S = 0.5
+SLOW_TIMEOUTS = Timeouts(
+    propose_ms=100,
+    prevote_ms=100,
+    precommit_ms=100,
+    delta_ms=200,  # the propose time-out passes the execution time in round 3 (700 ms)
+    handshake_ms=5000,
+    gossip_interval_ms=100,
+    status_interval_ms=2000,  # a node that is busy executing is silent; that must not cost it its peers here
+    block_request_ms=5000,
+    reconnect_min_ms=50,
+    reconnect_max_ms=400,
+    rpc_request_ms=2000,
+)
+
+
+def slow_installer(executed):
+    """The toy handlers, a ``slow`` transaction, and an end-of-block step that takes ``SLOW_BLOCK_S``
+    in the block that holds it: the place of a large tally.  ``executed`` gets one entry for every
+    time this node executes such a block."""
+
+    def slow(state, ctx):
+        if set(ctx.tx.payload) != {"n"} or state.get("slow/pending") is not None or state.get("slow/done") is not None:
+            raise ValidationError("the slow step is asked for once")
+        state.set("slow/pending", 1)
+
+    def end(state, ctx):
+        if state.get("slow/pending") is not None:
+            executed.append((ctx.height, ctx.proposer, ctx.time_ms))
+            time.sleep(SLOW_BLOCK_S)  # blocks this node's loop, as counting a large election does
+            state.delete("slow/pending")
+            state.set("slow/done", ctx.height)
+
+    def installer(app):
+        install(app)
+        app.register("slow", slow, signed=False)
+        app.on_end_block(end)
+
+    return installer
+
+
+class ThreadNode:
+    """A node on an event loop of its own, in a thread of its own.
+
+    Four nodes on one loop would hide what is tested: while one of them executes, the timers of
+    the others could not fire.  ``time.sleep`` lets the other threads run, so here a node that is
+    busy is overtaken by the time-outs of the others exactly as in four processes.
+    """
+
+    def __init__(self, directory, installer):
+        self.directory, self.installer = directory, installer
+        self.node = self.loop = self.error = self._stop = None
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._main, daemon=True)
+
+    def _main(self):
+        try:
+            asyncio.run(self._run())
+        except BaseException as exc:  # noqa: BLE001 - handed to the test
+            self.error = exc
+        finally:
+            self.ready.set()
+
+    async def _run(self):
+        self.loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        self.node = Node(self.directory, password=PASSWORD, install_handlers=self.installer)
+        try:
+            await self.node.start()
+            self.ready.set()
+            await self._stop.wait()
+        finally:
+            await self.node.stop()
+
+    def start(self):
+        self.thread.start()
+        assert self.ready.wait(60), "the node did not start"
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def call(self, function, *args):
+        """Run ``function`` on the node's loop and return what it returns."""
+        future = concurrent.futures.Future()
+
+        def step():
+            try:
+                future.set_result(function(*args))
+            except BaseException as exc:  # noqa: BLE001
+                future.set_exception(exc)
+
+        self.loop.call_soon_threadsafe(step)
+        return future.result(60)
+
+    def stop(self):
+        if self.loop is not None and self._stop is not None and self.thread.is_alive():
+            self.loop.call_soon_threadsafe(self._stop.set)
+        self.thread.join(60)
+        assert not self.thread.is_alive(), "the node did not stop"
+
+
+def test_a_block_that_takes_longer_to_execute_than_the_timeouts_is_committed_and_the_chain_goes_on(tmp_path):
+    """Four validators.  Building the block takes its proposer longer than the others wait for a
+    proposal, so round 0 fails, and the next rounds too.  The time-outs grow with every round;
+    when the propose time-out is longer than the execution the block is proposed in time, every
+    validator executes it once, and it is committed.  Nobody executes a block twice (not once per
+    round, and not again when it is committed), and the heights after it come at the usual pace."""
+    assert SLOW_BLOCK_S * 1000 > SLOW_TIMEOUTS.propose_ms + SLOW_TIMEOUTS.prevote_ms + SLOW_TIMEOUTS.precommit_ms
+    chain = Chain()
+    cluster = Cluster(tmp_path / "data", chain=chain, timeouts=SLOW_TIMEOUTS)
+    executed = {name: [] for name in range(4)}
+    nodes = {}
+    try:
+        for name in range(4):
+            peers = tuple(PeerConfig(LOOPBACK, n.node.p2p_port, n.node.public_key) for n in nodes.values())
+            cluster.create(name, chain.keys[name], peers=peers)
+            nodes[name] = ThreadNode(cluster.directory(name), slow_installer(executed[name])).start()
+
+        def heights():
+            return [n.call(lambda node=n.node: node.height) for n in nodes.values()]
+
+        def wait(condition, what, timeout=120.0):
+            deadline = time.monotonic() + timeout
+            while not condition():
+                failures = [n.node.failure for n in nodes.values() if n.node.failure is not None]
+                assert not failures, failures
+                assert time.monotonic() < deadline, f"timed out waiting for {what}; heights {heights()}"
+                time.sleep(0.05)
+
+        wait(lambda: min(heights()) >= 2, "the chain to start")
+        nodes[0].call(nodes[0].node.submit_tx, unsigned_tx(chain.chain_id, "slow", {"n": 1}))
+
+        def done():
+            return [n.call(lambda node=n.node: node.driver.app.state.get("slow/done")) for n in nodes.values()]
+
+        wait(lambda: all(height is not None for height in done()), "the slow block on every node")
+        slow_height = done()[0]
+        assert done() == [slow_height] * 4
+        wait(lambda: min(heights()) >= slow_height + 3, "three more blocks")  # the chain goes on
+
+        def stored_at(n, height):
+            return n.call(lambda: (n.node.driver.store.get_block(height), n.node.driver.store.get_commit(height)))
+
+        block, commit = stored_at(nodes[0], slow_height)
+        assert all(stored_at(n, slow_height)[0].hash() == block.hash() for n in nodes.values())
+        # The time-outs really were too short: the block did not get through in the round it was first built in.
+        assert commit.round >= 1, commit.round
+        committed = (slow_height, block.header.proposer, block.header.time_ms)
+        for name, runs in executed.items():
+            assert len(runs) == len(set(runs)), (name, runs)  # no block was executed twice by one node
+            assert runs.count(committed) == 1, (name, runs)  # the committed one exactly once, by every node
+            assert all(height == slow_height for height, _, _ in runs)
+        # ... and after it the blocks are fast again: none of them holds the slow step.
+        later = stored_at(nodes[0], slow_height + 2)[1]
+        assert later.round == 0 or later.round < commit.round
+    finally:
+        for n in nodes.values():
+            n.stop()
+    for n in nodes.values():
+        assert n.error is None and n.node.failure is None
+
+
+# ==================================================================================================
+# 5. real processes (slow)
+# ==================================================================================================
+
+
+def start_process(site, *more):
+    """``medivote node run`` over the site's data directory; returns the process and its HTTP port."""
+    process = Process(site, *more)
+    try:
+        port = int(process.value("rpc").rsplit(":", 1)[1])
+    except BaseException:
+        process.proc.kill()
+        raise
+    return process, port
+
+
+@pytest.mark.slow
+def test_a_second_node_on_a_data_directory_in_use_is_refused_and_the_first_is_unharmed(capsys, site):
+    site.init(capsys)
+    first, port = start_process(site)
+    try:
+        until(lambda: json.loads(fetch(port, "GET", "/v1/status")[2])["height"] >= 2, what="two blocks")
+        env = {**os.environ, "PYTHONPATH": str(site.data.parent.parent), "PYTHONUNBUFFERED": "1"}
+        env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+        second = subprocess.run(
+            [sys.executable, "-m", "medivote", "node", "run", str(site.data), "--password-file", str(site.pw)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=env, cwd=str(site.data.parent),
+        )  # fmt: skip
+        assert second.returncode not in (0, None) and second.returncode > 0, second
+        assert second.stdout == "" and "Traceback" not in second.stderr, second.stderr
+        lines = [line for line in second.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1 and lines[0].startswith("medivote: error:"), second.stderr
+        # the first one never noticed: it still decides blocks, answers, and stops cleanly
+        assert first.proc.poll() is None
+        height = json.loads(fetch(port, "GET", "/v1/status")[2])["height"]
+        until(lambda: json.loads(fetch(port, "GET", "/v1/status")[2])["height"] >= height + 3, what="three more blocks")
+        code, err = first.stop(signal.SIGTERM)
+    finally:
+        first.proc.kill()
+    assert code == 0 and "Traceback" not in err and "error" not in err, err
+    assert stored(site) >= height + 3
+
+
+def signed_by_the_validator(site):
+    """Everything the disk says the validator signed: ``{(height, round, step): digest hex}``.
+
+    From the sign guard (its last signature) and from the write-ahead logs that are there (the
+    height in progress, and the one before it until the next block)."""
+    layout = open_data_dir(site.data)
+    genesis, me = site.chain.genesis, site.validator.public_key
+    slots = {}
+    guard = SignGuard(os.path.join(layout.guard_dir, f"signguard-{me.hex()}.json"))
+    try:
+        last = guard.last
+    finally:
+        guard.close()
+    if last is not None:
+        slots[(last.height, last.round, last.step)] = last.digest.hex()
+    for name in sorted(os.listdir(layout.guard_dir)):
+        if not (name.startswith(f"wal-{me.hex()}-") and name.endswith(".log")):
+            continue
+        height = int(name[len(f"wal-{me.hex()}-") : -len(".log")])
+        log = WriteAheadLog(os.path.join(layout.guard_dir, name), max_value_bytes=genesis.params.max_block_bytes)
+        try:
+            records = log.begin(genesis.chain_id, height, me)
+        finally:
+            log.close()
+        for record in wal_signed_slots(records, genesis.chain_id, height, me):
+            slot = (record.height, record.round, record.step)
+            assert slots.setdefault(slot, record.digest.hex()) == record.digest.hex(), slot  # log and guard agree
+    return slots
+
+
+def block_hashes(site):
+    layout = open_data_dir(site.data)
+    store = BlockStore(layout.blocks_dir, site.chain.genesis)
+    try:
+        return {height: store.get_block(height).hash().hex() for height in range(1, store.height + 1)}
+    finally:
+        store.close()
+
+
+SIGTERM_ROUNDS = 20
+STOP_BOUND_S = 20.0
+
+
+@pytest.mark.slow
+def test_sigterm_at_random_moments_under_load_ends_with_status_0_and_never_two_signatures_for_a_slot(capsys, site):
+    """Twenty times: start the node, load it, SIGTERM at a random moment, look at the disk.
+
+    A one-validator chain decides a block every 50 ms, so the signal falls anywhere between a
+    proposal, the two votes, the store and the snapshot.  After every stop the sign guard and the
+    write-ahead logs say what the validator signed; over all twenty runs no slot ever has two
+    different digests and no height two different blocks, the process always ends with status 0
+    within the bound, and the node always starts again and goes on."""
+    site.init(capsys)
+    seed = int.from_bytes(os.urandom(4), "big")
+    rng = random.Random(seed)  # test code: which moments were tried is in the failure message
+    slots, blocks, longest = {}, {}, 0.0
+    for attempt in range(SIGTERM_ROUNDS):
+        note = f"attempt {attempt}, seed {seed}"
+        process, port = start_process(site)
+        stop_load = threading.Event()
+
+        def load():
+            n = 0
+            while not stop_load.is_set():
+                n += 1
+                try:
+                    _, tx = site.chain.create_tx(f"load-{attempt}-{n}")
+                    fetch(port, "POST", "/v1/txs", {"tx": tx.encode().hex()}, timeout=2.0)
+                    fetch(port, "GET", "/v1/elections", timeout=2.0)
+                except Exception:  # noqa: BLE001 - the node is being stopped under it
+                    pass
+
+        loader = threading.Thread(target=load, daemon=True)
+        loader.start()
+        try:
+            time.sleep(rng.uniform(0.0, 0.6))
+            started = time.monotonic()
+            code, err = process.stop(signal.SIGTERM)
+            took = time.monotonic() - started
+        finally:
+            stop_load.set()
+            process.proc.kill()
+            loader.join(10)
+        longest = max(longest, took)
+        assert code == 0, (note, code, err)
+        assert "Traceback" not in err, (note, err)
+        assert took < STOP_BOUND_S, (note, took)
+        height = stored(site)  # the store verifies, the guard fits it, every lock is free
+        for slot, digest in signed_by_the_validator(site).items():
+            assert slots.setdefault(slot, digest) == digest, (note, slot)  # never a second message in a slot
+        for at, block_hash in block_hashes(site).items():
+            assert blocks.setdefault(at, block_hash) == block_hash, (note, at)  # and never a second block at a height
+        assert height == max(blocks, default=0)
+    assert len(blocks) >= SIGTERM_ROUNDS  # every run added blocks: the node always went on
+    assert longest < STOP_BOUND_S
+
+
+# ==================================================================================================
+# 6. a client that connects in the moment of the stop
+# ==================================================================================================
+
+
+@pytest.mark.parametrize("turns", [1, 2])
+@pytest.mark.parametrize("which", ["rpc", "p2p"])
+def test_a_connection_accepted_in_the_turn_before_the_stop_is_closed_properly(tmp_path, monkeypatch, which, turns):
+    """asyncio accepts a connection in one turn of the loop and builds its transport in the next.
+
+    A listener that is closed between the two leaves a half-built transport that nobody closes:
+    Python 3.13 then prints "Exception ignored in ... __del__" and a traceback when the object is
+    collected, Python 3.11 and 3.12 warn of an unclosed transport.  (A real node under load did
+    that on SIGTERM.)  The node stops accepting first and closes its listeners one turn later.
+    """
+    import gc
+    import socket
+    import warnings
+
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda info: unraisable.append((info.exc_type, str(info.exc_value))))
+
+    async def scenario():
+        cluster = Cluster(tmp_path / "data", chain=quiet_chain())
+        node = await cluster.start(0)
+        port = node.rpc_port if which == "rpc" else node.p2p_port
+        client = socket.create_connection((LOOPBACK, port))  # blocking: complete, and waiting to be accepted
+        try:
+            # Two turns: in the first the loop sees the connection, in the second our step is queued
+            # ahead of the task that will build the transport, so the stop runs exactly in between.
+            # One turn: the loop sees the connection in the very turn in which the stop begins.
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            await (node.rpc.stop() if which == "rpc" else node.p2p.stop())
+            await cluster.stop_all()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            client.settimeout(5)
+            try:
+                assert client.recv(100) == b""  # the node's end is closed (or reset), not left open
+            except ConnectionError:
+                pass
+        finally:
+            client.close()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_loop(scenario())
+        gc.collect()
+    leaked = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning) and "transport" in str(w.message)]
+    assert unraisable == [] and leaked == []
+
+
+# ---------------------------------------------------------------------------
+# the consensus log of a height that does not decide
+# ---------------------------------------------------------------------------
+
+
+def timers_of(actions):
+    return [a.timeout for a in actions if isinstance(a, ScheduleTimeout)]
+
+
+def nil_round(toy, driver, others, round_, pending):
+    """The other three vote nil twice in ``round_``; time-outs are fired until the node has left the round."""
+    for vote_type in (PREVOTE, PRECOMMIT):
+        for vote in votes_for(toy, vote_type, None, others, round_=round_, height=1, nil=True):
+            pending += timers_of(driver.on_message(vote))
+    for _ in range(100):
+        if driver.core.round != round_ or not pending:
+            break
+        pending += timers_of(driver.on_timeout(pending.pop(0)))
+    assert driver.core.round == round_ + 1
+
+
+def test_the_log_of_a_height_that_does_not_decide_grows_by_its_rounds_and_a_node_alone_writes_nothing(bench, toy4):
+    # Left open in round 5: "the consensus log grows without bound for a height that never decides".
+    # It is not capped (a cap would turn a height that is slow to decide into one that cannot be
+    # decided).  What bounds it instead, and what this pins down:
+    #  1. no round ends without a quorum, so a validator that waits alone writes nothing more,
+    #     however long it waits and however many of its time-outs end;
+    #  2. with a quorum that does not decide, a round adds a bounded number of bytes that does not
+    #     grow with the round, and every round lasts ``delta_ms`` longer than the one before: after
+    #     a time T the log holds about sqrt(2 T / (3 delta_ms)) rounds, not T / time-out.
+    me = toy4.keys[0]
+    others = [k for k in toy4.keys if k is not me]
+
+    alone = bench.driver(toy4, key=me, name="alone")
+    pending = timers_of(alone.start())
+    sizes = []
+    for _ in range(40):
+        fired, pending = pending, []
+        for timeout in fired:
+            pending += timers_of(alone.on_timeout(timeout))
+        sizes.append(os.path.getsize(alone.wal_path))
+    assert alone.core.round == 0
+    assert len(set(sizes[2:])) == 1 and not pending  # nothing more is written, and no time-out is left to end
+
+    busy = bench.driver(toy4, key=me, name="busy")
+    pending = timers_of(busy.start())
+    sizes = [os.path.getsize(busy.wal_path)]
+    for round_ in range(24):
+        nil_round(toy4, busy, others, round_, pending)
+        sizes.append(os.path.getsize(busy.wal_path))
+    growth = [after - before for before, after in zip(sizes, sizes[1:])]
+    # four validators take turns, so rounds four apart write the same, give or take the digits of
+    # the round number; the node's own proposal (one small block here) is the largest entry
+    assert all(abs(later - earlier) <= 16 for earlier, later in zip(growth[4:12], growth[12:20])), growth
+    assert 0 < min(growth) and max(growth) < 4096, growth
+    assert busy.core.round == 24 and busy.height == 0
+
+
+# ---------------------------------------------------------------------------
+# how many counts one block may have to carry
+# ---------------------------------------------------------------------------
+
+from .test_election_decrypt import RANKED  # noqa: E402
+from .test_election_support import World  # noqa: E402
+
+
+def two_elections_closed_on_one_chain():
+    """Two elections on one chain, both closed and waiting for their last decryption parts."""
+    first = World(label="count-a", opens_in=1_000_000)
+    second = World(label="count-b", opens_in=1_000_000)
+    try:
+        first.setup()
+        second.app, second.prev = first.app, first.prev
+        second.setup()
+        first.prev = second.prev
+        first.open().vote(RANKED)  # the opening time is the same for both
+        second.prev = first.prev
+        second.vote(RANKED)
+        first.prev = second.prev
+        first.close()  # and so is the closing time
+        second.prev = first.prev
+    except AssertionError as error:  # not what the test below is about
+        raise RuntimeError("the two elections could not be set up") from error
+    if (first.status(), second.status()) != ("closed", "closed") or first.app is not second.app:
+        raise RuntimeError("the two elections are not both closed on one chain")
+    return first, second
+
+
+def last_parts(*worlds):
+    return [world.tx_decrypt(i) for world in worlds for i in (1, 2)]
+
+
+def test_two_elections_whose_decryption_completes_in_one_block_are_both_counted_in_it():
+    # What is: the count is not put off, so one block carries as many counts as elections complete
+    # in it (docs/TRANSACTIONS.md, section 11, "The bound").
+    first, second = two_elections_closed_on_one_chain()
+    first.block(last_parts(first, second))
+    assert first.status() == second.status() == "tallied"
+    assert first.meta()["finished_height"] == second.meta()["finished_height"] == first.app.height
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="BREAKING NEEDED: one block carries every count that completes in it (up to 64, about two minutes"
+    " of execution); counting one election a block changes finished_height, which the audit recomputes",
+)
+def test_a_block_carries_one_count_and_the_next_election_is_counted_in_the_next_block():
+    first, second = two_elections_closed_on_one_chain()
+    first.block(last_parts(first, second))
+    assert sorted((first.status(), second.status())) == ["closed", "tallied"]
+    first.block()
+    assert first.status() == second.status() == "tallied"
+    assert abs(first.meta()["finished_height"] - second.meta()["finished_height"]) == 1

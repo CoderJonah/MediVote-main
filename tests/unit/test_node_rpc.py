@@ -162,16 +162,16 @@ def test_unknown_routes_wrong_methods_and_malformed_requests(tmp_path):
                 b"GET /v1/status\r\n\r\n",
                 b"GET /v1/status HTTP/2\r\n\r\n",
                 b"get /v1/status HTTP/1.1\r\n\r\n",
-                b"GET /v1/status HTTP/1.1\r\nno colon here\r\n\r\n",
+                b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nno colon here\r\n\r\n",
                 b"GET /v1/status HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
-                b"GET /v1/status HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc",
+                b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc",
                 b"GET /v1/st\xc3\xa9 HTTP/1.1\r\n\r\n",
-                b"GET v1/status HTTP/1.1\r\n\r\n",
-                b"GET /v1/status#x HTTP/1.1\r\n\r\n",
-                b"GET /" + b"a" * 3000 + b" HTTP/1.1\r\n\r\n",
-                b"POST /v1/txs HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
-                b"POST /v1/txs HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\n",
-                b"GET /v1/status HTTP/1.1\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(70)) + b"\r\n",
+                b"GET v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                b"GET /v1/status#x HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                b"GET /" + b"a" * 3000 + b" HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n",
+                b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1, 1\r\n\r\n",
+                b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(70)) + b"\r\n",
             ):
                 status, _, body = await http(port, None, None, raw=raw)
                 assert status == 400 and error_code(body) == "bad_request", raw[:40]
@@ -187,22 +187,22 @@ def test_size_and_time_limits(tmp_path):
             port = node.rpc_port
             # a body over the limit is refused from its announced length, before any of it is read
             status, _, body = await http(
-                port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\nContent-Length: 2049\r\n\r\n"
+                port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2049\r\n\r\n"
             )
             assert status == 413 and error_code(body) == "body_too_large"
             status, _, body = await http(port, "POST", "/v1/txs", b"x" * 2048)
             assert status == 400  # at the limit it is read (and is not JSON)
-            status, _, body = await http(port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\n\r\n")
+            status, _, body = await http(port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert status == 411 and error_code(body) == "length_required"
             status, _, body = await http(
-                port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                port, None, None, raw=b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
             )
             assert status == 501
             status, _, body = await http(port, "GET", "/v1/status", headers=["X-Pad: " + "p" * 2000])
             assert status == 431 and error_code(body) == "headers_too_large"
 
             # time: a client that never finishes its request, or its body, gets a 408 and is disconnected
-            for raw in (b"GET /v1/status HTTP/1.1\r\nHost: x", b"POST /v1/txs HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"):
+            for raw in (b"GET /v1/status HTTP/1.1\r\nHost: x", b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nabc"):
                 started = asyncio.get_running_loop().time()
                 status, _, body = await http(port, None, None, raw=raw)
                 assert status == 408 and error_code(body) == "timeout"
@@ -469,7 +469,7 @@ def test_a_client_that_trickles_its_request_cannot_stretch_the_time_limit(tmp_pa
             loop = asyncio.get_running_loop()
             for raw in (
                 b"GET /v1/status HTTP/1.1\r\n" + b"X-Slow: 1\r\n" * 40,  # never ends its header block
-                b"POST /v1/txs HTTP/1.1\r\nContent-Length: 400\r\n\r\n" + b"x" * 399,  # never ends its body
+                b"POST /v1/txs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n" + b"x" * 399,  # never ends its body
             ):
                 reader, writer = await asyncio.open_connection("127.0.0.1", node.rpc_port)
                 started = loop.time()
@@ -627,7 +627,12 @@ def test_a_request_under_another_host_name_is_refused_so_that_dns_rebinding_gets
                 status, _, _ = await http(port, None, None, raw=f"GET /v1/status HTTP/1.1\r\nHost: {name}\r\n\r\n".encode())
                 assert status == 200, name
             status, _, _ = await http(port, None, None, raw=b"GET /v1/status HTTP/1.0\r\n\r\n")
-            assert status == 200  # no Host at all: not a browser, nothing to rebind
+            assert status == 200  # HTTP/1.0 without a Host: no browser sends that, nothing to rebind
+            for request in (b"GET /v1/status HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n"):
+                status, _, answer = await http(port, None, None, raw=request)
+                # HTTP/1.1 demands a Host (RFC 9112, 3.2); without one there is nothing to check
+                assert status == 400 and error_code(answer) == "bad_request", request
+                assert chain.chain_id.encode() not in answer and b"MediVote" not in answer
             tx = chain.bump("rebound", 1)
             body = json.dumps({"tx": tx.encode().hex()}).encode()
             before = len(node.driver.mempool)

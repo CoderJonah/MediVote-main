@@ -39,8 +39,53 @@ export function explain(error) {
   return 'Something went wrong in this page. Nothing was sent.';
 }
 
+/**
+ * Whether `error` is the node's own refusal of what was sent: it answered,
+ * with a status that blames the request (4xx) and an error code.  Anything
+ * else (no answer, an answer that cannot be read, a fault of the node) leaves
+ * open what the node did with it.  The node's word either way.
+ */
+export function refusedByNode(error) {
+  return error instanceof ApiError && Number.isInteger(error.status) && error.status >= 400 && error.status < 500 && typeof error.code === 'string';
+}
+
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX66 = /^0[23][0-9a-f]{64}$/;
+
+/**
+ * Why this page cannot work in this browser, as a sentence for the voter, or
+ * `''` when it can.  `platform` is the global object (the tests hand in others).
+ *
+ * Two things are needed and nothing stands in for either:
+ * `crypto.getRandomValues` (every key, every ballot and every proof draws
+ * from it) and `crypto.subtle` (the key file, the sealing of the ballot and
+ * the validators' signatures).  A browser gives `crypto.subtle` only to a
+ * page it calls secure: one loaded over https, or from this computer itself
+ * (localhost).  Over plain http from another machine it is simply missing,
+ * and without this check the page would fail later with words that are not
+ * the reason (a correct password would be called wrong).
+ */
+export function platformProblem(platform = globalThis) {
+  let source;
+  try {
+    source = platform?.crypto;
+  } catch (error) {
+    source = undefined;
+  }
+  const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
+  if (!isObject(source) || typeof source.getRandomValues !== 'function') {
+    return 'This page does nothing in this browser: it has no secure random number generator (crypto.getRandomValues), and without one no key and no ballot can be made safely. Use a current browser.';
+  }
+  const subtle = source.subtle;
+  if (!isObject(subtle) || ['digest', 'importKey', 'deriveKey', 'encrypt', 'decrypt', 'verify'].some((name) => typeof subtle[name] !== 'function')) {
+    const insecure = platform?.isSecureContext === false ? ' That is the case here: this page was not loaded over a secure address.' : '';
+    return (
+      'This page does nothing here: the browser does not give it its cryptography (crypto.subtle), which it needs to open or save a key file, to seal a ballot and to check the signatures of the validators. ' +
+      `Browsers give it only to pages loaded over https, or from this computer itself (localhost).${insecure} Open this page over https, in a current browser.`
+    );
+  }
+  return '';
+}
 
 /** Milliseconds since 1970 as a UTC date and time, without relying on the browser's locale. */
 export function formatTime(ms) {
@@ -79,11 +124,20 @@ export function decodeReceipt(text) {
 
 export class VotingSession {
   #fetch;
+  #platform;
   #voter = null;
   #prepared = null;
+  // What an unfinished `prepare` or `loadElection` was started for.  Both wait
+  // (for the node, for the ballot's proofs) and the voter can do other things
+  // meanwhile: remove the key, change the ranking, load another election.
+  // Each such change moves a counter, and whoever waited then drops its work
+  // instead of putting it where the change had just cleared it.
+  #ballotEpoch = 0;
+  #electionEpoch = 0;
 
   constructor(options = {}) {
     this.#fetch = options?.fetch ?? globalThis.fetch;
+    this.#platform = options?.platform ?? globalThis;
     this.genesis = null;
     this.client = null;
     this.election = null;
@@ -134,7 +188,24 @@ export class VotingSession {
     this.election = null;
     this.rings = null;
     this.ringChecks = [];
+    this.#electionEpoch += 1;
+    this.discardBallot();
+  }
+
+  /** Throw (a sentence for the voter) unless this browser has what the page needs: `platformProblem`. */
+  #requirePlatform() {
+    const problem = platformProblem(this.#platform);
+    if (problem !== '') throw new FlowError(problem);
+  }
+
+  /**
+   * Throw away the ballot the last `prepare` built, and the one a `prepare`
+   * that has not finished is still building.  The page calls this whenever
+   * what the voter reviewed is no longer what is on the screen.
+   */
+  discardBallot() {
     this.#prepared = null;
+    this.#ballotEpoch += 1;
   }
 
   // -- step 2: the election ------------------------------------------------------------------
@@ -145,7 +216,12 @@ export class VotingSession {
     const id = typeof idHex === 'string' ? idHex.trim().toLowerCase() : '';
     if (!HEX64.test(id)) throw new FlowError('An election id is 64 characters, each 0 to 9 or a to f.');
     this.#resetElection();
-    const election = await this.client.election(id);
+    const client = this.client;
+    const epoch = this.#electionEpoch;
+    const stale = () => epoch !== this.#electionEpoch || client !== this.client;
+    const changed = 'The node or the election was changed while this election was loading. Load the election again.';
+    const election = await client.election(id);
+    if (stale()) throw new FlowError(changed);
     if (election.checks.some((item) => item.ok === false)) {
       // A definition with another id, or a key that contradicts the chain: do not go on with it.
       const failed = election.checks.find((item) => item.ok === false);
@@ -154,7 +230,8 @@ export class VotingSession {
     let rings = null;
     let ringChecks = [];
     if (election.electionKey !== null && election.ringSizes.length > 0) {
-      const loaded = await this.client.rings(id, election.ringSizes);
+      const loaded = await client.rings(id, election.ringSizes);
+      if (stale()) throw new FlowError(changed);
       if (loaded.checks.some((item) => item.ok === false)) {
         throw new FlowError(`Do not use this node for this election. Check failed: ${loaded.checks[0].what} (${loaded.checks[0].detail}).`);
       }
@@ -201,13 +278,15 @@ export class VotingSession {
 
   /** Make a new key in this page.  Returns its public key (hex). */
   createKey() {
+    this.#requirePlatform();
     this.#voter = VoterKey.generate();
-    this.#prepared = null;
+    this.discardBallot();
     return { publicHex: this.#voter.publicHex };
   }
 
   /** The bytes of the key file for the key in this session, encrypted under `password`. */
   async exportKey(password, repeated, options = {}) {
+    this.#requirePlatform();
     const voter = this.#requireKey();
     if (typeof password !== 'string' || Array.from(password).length < MIN_PASSWORD_CHARS) {
       throw new FlowError(`Choose a password of at least ${MIN_PASSWORD_CHARS} characters. Whoever has the file and guesses the password can vote for you.`);
@@ -218,6 +297,7 @@ export class VotingSession {
 
   /** Load a key file.  A wrong password and a damaged file give the same message. */
   async loadKey(data, password, options = {}) {
+    this.#requirePlatform();
     let voter;
     try {
       voter = await VoterKey.decrypt(data, password, options);
@@ -226,14 +306,14 @@ export class VotingSession {
       throw error;
     }
     this.#voter = voter;
-    this.#prepared = null;
+    this.discardBallot();
     return { publicHex: voter.publicHex };
   }
 
   /** Drop the key from this session. */
   forgetKey() {
     this.#voter = null;
-    this.#prepared = null;
+    this.discardBallot();
   }
 
   #requireKey() {
@@ -249,8 +329,14 @@ export class VotingSession {
   /** Whether the key in this session is on the election's roll, and in which ring. */
   eligibility() {
     const voter = this.#requireKey();
-    this.#requireElection();
-    if (this.rings === null) return { onRoll: false, reason: 'The voter roll of this election is not sealed yet.' };
+    const election = this.#requireElection();
+    if (this.rings === null) {
+      // No rings were loaded (and proved).  Whether the roll is sealed is the node's word here.
+      const reason = election.rollSealed
+        ? 'The node says the voter roll of this election is sealed, but the groups of voters (rings) are not made yet or the election key is not ready. Until they are, this page cannot tell whether this key is on the roll.'
+        : 'The voter roll of this election is not sealed yet.';
+      return { onRoll: false, reason };
+    }
     try {
       const ringIndex = ringOf(this.rings, voter.publicKey);
       return { onRoll: true, ringIndex, ringSize: this.rings[ringIndex].length };
@@ -315,13 +401,15 @@ export class VotingSession {
    * no option changes that.
    */
   async prepare(ranking, options = {}) {
+    this.#requirePlatform();
     const voter = this.#requireKey();
     const election = this.#requireElection();
     const { config } = election;
     if (election.electionKey === null || this.rings === null) throw new FlowError('This election is not ready for voting.');
     const eligible = this.eligibility();
     if (!eligible.onRoll) throw new FlowError(eligible.reason);
-    this.#prepared = null;
+    this.discardBallot();
+    const epoch = this.#ballotEpoch;
     const unverified = [...election.checks, ...this.ringChecks].filter((item) => item.ok !== true);
     if (unverified.length > 0 && options?.acceptUnverified !== true) {
       throw new FlowError(
@@ -332,8 +420,15 @@ export class VotingSession {
     }
     const phase = this.votingPhase();
     if (!phase.open) throw new FlowError(`Your ballot was not built, and nothing was sent. ${phase.reason}`);
-    const ballot = await voter.castBallot(config, election.electionKey, this.rings, ranking);
-    const ring = this.rings[ballot.ringIndex];
+    const rings = this.rings;
+    const ballot = await voter.castBallot(config, election.electionKey, rings, ranking);
+    // Building took a while.  If the key was removed or replaced meanwhile, another
+    // election or node was loaded, or the page discarded the review, this ballot
+    // is nobody's any more: it is dropped here and can never be cast.
+    if (epoch !== this.#ballotEpoch || voter !== this.#voter || election !== this.election || rings !== this.rings) {
+      throw new FlowError('Something was changed while your ballot was being built (the key, the election or your ranking). That ballot was thrown away and nothing was sent. Review your ballot again.');
+    }
+    const ring = rings[ballot.ringIndex];
     const valid =
       config.ballotMode === MODE_PAIRWISE
         ? ballot instanceof PairwiseBallot && verifyPairwiseBallot(config, election.electionKey, ring, ballot)
@@ -362,12 +457,25 @@ export class VotingSession {
     return preview;
   }
 
+  /**
+   * The receipt the ballot built by the last `prepare` will have, or `null`
+   * when there is none.  The page takes it before it sends: an answer of the
+   * node can get lost on the way, and then this is all the voter has to find
+   * out whether the ballot arrived.
+   */
+  pendingReceipt() {
+    if (this.#prepared === null) return null;
+    const { preview } = this.#prepared;
+    return { electionId: preview.electionId, txId: preview.txId, keyImage: preview.keyImage };
+  }
+
   /** Post the ballot built by the last `prepare`.  Returns the receipt. */
   async cast() {
     if (this.#prepared === null) throw new FlowError('Review your ballot first.');
-    const { tx, preview } = this.#prepared;
+    const prepared = this.#prepared;
+    const { tx, preview } = prepared;
     const { txId } = await this.client.submitTx(tx);
-    this.#prepared = null;
+    if (this.#prepared === prepared) this.#prepared = null;
     this.receipt = { electionId: preview.electionId, txId, keyImage: preview.keyImage };
     return this.receipt;
   }

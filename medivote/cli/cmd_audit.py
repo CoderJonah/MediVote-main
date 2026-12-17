@@ -9,6 +9,9 @@ proofs of the chain's own record of the election.
 chain and the election from them alone (:func:`medivote.audit.audit_chain`,
 which calls nothing of the node or the chain code).  It prints every check
 with pass or fail and its reason, and exits 0 only when every check passed.
+The second line it prints is the hash of the genesis document the verdict
+was reached under; ``--genesis-hash`` makes it insist on a hash the caller
+has from elsewhere.
 
 Neither command takes a password or any secret: everything they read is
 public.
@@ -49,10 +52,12 @@ _VERIFY_JSON = {
     "election_id": "the election the transcript is about, 64 hex digits",
     "failure_reason": "for an election that failed: why (as the audit worked it out), else null",
     "finished_height": "the block that finished the election, or null",
+    "genesis_hash": "the hash of the genesis document the verdict was reached under (null: the document was unusable)",
     "height": "the last block of the transcript",
     "outcome": "tallied, failed, setup or closed (not finished), or null if the election is not in the blocks",
     "published": "the result the chain's state holds, as proven, or null",
     "recomputed": "the result the audit computed itself, in the same layout, or null",
+    "scope": "for an election that failed: what the verdict covers and what it does not; else null",
     "verdict": "verified (exit status 0), failed or incomplete (exit status 1)",
 }
 
@@ -113,19 +118,47 @@ def _is_failed(transcript: ChainTranscript) -> bool:
     return isinstance(meta, dict) and meta.get("status") == "failed"
 
 
-def _report_lines(report: ChainAuditReport) -> list[str]:
-    """One line per check, whatever a reason holds: a reason quotes the file and is escaped."""
+def _report_lines(report: ChainAuditReport, pinned: bool = False) -> list[str]:
+    """One line per check, whatever a reason holds: a reason quotes the file and is escaped.
+
+    The verdict is followed by the genesis document it was reached under: a
+    file and a genesis document made up together verify like any other, so
+    "verified" is never printed without saying under which genesis.
+    """
     lines = [f"verdict: {report.verdict}"]
+    if report.genesis_hash is not None:
+        how = (
+            "the hash given with --genesis-hash"
+            if pinned
+            else "NOT compared with anything: the verdict holds only for the chain with this "
+            "genesis hash, so check it against the hash the election authority published"
+        )
+        lines.append(f"genesis: {report.genesis_hash.hex()} ({how})")
     if report.outcome is not None:
         reason = f" ({safe_text(report.failure_reason)})" if report.failure_reason else ""
         lines.append(f"election: {safe_text(report.outcome)}{reason}, chain height {report.height}")
+    if report.election_id is not None:
+        lines.append(f"election id: {report.election_id.hex()}")
+    if report.scope is not None:
+        lines.append(f"scope: {safe_text(report.scope)}")
     for check in report.checks:
         mark = "pass" if check.passed else ("skip" if check.skipped else "FAIL")
         lines.append(f"{mark} {safe_text(check.name)}: {safe_text(check.detail)}")
     return lines
 
 
+def _genesis_hash_option(value: object) -> bytes | None:
+    """The hash given with ``--genesis-hash``: 64 lower-case hex digits, or ``CliError``."""
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
+        raise CliError("--genesis-hash takes the 64 lower-case hex digits of a genesis hash")
+    return bytes.fromhex(text)
+
+
 def _verify(args: argparse.Namespace) -> int:
+    expected = _genesis_hash_option(getattr(args, "genesis_hash", None))
     genesis_bytes = _read(args.genesis, _MAX_GENESIS_BYTES, "genesis")
     try:
         genesis = canonical_loads(genesis_bytes, _MAX_GENESIS_BYTES)
@@ -136,8 +169,12 @@ def _verify(args: argparse.Namespace) -> int:
         transcript = ChainTranscript.decode(data)
     except MediVoteError as exc:
         raise CliError(f"{args.transcript!r} is not an audit transcript: {exc}") from exc
-    report = audit_chain(transcript, genesis)
-    emit(args, report.to_obj(), _report_lines(report))
+    except (MemoryError, RecursionError) as exc:
+        raise CliError(
+            f"{args.transcript!r} is too large or too deeply nested to read ({type(exc).__name__})"
+        ) from exc
+    report = audit_chain(transcript, genesis, expected_genesis_hash=expected)
+    emit(args, report.to_obj(), _report_lines(report, pinned=expected is not None))
     if report.ok:
         return EXIT_OK
     failures = report.failures()
@@ -190,12 +227,21 @@ def register(subparsers: Subparsers) -> None:
         "check with pass or fail and its reason.  The exit status is 0 only if every check "
         "passed (verdict 'verified'); a failed check, or an election that is not finished "
         "(verdict 'incomplete'), is exit status 1 after the checks are printed.  An election "
-        "that failed and is recorded as failed for the right reason verifies.  Get the genesis "
-        "document from somewhere you trust: it is the only thing the audit takes on trust.",
+        "that failed and is recorded as failed for the right reason verifies, with a 'scope' "
+        "line that says what that covers (there is no result).  Get the genesis document from "
+        "somewhere you trust: it is the only thing the audit takes on trust.  The hash of the "
+        "document used is printed on the second line; a verdict says nothing about a chain with "
+        "another genesis hash.  Give --genesis-hash to have any other document refused.",
         writes="nothing.",
         refuses="a file that is not a version 2 transcript (a version 1 file holds no blocks); "
-        "a genesis file that is not canonical JSON.",
+        "a genesis file that is not canonical JSON; with --genesis-hash, a genesis document "
+        "with another hash.",
         json_keys=_VERIFY_JSON,
     )
     verify.add_argument("transcript", metavar="FILE", help="the transcript written by 'audit export'")
     verify.add_argument("--genesis", required=True, metavar="FILE", help="the chain's genesis document")
+    verify.add_argument(
+        "--genesis-hash",
+        metavar="HEX",
+        help="the genesis hash you know the chain by (64 hex digits): another document fails the audit",
+    )

@@ -22,6 +22,17 @@ aimed, and a time-out and a cancellation that fall together are told apart by co
 
 ``stop_tasks`` is the second line of defence, for a fault of this kind that nobody has found yet:
 it cancels again what did not stop, and gives up after a bounded time instead of hanging.
+
+Why a listener is not simply closed
+-----------------------------------
+
+``asyncio`` accepts a connection in one turn of the loop and builds its transport in the next.
+A ``Server.close()`` between the two makes the transport fail half-built (the server refuses a
+connection once it is closed), nobody ever closes its socket, and when the object is collected
+Python 3.13 prints "Exception ignored in ... __del__" with a traceback into the log of a node
+that stopped cleanly.  It happens whenever a client connects in the moment of the stop.
+``stop_accepting`` therefore takes the listening sockets off the loop first; one turn later every
+connection that was accepted has its transport, and ``Server.close()`` is safe.
 """
 from __future__ import annotations
 
@@ -29,7 +40,7 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Iterable, Optional, TypeVar
 
-__all__ = ["RECANCEL_S", "STOP_PATIENCE_S", "stop_tasks", "within"]
+__all__ = ["RECANCEL_S", "STOP_PATIENCE_S", "stop_accepting", "stop_tasks", "within"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -50,6 +61,21 @@ async def within(seconds: Optional[float], awaitable: Awaitable[T]) -> T:
     """
     async with asyncio.timeout(seconds):
         return await awaitable
+
+
+def stop_accepting(server: "asyncio.base_events.Server") -> None:
+    """Take no more connections on ``server``, without closing it yet.  Waits for nothing.
+
+    Call it, give the loop one turn (``await asyncio.sleep(0)``), then call ``server.close()``:
+    see the module documentation.  On a loop that cannot do this (not a selector loop) nothing
+    happens here and ``close()`` does all of it, as before.
+    """
+    loop = asyncio.get_running_loop()
+    for sock in server.sockets or ():
+        try:
+            loop.remove_reader(sock.fileno())
+        except (NotImplementedError, OSError, ValueError, RuntimeError):
+            pass
 
 
 async def stop_tasks(

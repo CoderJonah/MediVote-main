@@ -198,6 +198,17 @@ def _decode(data: bytes) -> _Share:
     )
 
 
+def share_set_id(share: bytes) -> bytes:
+    """The set id of a well-formed share: the same in every share of one split, and public.
+
+    It says nothing about the secret.  It lets a caller tell which of several
+    shares belongs to another split (an older split of the same secret, or a
+    split of another secret) before trying to combine them.  Raises
+    :class:`BackupError` for a share that is damaged or malformed.
+    """
+    return _decode(share).set_id
+
+
 def _interpolate(shares: Sequence[_Share], x: int) -> bytes:
     """The value at ``x`` of the polynomial of lowest degree through ``shares`` (distinct indices)."""
     value = bytes(len(shares[0].payload))

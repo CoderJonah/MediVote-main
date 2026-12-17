@@ -1,501 +1,475 @@
-# MediVote 2 operations guide
+# MediVote 2 operations guide: backups and recovery of a node
 
-This guide covers key handling, backups, restores, store verification,
-what to do when a validator is lost, and monitoring.  It describes what the
-code in this tree can do today.
+For the person on call.  Each procedure is a numbered list of commands.
+Read section 0 once in daylight; at night go straight to the section named
+in the table below.
+
+| What happened | Go to |
+|---|---|
+| Time for the daily backup | 2 |
+| I want to know the backups are good | 3 |
+| A validator's machine or disk is gone | 6.1 (it uses 4 and 5) |
+| `node status` says `signing: BLOCKED` | 5 |
+| A backup copy is damaged, missing, or will not restore | 6.3 |
+| The backup key file is gone or its password is forgotten | 7.2 |
+| A custodian leaves, joins, or lost their share | 7.3 |
+| A backup or restore stopped with "File too large" or "No space left" | 6.4 |
 
 ## 0. Read this first
 
-**There is no operator tooling in this tree.**  There is no command line,
-no node process and no HTTP API here; they are being built separately.
-Everything below is done by calling Python functions.  Nobody has run a
-real election, or a chain across real machines, with this code.
+**What this guide covers.**  Backing up the data directory of a node,
+checking the backups, restoring a node, and getting a restored validator to
+sign again.  It does not cover running an election (see `medivote election
+--help` and [`PROTOCOL.md`](PROTOCOL.md)) or the keys of trustees and voters:
+those are not in a node's data directory and are **not in these backups**.
 
-How this guide was checked: the key file, backup key, backup, verification,
-pruning, restore and store-check steps in sections 1.5, 2, 3 and 4 were run
-once, in that order, with the functions named, on a six-block test chain in
-temporary directories.  The outcomes quoted are what that run printed.  The
-steps in sections 1.1 to 1.4 name functions that exist and are covered by
-the unit tests; the key ceremony calls were run in a script for
-[`PROTOCOL.md`](PROTOCOL.md).  Sections 5 and 6 are procedures for people.
-**Nobody has carried them out.**  They follow from how the sign guard and
-the consensus rules work, and the tests they rest on are named.
+**How it was checked.**  Every `medivote` command below was run by a test,
+with the real command line in real processes, against nodes on one machine
+(`tests/integration/test_backup_drill.py`; section 9 says which test ran
+what).  The disasters were made on purpose: a running validator killed with
+SIGKILL and its directory deleted, stored copies damaged, writes made to
+fail half way.  Nobody has done this across several machines, with real
+drives, or during a real election.  The code has had no outside security
+audit ([`THREAT_MODEL.md`](THREAT_MODEL.md)).
 
-Every step carries one of these marks:
+**Conventions.**  Words in capitals are yours to fill in.  Every password
+is read from a file given with a `--...password-file` option (or from a
+prompt if you leave the option out); no command takes a password, the backup
+key or a share as an argument, and none prints one.  Add `--json` to any
+command to get one JSON object instead of text.  Exit status: 0 it worked,
+1 a check failed or it could not be done, 2 the command was typed wrong.
+**A backup command that fails says on its last line what state it left.**
 
-* **[library]**: a tested function does this.  There is no command for it;
-  an operator would need a script.  Such scripts do not exist in this tree
-  and have not been reviewed.
-* **[not built]**: no code does this.  The step is described so that the gap
-  is visible.  Do not improvise it for anything that matters.
-* **[manual]**: a step for people, with no code involved.
+## 1. What a backup holds, and what you must keep yourself
 
-Do not use this guide to run a real election.  The code has had no outside
-security audit.  See [`THREAT_MODEL.md`](THREAT_MODEL.md).
+### 1.1 In the backup
 
-## 1. Keys, by role
+`backup create` copies the whole data directory of the node.  For a node
+made by `medivote node init` that is exactly this (compared file by file,
+byte by byte, in the drill):
 
-All long-term secrets belong in encrypted key files
-(`medivote/crypto/keystore.py`: scrypt and AES-256-GCM, written atomically
-with mode 0600).  `keystore.encrypt_key` and `save_keyfile` do this
-**[library]**.  Only the voter key has a ready-made save and load
-(`VoterKey.save`, `VoterKey.load`).  For every other role the operator
-would call the keystore directly; no helper fixes the file names or the
-`kind` label **[not built]**.
+| Path | What it is |
+|---|---|
+| `genesis.json` | the chain's genesis document |
+| `config.json` | the node's addresses, ports and peers |
+| `blocks/` | the block store (`store.json`, `blocks-NNNNNN.seg`, `HIGHWATER`, `LOCK`) |
+| `snapshots/` | state snapshots |
+| `keys/validator.json` | **the validator's signing key, encrypted under the node's password** |
+| `guard/signguard-KEY.json` (and `.lock`) | the sign guard: the last thing the validator signed, **as old as the backup** |
+| `guard/wal-KEY-HEIGHT.log` | the consensus log of the height the node was working on |
 
-A wrong password and a damaged key file give the same error ("wrong
-password or corrupted key file").  Test each key file by loading and
-decrypting it once after writing it (`keystore.load_keyfile`,
-`keystore.decrypt_key`).
+A restore adds one file, `restore-marker.json` (section 5).
 
-Rules that no code enforces **[manual]**:
+The files are encrypted with the backup key.  Whoever stores a copy can
+still read, without any key: when it was made, its size, how many files it
+holds, the `--label` text (put nothing secret in a label), the public key
+that signed it, and whether two backups hold identical data.
 
-* A key file and its password are never stored together.
-* A password is never typed into, or stored on, a machine other than the one
-  that uses the key.
-* Each key file exists on the machine that needs it and in the backups you
-  chose for it, and nowhere else.  Know where every copy is.
-* A key that may have been copied by someone else cannot be revoked by the
-  software: validators and administrators are fixed in the genesis document,
-  the registrar and the trustees in the election definition.  The only
-  remedy is a new chain or a new election.
+Two of these need care.
 
-Python cannot wipe memory.  The arithmetic is not constant time.  Generate
-and use long-term keys on machines that an attacker cannot observe closely.
+* **The signing key is in the backup**, encrypted under the node's password.
+  Whoever has the backup key *and* the node's password can sign as your
+  validator.  Keep the two apart.  A private key that is *not* encrypted
+  (a raw key file) makes `backup create` fail and name the file; nothing is
+  stored.
+* **The sign guard in the backup is old.**  A validator that started from a
+  restored key and an old guard could sign a second, different message for a
+  height it already signed.  That is why a restored directory does not sign
+  until you have done section 5.  Do not copy a data directory by hand to
+  bring a validator back; use `backup restore`, which writes the marker.
 
-The code does not force two roles to use different keys.  Keeping them
-apart is a rule for the organisers **[manual]**.
+### 1.2 Not in the backup: keep these yourself, somewhere else
 
-### 1.1 Validators and the genesis document
+| Keep | Why | Where it must not be |
+|---|---|---|
+| The node's password | opens `keys/validator.json` | with the backups or the backup key |
+| The backup key: the key file, its password, and the custodians' shares (section 7) | without it no backup can be read | with the backups |
+| The backup key id (16 hex digits, printed by `backup key-new`) | to know a recovered key is the right one | it is public |
+| The public key that signs your backups (printed by `backup create` as `signer`) | `verify` and `restore` accept only backups signed by it | it is public |
+| A copy of the genesis file | `restore` checks the chain against the copy **you** give it, not the one in the backup | it is public |
+| The `chain height` of your last backup | `restore --min-height` (section 4) | it is public; write it down outside the backup storage |
+| The validator key file you made with `medivote keys new` and its password | the only other copy of the signing key | with the backups |
 
-1. Each validator generates an Ed25519 key:
-   `medivote.crypto.sigs.SigningKey.generate()` **[library]**, and stores the
-   32-byte seed in a key file **[library]**.
-2. Validators exchange public keys and agree on voting powers over a channel
-   they trust **[manual]**.
-3. One of them builds the genesis document
-   (`medivote.chain.genesis.Genesis`): chain id, genesis time, validators,
-   administrators and limits **[library]**.  Keys of small order are
-   refused.
-4. Everyone compares the genesis hash (`Genesis.hash()`).  The document has
-   exactly one byte encoding, so comparing the file bytes or the hash is
-   enough **[manual]**.
-5. Keep voting powers roughly equal.  Proposers rotate round robin whatever
-   their power (`medivote/chain/validators.py`).
+`backup create --exclude keys` leaves the key file out (the output lists it
+under `excluded`).  Then the backup alone cannot bring a validator back, and
+this guide has no tested procedure for putting the key into a restored
+directory.  Do not use it unless you have worked that out and tried it.
 
-The validator set is fixed in the genesis document.  No transaction changes
-it.  Changing it means a new chain with a new genesis document
-**[not built]**; see section 6.
+## 2. The daily backup
 
-### 1.2 Administrators and the registrar
+The node may be running.  Run this on the node's machine:
 
-Each generates an Ed25519 key the same way **[library]**.  Administrator
-keys go into the genesis document.  The registrar's key goes into the
-election definition.
-
-Creating an election and filling the roll on the chain are **[not built]**:
-no transaction handler exists.
-
-### 1.3 Trustees: the election key ceremony
-
-The functions are in `medivote/protocol/dkg.py` **[library]**.  The chain
-transactions that would carry the messages are **[not built]**, so today the
-ceremony can only be run by passing messages by hand or in a test.
-
-**Before the election is defined**, each trustee needs:
-
-* an Ed25519 signing key;
-* a secp256k1 transport key (a random scalar and its public point).
-
-Both public keys go into the election definition.  The election id is a
-hash of the definition, so the trustees, their order and their transport
-keys cannot change afterwards.
-
-**The ceremony**, for trustee number `i`:
-
-1. Create a session:
-   `TrusteeSession(election_id, threshold, transport_keys, i, transport_secret)`.
-2. **Save the session at once**: `session.export_secret()` into a key file.
-   It holds the polynomial.  It does not hold the transport secret; keep
-   that in its own key file.
-3. Publish `session.commitment`.
-4. When every commitment is final, publish `session.shares()`.
-5. When every shares message is final, call
-   `session.receive(commitments, shares)`.
-   * An empty list means every share was good.  `session.final_share()` is
-     now this trustee's share of the election key.  **Export and save the
-     session again**: the new blob contains the final share.
-   * Otherwise the list holds complaints to publish.
-6. Anyone can compute the election key and every trustee's verification key
-   with `ceremony_result(threshold, n, commitments, election_id=...)`.
-   Always pass the election id; without it the proofs are not re-checked.
-
-**If anything goes wrong, the ceremony is over.**  A valid complaint, either
-verdict, or a trustee who never publishes, ends it.  There is no way to
-continue without that trustee.  Define a new election (a new nonce gives a
-new id) and start again.  Never use a key from a ceremony that had a
-complaint.
-
-**Never** use `crypto.threshold.run_local_dkg` or
-`protocol.dkg.simulate_ceremony` for a real key.  They run every trustee in
-one process and exist for tests.
-
-**Custody of a trustee's share** **[manual]**:
-
-* The share is in the exported session blob.  It is not on the chain and
-  cannot be recomputed by anyone else.
-* A lost share cannot be re-issued.  If more than `n - threshold` trustees
-  lose theirs, the election can never be counted.
-* A stolen share counts toward a colluding quorum.
-* Keep at least two encrypted copies in separate places.  Node backups
-  (section 2) are for chain data; a trustee's key files are the trustee's
-  own to protect.
-* `TrusteeSession.restore` rebuilds a session from the exported blob and the
-  transport secret.
-
-**At tally time** each trustee produces decryption batches with
-`decryption.make_batch` **[library]**.  A trustee multiplies whatever it is
-handed.  It must only be handed bases from ballots the chain accepted, and
-only after the election has closed.  The chain logic that fixes those bases
-is **[not built]**, and so is any tool that checks this for the trustee.
-
-### 1.4 Voters
-
-1. `VoterKey.generate()`, then `key.save(path, password)` **[library]**.
-2. `key.registration(election_id)` gives the roll entry for the registrar
-   **[library]**.  Sending it to the registrar is **[not built]**.
-3. `key.key_image(election_id)` lets the voter find their ballot later.
-
-Whoever gets the key file and its password can vote for the voter and can
-find the voter's ballot.  A lost key cannot be recovered.
-
-### 1.5 Backup operator and key custodians
-
-1. The operator generates an Ed25519 key that signs archives **[library]**.
-2. `backup.chain.generate_backup_key()` makes the 32-byte backup key.
-3. `split_backup_key(key, threshold, n)` gives `n` text shares of the form
-   `mvshare1-xxxx-xxxx-...`, one per custodian.  The threshold is at least 2.
-4. Hand each custodian one share on paper or another offline medium
-   **[manual]**.  Each share has a checksum, so a mistyped one is reported.
-5. `recover_backup_key(shares)` rebuilds the key from at least `threshold`
-   shares.  **Try this once, at the start**, with a different set of
-   custodians than you expect to use.
-
-This splitting is plain Shamir sharing: whoever does the split sees the key.
-Fewer shares than the threshold reveal nothing.  A threshold of custodians
-can read every backup.
-
-## 2. Backups (`medivote/backup/`)
-
-All of this is **[library]**.  Scheduling is **[not built]**.
-
-### 2.1 Set up
-
-```python
-from medivote.backup import BackupManager, LocalDirectoryDestination
-
-manager = BackupManager(
-    destinations=[LocalDirectoryDestination("disk-b", "/mnt/b/medivote"),
-                  LocalDirectoryDestination("disk-c", "/mnt/c/medivote")],
-    key=backup_key,
-    signer=operator_key,
-    trusted_signers=[operator_key.public_key],
-    work_dir="/var/lib/medivote/backup-work",
-)
+```
+medivote backup create DATA_DIR \
+    --to /mnt/disk-a/medivote /mnt/disk-b/medivote \
+    --signer VALIDATOR_KEYFILE --signer-password-file SIGNER_PASSWORD_FILE \
+    --key-file BACKUP_KEYFILE --key-password-file BACKUP_KEY_PASSWORD_FILE \
+    --work-dir WORK_DIR --label "daily"
 ```
 
-The paths are examples.  This call was run with the same arguments and
-temporary directories in place of the paths.
+1. Give at least two `--to` directories on **separate drives**.  They must
+   exist: a directory is never created, so that a drive that is not mounted
+   fails instead of filling the system disk.
+2. `WORK_DIR` briefly holds an **unencrypted** copy of the data directory.
+   Put it on storage you trust as much as the node's own, with as much free
+   room as the data directory.
+3. Read the output.  It must say `verified copies: 2 (required: 2)` and
+   every destination line must end in `ok`.
+4. **Write down** `backup:` (the archive's name), `chain height:` and
+   `signer:` somewhere that is not the backup storage.
+5. Exit status 0 means: each copy was written, read back and verified, and
+   the copied chain was checked block by block.  Anything else means **no
+   usable new backup**; the last line says whether a copy was stored
+   anywhere.  Yesterday's backups are untouched either way.
 
-* Use at least two destinations on separate hardware.  A backup counts as
-  good when two copies verify (`min_copies`, default 2).
-* Only local directories are implemented.  A destination directory is never
-  created for you, so an unmounted drive fails instead of filling the system
-  disk (run: a destination whose directory was missing made the backup fail
-  with "only 0 of 1 required verified copies were written").  Remote object
-  stores are **[not built]**.
-* Destinations are not trusted.  Every copy is read back and verified after
-  it is written.
+A backup taken while a block is being written is fine: the half block is
+left out when it is restored (`recovered_bytes` in the restore output).
 
-### 2.2 Back up a node
+First time only: make the backup key (`medivote backup key-new --out
+BACKUP_KEYFILE --password-file BACKUP_KEY_PASSWORD_FILE`), write down the
+`backup key id` it prints, and split it among custodians (section 7.1)
+**before** you rely on any backup.
 
-`backup.chain.backup_node(manager, data_dir)` may be run while the node is
-running.  It:
+## 3. Checking the backups without restoring
 
-1. copies the data directory to a private staging directory;
-2. checks that the copy opens as a valid chain against the genesis document;
-3. archives, encrypts, signs and stores it;
-4. reads every copy back.
+```
+medivote backup verify --from /mnt/disk-a/medivote /mnt/disk-b/medivote \
+    --trusted-signer SIGNER_PUBLIC_KEY \
+    --key-file BACKUP_KEYFILE --key-password-file BACKUP_KEY_PASSWORD_FILE \
+    --work-dir WORK_DIR
+```
 
-Things to know:
+It reads every copy at every destination, decrypts it, and checks that it
+is whole and signed by your signer.  **Exit status 0 and `failed: 0` is the
+only good answer.**  It fails (status 1) and names the copy when:
 
-* The staging directory holds a **plaintext** copy until the archive is
-  written.  It needs as much room as the data directory.  Keep it on storage
-  you trust.
-* **Raw private keys stop the backup.**  A file that looks like an
-  unencrypted key makes `backup_node` fail and name the file (run: a 32-byte
-  file was refused as "exactly 32 bytes long, the size of a raw key").
-  Encrypted keystore files are included; they stay protected by their own
-  passwords.  Use `exclude=[...]` to leave files out.  The detection is a
-  set of rules of thumb and can miss a key in an unusual shape.
-* Check the report: `report.ok`, `report.verified_copies`, `report.failures`
-  and `report.chain.height`.  Write the height down somewhere outside the
-  backup storage.  You need it for `min_height` in a restore.
-* Run one backup, prune or restore at a time.
+| It says | It means |
+|---|---|
+| `the archive signature is not valid` | the copy was changed or is damaged (one flipped bit is enough) |
+| `the archive is truncated` | part of the file is missing |
+| `the object name does not match the signed archive stored under it` | another backup (for example an older one) was put under this name |
+| `there is no copy of this backup here (another destination holds one)` | this destination lost the file, or the wrong drive is mounted |
+| `is not an existing directory` | a destination is not there at all; nothing was checked |
+| every copy fails, mentioning the backup key | you gave the wrong backup key |
 
-### 2.3 Retention
+`medivote backup list` with the same options shows the backups, newest
+first, with each copy's verdict.
 
-`manager.prune()` keeps the newest 7 backups, the newest of each of the 7
-most recent days that have a backup, and the newest of each of the 4 most
-recent weeks (the defaults of `RetentionPolicy`).  It deletes only backups
-it could verify, and always keeps the newest verified one.
+What this check cannot tell you:
 
-### 2.4 Check the backups
+* that the *newest* backup is there.  Storage that hides the newest backup
+  at **every** destination passes the check.  Compare the newest name with
+  the one you wrote down (step 4 of section 2).
+* that the chain inside is complete and restorable on another machine.
+  Only a restore does that (it re-checks every block).  Do a full restore
+  drill (section 4, into a spare directory) before an election and after any
+  change to the setup.
 
-`manager.verify_all()` reads and fully verifies every copy at every
-destination.  Run it on a schedule, from a machine other than the node if
-you can: a destination that lies consistently to the node is only caught
-from another vantage point or by a restore.
+To repair a bad copy: copy the good file of the same name from the other
+destination over it, then run `backup verify` again.  (The copy step is an
+ordinary file copy; it was not part of the drills.)
 
-## 3. Restore drills
+## 4. Restoring a node
 
-A backup that has never been restored is a hope, not a backup.  Do a drill
-before an election and after any change to the setup.
+```
+medivote backup restore --from /mnt/disk-a/medivote /mnt/disk-b/medivote \
+    --trusted-signer SIGNER_PUBLIC_KEY \
+    --key-file BACKUP_KEYFILE --key-password-file BACKUP_KEY_PASSWORD_FILE \
+    --work-dir WORK_DIR \
+    --into NEW_DATA_DIR --genesis GENESIS_FILE --min-height HEIGHT
+```
 
-1. On a spare machine, rebuild the backup key from custodians' shares
-   (`recover_backup_key`).  This also drills the custodians.
-2. Build a `BackupManager` with the same destinations, key and trusted
-   signers.
-3. `backup.chain.restore_node(manager, dest_dir, genesis, min_height=H)`
-   with `H` the last height you wrote down.  `dest_dir` must be absent or
-   empty, in a parent directory only the operator can write to.
-4. Read the report: which archive was used, `report.chain.height`,
-   `report.chain.recovered_bytes` and `report.failures`.
-5. Open the restored store with full verification (section 4).
-6. Destroy the drill copy.
+1. `NEW_DATA_DIR` must not exist, or be empty.  Nothing is ever restored
+   over existing data and there is no option to force it.
+2. `HEIGHT` is the `chain height` you wrote down at the last backup.
+   **Always give `--min-height`.**  Without it, storage that hides the newer
+   backups can hand you an older state of the chain as if it were the
+   newest; the command warns about this and cannot detect it.
+3. The newest backup that passes every check is restored: decrypted,
+   signature checked, and the whole chain verified against `GENESIS_FILE`.
+   A copy that fails is passed over for the same backup at the next
+   destination, then for the next older backup.  The output lists every
+   copy that was passed over and why.
+4. Read the output: `restored:` (which backup), `from:` (which
+   destination), `chain height:` (**write this down, section 5 needs it**),
+   `copies passed over:`.
+5. To restore one particular backup add `--archive NAME`.
+6. Optional check of the result:
+   `medivote store verify NEW_DATA_DIR/blocks --genesis GENESIS_FILE`.
 
-What a restore checks: the archive's signature and encryption; every file
-against the manifest; every block, its link to the one before, its
-transaction root and signatures; and every commit against the genesis
-validators.  A backup that fails is skipped and the next older one is tried.
+If it fails, the last line ends with `Nothing was restored: 'NEW_DATA_DIR'
+is as it was before this command`.  That holds for every failure that was
+tried, including a write that fails half way: the directory appears
+complete, in one step, or not at all.
 
-In the run for this guide, a restore with `min_height` equal to the backed
-up height succeeded, one with `min_height` one higher was refused as a
-rollback, and a restore into a directory that was not empty was refused.
+A `--from` directory that does not exist is left out with a warning and the
+restore goes on with the others.
 
-What it does not check:
+## 5. A restored validator does not sign: letting it sign again
 
-* **It does not re-execute transactions**, so `state_root` is not checked
-  by the restore itself.  A `ChainDriver` built over the restored directory
-  does that part: it loads a state snapshot only if its root equals the
-  `state_root` of the stored block, and replays the later blocks (all of
-  them, with no usable snapshot) through the application
-  (`medivote/chain/driver.py`).  No application with election logic exists
-  yet, so today this replays an application with no handlers.
-* It cannot tell a complete chain from one that ends early.  Only
-  `min_height` bounds that.  Without it, storage that hides the newer
-  backups can hand you an old chain as the newest.
+**Read this before you do anything to a validator that says it is not
+signing.**
 
-## 4. Verifying a block store
+A validator must never sign two different messages for the same height.
+A restored validator has forgotten what it signed after the backup was
+taken.  So a directory made by `backup restore` contains
+`restore-marker.json`, and a validator started from it **follows the chain
+and signs nothing**.  This is on purpose.  It costs nothing while the other
+validators can decide blocks without it (with four equal validators: while
+the other three run).
 
-* Opening a store verifies it:
-  `BlockStore(directory, genesis, verify="full")` re-checks every block and
-  every commit signature.  `verify="fast"` checks checksums and hash links
-  but no signatures **[library]**.
-* `store.verify_all()` re-reads everything from disk and compares it with
-  what the open store holds **[library]**.
-* `backup.chain.check_restored_chain(directory, genesis)` does a full check
-  of a data directory and reports the height, the tip hash and
-  `recovered_bytes` **[library]**.
-* After every open, look at `store.recovered_bytes`.  A non-zero value means
-  an unfinished write was cut off the end.  That is normal after a crash and
-  worth a question otherwise.
-* A store that refuses to open because of its `HIGHWATER` mark has lost
-  blocks it had stored.  Do not delete the mark to make the error go away
-  unless you have decided to accept the loss.  Restore from a backup or
-  fetch the blocks from peers instead.
-* The mark lives next to the blocks.  It catches accidents, not someone who
-  can rewrite the whole directory.
+### 5.1 See it
 
-A standalone command that verifies a chain, and a universal verifier that
-also re-checks ballots and the tally, are **[not built]**.
+```
+medivote node status --url http://127.0.0.1:RPC_PORT
+```
 
-## 5. After restoring a validator: the double-signing risk
+A restored validator answers with a line like
 
-**Read this before a restored validator gets its signing key back.**
+```
+signing: BLOCKED: this validator was restored from a backup and signs nothing until the operator has said through which height it may have signed with 'medivote backup allow-signing' (medivote.backup.chain.allow_signing_after_restore) and the node was restarted
+```
 
-A validator must never sign two different messages for the same height,
-round and step.  It remembers what it signed in a sign guard file
-(`medivote/chain/consensus/signguard.py`), named
-`signguard-<public key>.json` in the `guard_dir` given to the driver.
+and a warning on standard error; with `--json` the same sentence is in
+`signing_blocked`.  A healthy validator says `signing: not blocked`.  (The
+sentence names the command, which is the one below, and the Python function
+behind it, `medivote.backup.chain.allow_signing_after_restore`.)
 
-A restored node has lost that memory.  The guard file is either missing or
-as old as the backup.  The node may have signed at heights after the backup
-was taken.  If it starts signing again from the restored state, it can sign
-a second, different message for a slot it already signed.  The consensus
-core is built to stay safe only while the validators that do such things
-hold at most `(T - 1) // 3` of the total voting power `T`.  A validator
-that signs twice uses up part of that margin, and its two signatures are
-evidence against it that anyone can check.  Nothing in the software can
-know what was signed after the backup.
+### 5.2 Let it sign again
 
-Two tests in `tests/unit/test_consensus_sim.py` show both sides in the
-simulator: `test_sign_guard_prevents_double_signing_across_a_crash_and_restart`
-and `test_without_a_sign_guard_file_the_restarted_validator_double_signs`.
+1. **Be sure the old validator process is dead and cannot come back**: its
+   disk destroyed or wiped, or the machine off the network for good.  Two
+   processes with one key is exactly the accident this section prevents,
+   and no command can check it for you.
+2. Ask the **other** validators how far the chain has got, each with
+   `medivote node status --url http://THEIR_HOST:THEIR_RPC_PORT`.  Take the
+   highest `height`.  Call it `T`.  Never use the restored node's own
+   height or the height in the restore output.
+3. Run, on the restored validator's machine:
 
-Procedure:
+   ```
+   medivote backup allow-signing NEW_DATA_DIR --network-height T --restored-height H
+   ```
 
-1. Restore the data directory (section 3).  Treat any restored sign guard
-   file as stale.
-2. Start the node **without its key** (`ChainDriver(key=None, ...)`): it
-   follows the chain and signs nothing **[library]**; running it as a
-   networked node is **[not built]**.
-3. Let it catch up to the live chain.  Then wait until the other validators
-   have decided at least one height that began after the old process
-   stopped.  Past that point the validator cannot have signed anything.
-4. Only then start it with its key and a `guard_dir` on durable storage.
+   `H` is the `chain height` that `backup restore` printed for this
+   directory (step 4 of section 4).  It is asked for so that the command
+   cannot be run on the wrong directory.
+4. Stop the node (Ctrl-C or SIGTERM) and start it again
+   (`medivote node run NEW_DATA_DIR --password-file NODE_PASSWORD_FILE`).
+   It reads the marker only when it starts.
+5. `medivote node status` now says `this validator was restored from a
+   backup and may have signed through height T+1: it follows the chain
+   without signing and signs again from height T+2`.  When the chain has
+   passed `T+1` it says `signing: not blocked`.  Done.
 
-If the chain cannot advance without this validator, step 3 never completes.
-The backup module's documentation names one alternative: set the sign guard
-to the highest height the validator could have signed before it gets its
-key back.  The guard refuses any position earlier than its record, so the
-validator then signs nothing at or below that height.  There is no tool for
-this, and no test exercises it as an operator procedure **[not built]**.
-Get the other validators' view of the current height and round first, and
-do not guess.  A height that is too low leaves the risk in place.
+Why `T+1`: a validator starts on height `h` only after block `h-1` is
+final, so before it died it cannot have signed anything above `T+1`.
 
-A missing sign guard file is read as "nothing signed yet".  The software
-does not warn about it.
+The command cannot be done by accident.  It refuses, and changes nothing:
 
-Related limits to know:
+* without `--network-height` or without `--restored-height` (neither has a
+  default);
+* when `--restored-height` is not the height this directory was restored at;
+* when `--network-height` is below that height;
+* when `--network-height` *equals* that height, which is what you get by
+  typing the restored copy's own height by mistake.  If the whole network
+  really stopped at exactly the height of your backup, add
+  `--network-stopped-at-restored-height`;
+* on a directory that was not made by `backup restore`;
+* when asked to **lower** a height that was already set.  A height that is
+  too high only delays signing; one that is too low is the danger.  If you
+  typed a number far too high, restore again into a new directory.
 
-* `min_height` protects the chain from rollback.  It does not protect the
-  signer.
-* Never run two processes with the same validator key.
-* Never copy a data directory, sign guard included, to a second machine and
-  start both.
-* The driver does not use the consensus write-ahead log
-  (`consensus/wal.py`) yet.  After a crash a validator restarts from the
-  sign guard alone and may refuse the value it was locked on.  If
-  validators with more than `(T - 1) // 3` of the power crash at the same
-  height, that height can stall.  On a one-validator chain a crash between
-  the precommit and the block store stalls the chain for good; the test
-  `test_a_lone_validator_recovers_after_dying_between_its_precommit_and_the_store`
-  in `tests/unit/test_chain_driver.py` is an expected failure that records
-  this.
+Restarting the node, however often, never unblocks it.  Do not delete
+`restore-marker.json`: that removes the protection.
 
-## 6. When a validator is lost
+What the command cannot check is whether `T` is true.  If you give a
+number lower than the height the network really reached, the validator can
+sign a height twice.  Read `T` from the other validators, not from memory.
 
-"Lost" can mean three things.  Work out which before doing anything.
+### 5.3 Other reasons a validator says it is not signing
 
-`T` is the total voting power and `Q = 2T // 3 + 1` the power a block needs
-(`medivote/chain/validators.py`).  With four validators of power 1, `Q` is
-3: the chain runs with one validator down and stops with two down.
+The node gives these sentences too.  Each says in its own words when
+signing resumes.  **They were not part of the drills**, and the code behind
+them is not the backup code.
 
-**The first question: does the chain still advance?**  It does while the
-validators that are up hold `Q` or more.  If it does, there is no hurry.
-Take the slow, safe path below.  If it does not, the chain waits; it does
-not fork by waiting.  Do not let the pressure push you past section 5.
+* `the sign guard record of this validator is missing although the node
+  has blocks ...` or `... is an old copy ...`: the guard file was lost or
+  put back from an old copy without a restore.  The sentence says from
+  which height the node signs again by itself.  Find out how the file was
+  lost before you trust the machine.
+* a sentence about the consensus log having failed: look at the disk
+  (space, errors), then restart the node.
 
-### 6.1 The machine is lost, the key file is not
+If the chain itself has stopped (no validator's `height` rises), signing is
+not the problem: fewer validators are running than a block needs.  With
+four equal validators, three must run.
 
-The data directory is gone or damaged, but you still have the key file (and
-its password) from a copy you kept.
+## 6. Recovery cases, step by step
 
-1. Make sure the old process is dead and can never come back: disk
-   destroyed or wiped, machine off the network.  Two processes with one
-   key are exactly the double-signing case **[manual]**.
-2. Restore the data directory from a backup, or let a new node fetch the
-   chain from its peers.  Fetching from peers is **[not built]**; the
-   driver's `on_block` takes blocks, but there is no network code.
-3. Follow section 5 before the key is used again.
+### 6.1 A validator's machine or disk is lost
 
-### 6.2 The key is lost
+This is the drill that was run: a validator in a four-node network, backed
+up while running, killed without warning, its data directory deleted.
 
-The key file or its password is gone and no copy exists.
+1. Check the other validators still decide blocks (`node status` on two of
+   them, twice; `height` rises).  If so there is no hurry.
+2. Make sure the lost process cannot come back (section 5.2, step 1).
+3. Get the backup key file.  If it was on the lost machine: section 7.2.
+4. Restore (section 4) into the validator's data directory.
+5. Start the node: `medivote node run DATA_DIR --password-file
+   NODE_PASSWORD_FILE`.  It catches up from its peers and does not sign.
+6. Do section 5.2.
 
-* The validator can never sign again.  **There is no way to replace a
-  validator key**: the validator set is fixed in the genesis document and
-  no transaction changes it **[not built]**.
-* The chain continues only while the remaining validators hold `Q`.  Every
-  further loss counts against the same margin, for the rest of the chain's
-  life.
-* If the remaining validators do not hold `Q`, the chain has stopped for
-  good.  The data stays readable and verifiable.  Continuing means a new
-  chain with a new genesis document.  Carrying an unfinished election over
-  to a new chain is **[not built]** and has not been designed: an election
-  id includes the chain id, so ballots and key shares do not carry over.
+The restored `config.json` has the old addresses, ports and peers.  On a
+replacement machine with another address you must edit it, and the other
+nodes' peer lists; that was not drilled.
 
-This is why each validator's key file needs more than one encrypted copy,
-in separate places, with the password kept apart **[manual]**.
+### 6.2 The newest backup is old
 
-### 6.3 The key may be in someone else's hands
+Same steps.  The node fetches the blocks it lacks from its peers.  In the
+drill the backup was about 25 blocks behind; a gap of thousands of blocks
+(an hour or more of blocks) was **not** tried.  `H` in section 5.2 is the
+old backup's height; `T` is still what the others say now.
 
-A stolen key file with a known or weak password lets the thief sign as the
-validator.
+### 6.3 A copy is damaged, missing, rolled back, or from another chain
 
-* The software cannot revoke the key (same reason as 6.2).
-* Stop the validator's own process and leave it stopped.  From then on,
-  count that validator's power as faulty.  The chain stays safe while all
-  faulty power together is at most `(T - 1) // 3`, and keeps running while
-  the others hold `Q`.
-* Watch `driver.evidence` on the other validators.  Double-signing evidence
-  against that key shows the thief is using it.
-* Plan a new chain with a new validator set.  That is the only way to
-  remove the key.
+You do nothing special: `backup restore` passes over a bad copy and uses
+the next one, and tells you (section 4, step 3).  What was tried, one at a
+time, against the stored copies:
 
-### 6.4 Before any of this happens
+| Damage | What restore did |
+|---|---|
+| one bit flipped | passed over it, restored the same backup from the other destination |
+| file cut short | the same |
+| file missing at one destination, or that destination empty or gone | restored from the other destination |
+| an older backup put in place of the newest | passed over it (`object name does not match`), restored the real newest from the other destination |
+| rubbish under a name that looks newest | passed over it |
+| a backup of **another chain** (same backup key, same signer) | passed over it: it does not verify against your genesis file |
+| the newest backup bad or hidden at **every** destination | with `--min-height`: refused, `rollback refused`, nothing restored.  Without it: the older backup is restored, with a warning |
+| wrong backup key, or a signer you did not name | every copy fails; nothing restored |
 
-* Choose the number of validators and their powers so that losing one, for
-  good, leaves `Q` with room to spare.  With equal powers, four validators
-  tolerate one loss, seven tolerate two.
-* Do a restore drill (section 3) for each validator.
-* Keep the list of who holds which key file copies up to date **[manual]**.
+If restore is refused with `rollback refused`: every copy of the backups at
+or above your `--min-height` is bad or gone.  Your choices are an older
+backup (run again with the lower height you accept; the node then fetches
+the missing blocks from its peers) or a new node that fetches the whole
+chain from its peers.  For a validator both end in section 5.
 
-## 7. What an operator must monitor
+### 6.4 A write failed half way (disk full)
 
-There is no metrics endpoint or log format yet **[not built]**.  These are
-the values a node process would have to expose; today they are attributes of
-library objects.
+Messages contain `File too large` or `No space left on device`.
 
-| Watch | Where | Why |
-|---|---|---|
-| Chain height keeps rising | `driver.height` | A stall means the validators that are up and agree hold less than `Q` (section 6). |
-| The driver has not halted | `driver.halted` | It halts when a decided block cannot be stored or applied.  Every later call fails.  A new driver must be built over the same directories; a decided block that was not stored is in `driver.unstored`. |
-| Snapshot errors | `driver.snapshot_error` | The block is safe, but the next restart replays more blocks. |
-| Rounds above zero | the consensus core (`driver.core`) | Repeated extra rounds mean a slow or faulty proposer, or bad clocks. |
-| Evidence of double signing | `driver.evidence` | A validator signed two conflicting messages.  Find out why before anything else.  Nothing is done with evidence automatically. |
-| Clock | system time | A block more than `max_clock_drift_ms` (default 10 s) ahead of a node's clock is refused by that node.  Run time synchronisation. |
-| `recovered_bytes` after a restart | `store.recovered_bytes` | Non-zero without a crash needs an explanation. |
-| Disk space | data, snapshot and staging directories | A failed write halts the driver.  A backup needs room for a full plaintext copy. |
-| Every backup report | `report.ok`, `report.failures`, `report.verified_copies` | A backup that reached one destination only is not a backup. |
-| Periodic `verify_all` of the backups | `manager.verify_all()` | Copies rot, and storage can lie. |
-| Age and height of the newest verified backup | `manager.list_backups()` | It bounds what a restore can lose. |
-| Key file permissions and location | file system | Mode 0600, on the machine that needs the key, nowhere else. |
-| Sign guard file present and on durable storage | `guard_dir` | Without it a restart is unprotected. |
-| The mempool is draining | `driver.mempool` | Transactions that wait too long may point at a censoring proposer. |
+* During `backup create`: the last line says `No new backup was stored:
+  every destination holds exactly what it held before`.  Free space in
+  `WORK_DIR` and at the destinations, run it again.
+* During `backup restore`: the last line says `could not write while
+  restoring NAME from dest1, dest2 ...` and `Nothing was restored`.  An
+  older, smaller backup is **not** restored in its place.  Free space in
+  `WORK_DIR` and next to `NEW_DATA_DIR`, run the same command again.
+  (`dest1` is the first `--from` directory, `dest2` the second.)  If the
+  message names one source only and the file of that name there is far
+  larger than your backups are, it is not one of yours: run the command
+  again without that `--from` directory.
 
-For an election, operators would also watch the key ceremony for complaints
-and silent trustees, the number of ballots against the roll, and the
-arrival of decryption batches.  All of that is **[not built]**.
+## 7. The backup key and its custodians
 
-## 8. Tooling that is not in this tree
+One 32-byte key encrypts every backup.  It exists as an encrypted key file
+and as shares held by custodians; any `T` shares rebuild it and fewer say
+nothing about it.
 
-In one place, so that nobody plans around it.  The first four are being
-built separately; this guide will need another pass when they arrive.
+### 7.1 Split the key (first time)
 
-* a `medivote` command (`pyproject.toml` declares one; its module is
-  missing here);
-* a node process, networking, an HTTP API;
-* election transactions: create, key ceremony messages, roll, ballots,
-  decryption, tally;
-* an auditor that re-checks an election from the public record;
-* a source for the tie-break seed;
-* a way to change the validator set or replace a validator key;
-* key file helpers for validators, administrators, the registrar and
-  trustees;
-* a tool to set a sign guard after a restore;
-* use of the consensus write-ahead log by the driver;
-* scheduling, metrics and alerting;
-* remote backup destinations;
-* a web page for voters.
+```
+medivote backup key-split --threshold 3 --shares 5 --out-dir SHARES_DIR \
+    --key-file BACKUP_KEYFILE --key-password-file BACKUP_KEY_PASSWORD_FILE
+```
+
+It writes `SHARES_DIR/backup-key-share-1-of-5.txt` ... `-5-of-5.txt`.  Give
+each file to one custodian (paper or an offline medium), then delete it
+from this machine.  Write down the `backup key id` it prints next to each
+share.  **Try a recovery once, now** (7.2), with three custodians.
+
+Whoever runs the split sees the whole key on that machine.  Three
+custodians together can read every backup.
+
+### 7.2 Rebuild the key from shares
+
+```
+medivote backup key-recover SHARE_FILE SHARE_FILE SHARE_FILE \
+    --out NEW_BACKUP_KEYFILE --password-file NEW_KEY_PASSWORD_FILE
+```
+
+1. Compare the `backup key id` it prints with the one you wrote down.
+2. Use `NEW_BACKUP_KEYFILE` as `--key-file` from now on.
+
+The rebuilt key is written only into the encrypted key file.  When it
+fails, nothing is written and the message names a share by its position on
+the command line, never by its content:
+
+| It says | Do this |
+|---|---|
+| `too few shares: need 3, got 2` | bring one more custodian |
+| `share 2 of 3: share checksum mismatch` | share 2 was mistyped or damaged; read it again |
+| `share 2 of 3 is from a different split` | share 2 is from an older split or another key; bring the right one |
+| `share 2 of 4 is wrong` | share 2 has a wrong value; leave it out |
+| `at least one of them is wrong` (exactly the threshold given) | it cannot say which; bring one more share and run it again |
+
+### 7.3 Add or replace a custodian
+
+Shares cannot be changed one at a time.  Make a new split:
+
+1. Have the key file (or rebuild it, 7.2).
+2. Run `backup key-split` again (7.1) with the new numbers, into a new
+   directory.  Hand out the new shares.
+3. **Collect and destroy every old share.**  Old shares still rebuild the
+   key among themselves; they do not mix with new ones (recovery says which
+   share is from the other split).
+
+If a share may be in the wrong hands, a new split is not enough: the old
+shares still work.  Make a **new key** (`backup key-new`), split it, and use
+it for backups from now on.  The old backups stay readable with the old
+key; there is no command that re-encrypts them.  Keep the old key until the
+old backups are no longer needed, then destroy both.
+
+## 8. What this system does not do for you
+
+You must arrange each of these yourself.
+
+* **No off-site copies.**  A destination is a local directory.  Getting a
+  copy to another building (a mounted remote drive, carrying a disk) is
+  yours to set up.
+* **No schedule.**  Nothing runs `backup create` or `backup verify` for
+  you.  Use your system's scheduler, and remember the commands need the
+  password files.
+* **No alert.**  A failed backup or check is a non-zero exit status and a
+  line on standard error, nothing more.  Wire both commands into whatever
+  wakes you up.
+* **No clean-up.**  No command deletes old backups; the destinations grow.
+* **No re-encryption** of old backups under a new key (7.3).
+* **Nothing outside the data directory is backed up**: not your key files,
+  passwords, share files or genesis file (1.2), and no trustee's or voter's
+  key.
+* **A lost validator key cannot be replaced.**  The validators are fixed in
+  the genesis document and no command changes them.  The backup holds the
+  key file; if the node's password is lost too, that validator is gone for
+  the life of the chain.
+* **Nothing can tell that two machines run one validator key.**
+* **A restore cannot know what the validator signed after the backup.**
+  That is why section 5 asks you.
+
+## 9. Which test ran what
+
+All in `tests/integration/test_backup_drill.py`, run with
+`python3 -m pytest tests/integration/test_backup_drill.py -m slow -p no:cacheprovider`.
+
+| Section | Test |
+|---|---|
+| 2, 4, 5, 6.1, 6.2 | `test_a_validator_is_backed_up_while_running_killed_deleted_restored_and_signs_again_only_when_told` |
+| 2 (a backup taken mid-block) | `test_a_backup_made_in_the_middle_of_a_block_restores_to_the_block_before_and_a_node_starts_from_it` |
+| 3, 6.3 | `test_a_damaged_copy_is_refused_with_a_reason_and_the_other_destination_is_used`, `test_a_missing_copy_a_missing_destination_and_a_lying_destination_do_not_block_or_poison_a_restore`, `test_a_copy_from_another_chain_a_wrong_backup_key_and_an_unknown_signer_are_refused` |
+| 1 | `test_what_a_backup_holds_exactly_and_what_it_does_not` |
+| 6.4 | `test_a_write_error_half_way_leaves_the_old_state_or_the_new_one_and_says_which` |
+| 7 | `test_the_backup_key_comes_back_from_exactly_the_threshold_of_custodians_and_is_never_on_disk_unencrypted` |
+
+`tests/unit/test_review_backup.py` checks the same commands in one process,
+including every refusal of `backup allow-signing`.

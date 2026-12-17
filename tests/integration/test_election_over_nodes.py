@@ -21,10 +21,11 @@ from medivote.client.http import TxRefused
 from medivote.election import queries, schema, txs
 from medivote.election.actors import Voter, verified_result
 from medivote.errors import ValidationError
+from medivote.protocol.dkg import TrusteeSession
 from medivote.protocol.roll import assign_rings
 from medivote.protocol.voter import VoterKey, cast_ballot
 
-from ..unit.test_client_http import Net, scalar
+from ..unit.test_client_http import Net, key, scalar
 from ..unit.test_election_actors import RANKINGS, Cast, read_session
 
 NODES = 4
@@ -219,6 +220,76 @@ def run(net, tmp_path, *, label, mode, trustees, threshold, voters, hostile):
 
 def test_a_small_election_over_four_nodes(net, tmp_path):
     run(net, tmp_path, label="small", mode="encrypted_ranking", trustees=2, threshold=2, voters=3, hostile=False)
+
+
+def test_one_complaint_about_a_cheating_dealer_ends_the_election_on_all_four_nodes(net, tmp_path):
+    """The path a cheating dealer forces: an honest trustee complains at one node, and the election fails at every node.
+
+    Trustee 3 commits to one polynomial and deals shares of another (its
+    three messages are built by hand, as a cheat would build them).  The two
+    honest trustees are programs started for each step, each at its own node.
+    """
+    cast = Cast(net, tmp_path, label="plaint", trustees=3, threshold=2, voters=3, node_of=spread(net))
+    eid, chain_id = cast.eid, net.chain_id
+    assert cast.create().sent
+    settle(net)
+    transport = [trustee.transport_key for trustee in cast.config.trustees]
+    committed = TrusteeSession(eid, 2, transport, 3, scalar("plaint-transport-3"))  # threshold 2, trustee 3
+    dealt = TrusteeSession(eid, 2, transport, 3, scalar("plaint-transport-3"))  # another polynomial
+    assert dealt.commitment.to_obj() != committed.commitment.to_obj()
+    cheat, cheats_node = key("plaint-trustee-3"), net.client(0)
+    rounds = (
+        ("dkg_precommit", lambda: txs.dkg_precommit(chain_id, eid, committed.commit_hash, cheat)),
+        ("dkg_commit", lambda: txs.dkg_commit(chain_id, eid, committed.commitment, committed.commit_salt, cheat)),
+        ("dkg_shares", lambda: txs.dkg_shares(chain_id, eid, dealt.shares(), cheat)),
+    )
+    for action, by_hand in rounds:
+        for i in (1, 2):
+            step = cast.trustee(i).step(eid)
+            assert step.action == action and step.sent, f"trustee {i}"
+            settle(net)
+        cheats_node.submit_and_wait(by_hand())  # the chain cannot see into sealed shares: it takes them
+        settle(net)
+    before = cast.meta()
+    assert before["status"] == schema.STATUS_SETUP and not before["dkg_complete"] and before["failure"] is None
+
+    # Trustee 1 opens what was dealt to it, finds trustee 3's share false, and says so: once, at its own node.
+    step = cast.trustee(1).step(eid)
+    assert step.action == "dkg_complaint" and step.sent and step.done and "trustee 3" in step.detail
+    settle(net)
+    records = []
+    for i in sorted(net.nodes):
+        status, result, failure = verified_result(net.client(i), eid)
+        assert status == "failed" and result is None and isinstance(failure, dict), f"node {i}"
+        assert (failure["complainer"], failure["dealer"]) == (1, 3), f"node {i}"
+        where = ("--node", net.url(i), "--genesis", net.genesis_path, "--election", eid.hex())
+        shown = command("election", "status", *where, "--json")
+        assert shown["status"] == "failed" and shown["failure"] == failure, f"node {i}"
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            assert cli_main(["election", "result", *where]) == 1  # no result, and not a silent success
+        assert out.getvalue() == "" and len(err.getvalue().splitlines()) == 1 and "failed" in err.getvalue(), f"node {i}"
+        records.append(failure)
+    assert all(record == records[0] for record in records)
+    assert cast.view().get(schema.k_dkg_complaint(eid))["dealer"] == 3
+
+    # Nothing goes on after that, whoever asks and at whichever node: no second complaint, no key, no roll, no ballot.
+    for i in (1, 2):
+        step = cast.trustee(i).step(eid)
+        assert step.done and not step.sent and "failed" in step.detail, f"trustee {i}"
+        assert cast.trustee(i).run(eid)[-1].done
+    assert queries.get_election_key(cast.view(), eid) is None
+    with pytest.raises(ValidationError, match="has failed"):
+        cast.registrar().add(eid, cast.entries())
+    with pytest.raises(ValidationError, match="has failed"):
+        cast.voter(0).cast(eid, RANKINGS[0])
+    with pytest.raises(TxRefused):  # and the chain says the same to a registrar who does not ask first
+        net.client(3).submit_and_wait(txs.roll_add(chain_id, eid, cast.entries(), key("plaint-registrar")))
+    settle(net)
+    for i in sorted(net.nodes):
+        meta = queries.get_meta(net.client(i).verified_view(), eid)
+        assert meta["status"] == schema.STATUS_FAILED and meta["roll_count"] == 0 and meta["ballots"] == 0, f"node {i}"
+        assert meta["failure"] == records[0] and meta["dkg_ready"] == 0, f"node {i}"
 
 
 @pytest.mark.slow

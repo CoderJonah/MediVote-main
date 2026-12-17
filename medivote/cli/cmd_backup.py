@@ -23,6 +23,15 @@ Every archive is signed.  ``backup create`` signs with the Ed25519 key in
 named with ``--trusted-signer`` (or by ``--signer``); they do not need the
 signer's secret key, so a node can be restored after its own key is lost.
 
+A restored validator does not sign
+----------------------------------
+``backup restore`` leaves a restore marker in the directory it makes.  A
+validator started from it follows the chain and signs nothing, and ``node
+status`` says so.  ``backup allow-signing`` is the one step that lets it sign
+again; it needs the height the *other* validators have reached and the height
+the directory was restored at, has no defaults, and never lowers a height
+that was set.
+
 Storage is not trusted: every copy is read back and verified, and a restore
 re-verifies the whole chain against the genesis document before anything is
 put in place.  Give ``backup restore`` a ``--min-height`` if you know how
@@ -40,14 +49,16 @@ from typing import Any, Sequence
 
 from ..backup.chain import (
     BLOCK_STORE_DIR,
+    allow_signing_after_restore,
     generate_backup_key,
     backup_node,
     recover_backup_key,
+    restore_marker,
     restore_node,
     split_backup_key,
 )
 from ..backup.destinations import Destination, LocalDirectoryDestination
-from ..backup.manager import DEFAULT_MIN_COPIES, BackupManager, BackupRecord, CopyStatus
+from ..backup.manager import DEFAULT_MIN_COPIES, BackupFailed, BackupManager, BackupRecord, CopyStatus
 from ..codec import from_hex
 from ..crypto.sigs import SigningKey
 from ..errors import BackupError, EncodingError, MediVoteError
@@ -256,12 +267,28 @@ def _key_recover(args: argparse.Namespace) -> int:
 # -- destinations and the manager --------------------------------------------
 
 
-def _destinations(directories: Sequence[str]) -> tuple[list[Destination], dict[str, str]]:
-    """One destination per directory, named ``dest1``, ``dest2``, ... in the order given."""
+def _destinations(
+    directories: Sequence[str], missing: list[CopyStatus] | None = None
+) -> tuple[list[Destination], dict[str, str]]:
+    """One destination per directory, named ``dest1``, ``dest2``, ... in the order given.
+
+    A directory that does not exist is an error, unless the caller passes
+    ``missing``: then it is left out with a warning and noted there (a
+    restore must not be stopped by one drive that is gone), and it is an
+    error only if none exists.
+    """
     seen: dict[str, str] = {}
     destinations: list[Destination] = []
     shown: dict[str, str] = {}
     for position, directory in enumerate(directories, start=1):
+        if not os.path.isdir(directory) and missing is not None:
+            warn(
+                f"backup source {directory!r} is not an existing directory and is left out: "
+                "a newer backup that only it holds cannot be found (give --min-height)"
+            )
+            shown[f"dest{position}"] = directory
+            missing.append(CopyStatus(f"dest{position}", "", False, "not an existing directory: left out", None))
+            continue
         if not os.path.isdir(directory):
             raise CliError(
                 f"backup destination {directory!r} is not an existing directory "
@@ -276,14 +303,20 @@ def _destinations(directories: Sequence[str]) -> tuple[list[Destination], dict[s
         name = f"dest{position}"
         destinations.append(LocalDirectoryDestination(name, directory))
         shown[name] = directory
+    if not destinations:
+        raise CliError("none of the directories given exists: there is nothing to read a backup from")
     return destinations, shown
 
 
-def _manager(args: argparse.Namespace, directories: Sequence[str], *, signer_required: bool) -> tuple[
-    BackupManager, dict[str, str], bytes | None
-]:
+def _manager(
+    args: argparse.Namespace,
+    directories: Sequence[str],
+    *,
+    signer_required: bool,
+    missing: list[CopyStatus] | None = None,
+) -> tuple[BackupManager, dict[str, str], bytes | None]:
     """The backup manager for a command, the directory of each destination, and the signer's public key."""
-    destinations, shown = _destinations(directories)
+    destinations, shown = _destinations(directories, missing)
     trusted = [parse_public_key(text, "a trusted signer") for text in (args.trusted_signer or [])]
     if args.signer is None:
         if signer_required:
@@ -381,14 +414,30 @@ def _copy_line(copy: CopyStatus, shown: dict[str, str]) -> str:
 def _create(args: argparse.Namespace) -> int:
     genesis = None if args.genesis is None else load_genesis(args.genesis)
     manager, shown, public = _manager(args, args.to, signer_required=True)
-    report = backup_node(
-        manager,
-        args.data_dir,
-        label=args.label,
-        genesis=genesis,
-        exclude=tuple(args.exclude or ()),
-        store_dir=args.store_dir,
-    )
+    try:
+        report = backup_node(
+            manager,
+            args.data_dir,
+            label=args.label,
+            genesis=genesis,
+            exclude=tuple(args.exclude or ()),
+            store_dir=args.store_dir,
+        )
+    except BackupFailed as exc:
+        # Say where things stand: a copy is written under a temporary name and renamed, so a
+        # destination holds a whole verified copy of the new backup or none of it.
+        kept = [_where(copy.destination, shown) for copy in exc.report.copies if copy.ok]
+        state = (
+            f"A whole, verified copy of it is at {', '.join(kept)} and stays there"
+            if kept
+            else "No copy of it was stored"
+        )
+        raise CliError(f"{exc}.  {state}; the earlier backups were not touched") from None
+    except MediVoteError as exc:
+        raise CliError(
+            f"{exc}.  No new backup was stored: every destination holds exactly what it held before, "
+            "and the data directory was only read"
+        ) from None
     for copy in report.failures:  # enough copies verified, but not all: the operator should know
         warn(f"no verified copy at {_where(copy.destination, shown)}: {copy.error}")
     obj = {
@@ -485,9 +534,31 @@ def _list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _missing_copies(copies: Sequence[CopyStatus], shown: dict[str, str]) -> list[CopyStatus]:
+    """For every backup that verified somewhere, the destinations that hold no copy of it, as failed copies.
+
+    ``BackupManager.verify_all`` checks the copies that exist.  A
+    destination that lost a file, or all of them (the wrong drive mounted,
+    a directory emptied), has nothing there to fail, and the check would
+    pass with one copy fewer than the operator believes there is.  A
+    destination that could not be listed has failed already and is not
+    listed again.
+    """
+    held = {(copy.destination, copy.object_name) for copy in copies}
+    unlisted = {copy.destination for copy in copies if not copy.object_name}
+    good = sorted({copy.object_name for copy in copies if copy.ok and copy.object_name}, reverse=True)
+    return [
+        CopyStatus(name, backup, False, "there is no copy of this backup here (another destination holds one)", None)
+        for backup in good
+        for name in shown
+        if name not in unlisted and (name, backup) not in held
+    ]
+
+
 def _verify(args: argparse.Namespace) -> int:
     manager, shown, _ = _manager(args, args.sources, signer_required=False)
-    copies = manager.verify_all()
+    copies = list(manager.verify_all())
+    copies += _missing_copies(copies, shown)
     failed = [copy for copy in copies if not copy.ok]
     good = len(copies) - len(failed)
     lines = [_copy_line(copy, shown) for copy in copies]
@@ -508,19 +579,28 @@ def _restore(args: argparse.Namespace) -> int:
     genesis = load_genesis(args.genesis)
     if args.min_height is not None and args.min_height < 0:
         raise UsageError("--min-height must not be negative")
-    manager, shown, _ = _manager(args, args.sources, signer_required=False)
+    left_out: list[CopyStatus] = []
+    manager, shown, _ = _manager(args, args.sources, signer_required=False, missing=left_out)
     if args.min_height is None:
         warn(
             "no --min-height given: storage that withholds the newer backups can hand back an older state of the chain"
         )
-    report = restore_node(
-        manager,
-        args.into,
-        genesis,
-        archive_name=args.archive,
-        min_height=args.min_height,
-        store_dir=args.store_dir,
-    )
+    try:
+        report = restore_node(
+            manager,
+            args.into,
+            genesis,
+            archive_name=args.archive,
+            min_height=args.min_height,
+            store_dir=args.store_dir,
+        )
+    except MediVoteError as exc:
+        # Say where things stand, whatever stopped it: the staging area is next to NEW_DIR and is
+        # removed, and NEW_DIR is put in place in one step only after everything verified.
+        raise CliError(
+            f"{exc}.  Nothing was restored: {args.into!r} is as it was before this command "
+            "(absent or empty), and the backup copies were only read"
+        ) from None
     for copy in report.failures:
         warn(f"passed over {copy.destination}/{copy.object_name or '(listing)'}: {copy.error}")
     obj = {
@@ -531,7 +611,7 @@ def _restore(args: argparse.Namespace) -> int:
         "height": report.chain.height,
         "into": os.fspath(report.dest_dir),
         "label": report.info.label,
-        "passed_over": [_copy_obj(copy, shown) for copy in report.failures],
+        "passed_over": [_copy_obj(copy, shown) for copy in [*left_out, *report.failures]],
         "recovered_bytes": report.chain.recovered_bytes,
         "signer": report.info.signer.hex(),
         "tip_hash": report.chain.tip_hash.hex(),
@@ -547,9 +627,76 @@ def _restore(args: argparse.Namespace) -> int:
         "verified: every block and commit, against the genesis document",
         f"copies passed over: {len(report.failures)}",
         *(_copy_line(copy, shown) for copy in report.failures),
-        "note: before a restored validator signs again, read 'Restoring a validator' in medivote/backup/chain.py",
+        *(f"  {_where(copy.destination, shown)}: LEFT OUT: {copy.error}" for copy in left_out),
+        "note: a validator started from this directory follows the chain and signs nothing; "
+        "'medivote backup allow-signing' is the step that lets it sign again (read its --help first)",
     ]
     emit(args, obj, lines)
+    return EXIT_OK
+
+
+def _allow_signing(args: argparse.Namespace) -> int:
+    """Say through which height a restored validator may have signed (the network's height plus one)."""
+    directory: str = args.data_dir
+    network: int = args.network_height
+    claimed: int = args.restored_height
+    if network < 0 or claimed < 0:
+        raise UsageError("--network-height and --restored-height must not be negative")
+    try:
+        marker = restore_marker(directory)
+    except BackupError as exc:
+        raise CliError(f"the restore marker in {directory!r} cannot be read: {exc}; nothing was changed") from None
+    if marker is None:
+        raise CliError(
+            f"{directory!r} holds no restore marker: it was not put there by 'medivote backup restore', "
+            "so there is nothing to allow; nothing was changed"
+        )
+    if claimed != marker.restored_height:
+        raise CliError(
+            f"--restored-height {claimed} is not the height this directory was restored at "
+            "(the 'chain height' line that 'medivote backup restore' printed for it): "
+            "check that this is the right directory; nothing was changed"
+        )
+    if network < marker.restored_height:
+        raise CliError(
+            f"--network-height {network} is below the height of the restored chain ({marker.restored_height}): "
+            "the network cannot be behind its own backup.  Ask the other validators "
+            "('medivote node status --url ...'); nothing was changed"
+        )
+    if network == marker.restored_height and not args.network_stopped_at_restored_height:
+        raise CliError(
+            f"--network-height {network} is the height of the restored copy itself.  The height that is asked "
+            "for is the one the other validators have reached ('medivote node status --url ...'), never this "
+            "directory's own.  If the whole network really stopped at exactly that height, say so with "
+            "--network-stopped-at-restored-height; nothing was changed"
+        )
+    try:
+        written = allow_signing_after_restore(directory, network + 1)
+    except BackupError as exc:
+        raise CliError(f"{exc}; nothing was changed") from None
+    through = written.signed_through
+    if through is None:  # pragma: no cover - allow_signing_after_restore always sets it
+        raise CliError("internal error: the restore marker was written without a height")
+    obj = {
+        "data_dir": directory,
+        "network_height": network,
+        "restored_height": written.restored_height,
+        "signed_through": through,
+        "signs_again_from": through + 1,
+    }
+    emit(
+        args,
+        obj,
+        [
+            f"data directory: {safe_text(directory)}",
+            f"restored at height: {written.restored_height}",
+            f"network height given: {network}",
+            f"signs nothing at or below height: {through}",
+            f"signs again from height: {through + 1}",
+            "next: stop the node if it runs and start it again; it reads this when it starts.  "
+            "'medivote node status' says when it signs again",
+        ],
+    )
     return EXIT_OK
 
 
@@ -694,7 +841,8 @@ def register(subparsers: Subparsers) -> None:
         _verify,
         "fully verify every backup copy at every destination",
         "Read every backup copy in the --from directories and verify it: it must decrypt under the "
-        "backup key, be intact, and be signed by a trusted key.",
+        "backup key, be intact, and be signed by a trusted key.  A destination that holds no copy of a "
+        "backup that another destination holds counts as a failed copy.",
         writes="nothing at the destinations; " + _TEMPORARY,
         refuses="to report success when it verified nothing: exit status 1 if no backup is found at "
         "any destination, and if any single copy fails; " + _READ_REFUSES + ".",
@@ -712,7 +860,10 @@ def register(subparsers: Subparsers) -> None:
         "Restore a node's data directory from the newest backup that verifies.  Each candidate is "
         "decrypted, checked against its trusted signature, and its whole chain verified against the "
         "genesis document before anything is put in place; a backup that fails is passed over for "
-        "the next older one, and the output says which were passed over.",
+        "the next older one, and the output says which were passed over.  A --from directory that "
+        "does not exist is left out with a warning.  If this machine cannot write (a full disk), the "
+        "restore stops instead of going on to an older backup.  A validator started from NEW_DIR "
+        "follows the chain and signs nothing until 'backup allow-signing' has been run for it.",
         writes="the directory NEW_DIR (--into), put in place only once the backup verified; "
         + _TEMPORARY + "  The --from directories are only read.",
         refuses="to restore over existing data: NEW_DIR must be absent or empty, and there is no "
@@ -741,3 +892,56 @@ def register(subparsers: Subparsers) -> None:
     restore.add_argument("--min-height", type=int, default=None, metavar="N", help="refuse a backup whose chain ends below this height (rollback protection)")
     restore.add_argument("--archive", default=None, metavar="NAME", help="restore this backup instead of the newest")
     restore.add_argument("--store-dir", default=BLOCK_STORE_DIR, metavar="NAME", help="the block store inside the data directory (default: %(default)s)")
+
+    allow = add_command(
+        commands,
+        "allow-signing",
+        _allow_signing,
+        "let a validator that was restored from a backup sign again",
+        "A data directory made by 'backup restore' carries a restore marker, and a validator started "
+        "from it follows the chain and signs nothing: before it was lost it may have signed blocks "
+        "its backup does not know, and signing a second, different message for the same height is "
+        "the one thing a validator must never do.  This command records the operator's word on how "
+        "far it can have got.  Give the height the OTHER validators have reached (ask them: 'medivote "
+        "node status --url ...'), at any time after the lost validator stopped.  The validator then "
+        "signs nothing up to that height plus one and signs again from the height after.  Restart the "
+        "node afterwards.  A number that is too high only delays signing; a number that is too low "
+        "is the danger, so it can be raised later and never lowered.",
+        writes="restore-marker.json in DATA_DIR (replaced atomically).  Nothing else; no key is read.",
+        refuses="a directory without a restore marker (it was not restored: nothing to allow); a "
+        "--restored-height that is not the height this directory was restored at; a --network-height "
+        "below that height; a --network-height equal to it unless --network-stopped-at-restored-height "
+        "is given; to lower a height that was set before.  There is no default for either height and "
+        "no option that skips these checks.  When it refuses, nothing is changed.",
+        json_keys={
+            "data_dir": "the data directory, as given",
+            "network_height": "the height of the network that was given",
+            "restored_height": "the height of the chain in the backup this directory was restored from",
+            "signed_through": "the validator signs nothing at or below this height (network_height + 1)",
+            "signs_again_from": "the first height it signs at again (signed_through + 1)",
+        },
+    )
+    allow.add_argument("data_dir", metavar="DATA_DIR", help="the restored data directory")
+    allow.add_argument(
+        "--network-height",
+        required=True,
+        type=int,
+        metavar="N",
+        help="the height the other validators have reached, read from them after the lost validator "
+        "stopped (never the height of the restored directory)",
+    )
+    allow.add_argument(
+        "--restored-height",
+        required=True,
+        type=int,
+        metavar="N",
+        help="the 'chain height' that 'backup restore' printed for this directory; repeated here so "
+        "that the command cannot be run on the wrong directory or without having read that output",
+    )
+    allow.add_argument(
+        "--network-stopped-at-restored-height",
+        action="store_true",
+        help="needed when --network-height equals --restored-height: say that the whole network "
+        "stopped at exactly the height of this backup (and that N is not this directory's own height "
+        "typed by mistake)",
+    )

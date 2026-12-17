@@ -41,6 +41,23 @@ An election that was tallied without a single ballot is explained as a count
 of no ballots.  The answer is the node's word, like every view: a client
 compares its numbers with the result it has a proof for.  A tallied election
 never changes, so the last :data:`EXPLANATION_CACHE` explanations are kept.
+For the same reason a stored result that could not be explained once is not
+counted again: the next requests for it get the same 500 at the cost of one
+hash, and only the first failure is logged with its cause.
+
+How large an answer can be (measured in ``tests/unit/test_review_routes.py``):
+the roll of 20,000 keys with its rings is under 3.5 MB; an explanation was at
+most about 0.8 MB; the ceremony of 32 trustees is under 0.5 MB; the overview of
+the largest definition is under 128 kB; a full page of positions is under
+0.5 MB.  Two pages can be larger.  One ballot signed over a ring of 256 is
+about 18 kB (``encrypted_ranking``, 64 candidates) or 71 kB (``pairwise``, 10
+candidates), so a page of the default 100 is at most about 7 MB, and a page of
+``limit=512`` can reach 36 MB.  One decryption batch of 512 points is about
+36 kB, so the default page is under 4 MB and a page of 512 full batches about
+18 MB.  The voting page's client reads at most 8 MB: it can always read a
+default page, not always a page of ``limit=512``.  A client of large rings or
+of many batches asks for small pages.  ``/v1/elections`` lists every election
+ever created without paging: it grows by up to 2 kB with each one.
 
 Parameters are strict.  ``<id>`` is 64 lower-case hex digits.  A number is
 plain decimal digits without sign, space or leading zero; ``start``, ``first``
@@ -198,6 +215,9 @@ def _result(request: Request) -> Any:
 
 _TAG_EXPLANATION_CACHE = "medivote/node/explanation-cache"
 _explanations: "OrderedDict[bytes, dict[str, Any]]" = OrderedDict()
+_TAG_UNEXPLAINED = "medivote/node/explanation-failed"
+#: Stored results that could not be explained (at most :data:`EXPLANATION_CACHE`), so that asking again is cheap.
+_unexplained: "OrderedDict[bytes, None]" = OrderedDict()
 
 
 def _opened_rankings(view: Any, election_id: bytes) -> list[tuple[int, ...]]:
@@ -266,9 +286,20 @@ def _explanation(request: Request) -> Any:
     election_id = _election_id(request)
     if result_json(request.state, election_id) is None:
         raise RpcError(404, "not_found", "the chain has no such election")
+    stored = queries.get_result(request.state, election_id)
+    failed = None if stored is None else tagged_hash(_TAG_UNEXPLAINED, election_id, canonical_bytes(stored))
+    if failed is not None and failed in _unexplained:
+        # Found impossible before, and a tallied election never changes: the same answer as the
+        # first time, without counting every ballot again and without another traceback in the log.
+        _unexplained.move_to_end(failed)
+        raise RpcError(500, "internal", "internal error")
     try:
         data = explanation_obj(request.state, election_id)
     except MediVoteError as exc:  # the stored result cannot be explained: say nothing about why
+        if failed is not None:
+            _unexplained[failed] = None
+            while len(_unexplained) > EXPLANATION_CACHE:
+                _unexplained.popitem(last=False)
         raise RuntimeError("the stored result cannot be explained") from exc
     if data is None:
         raise RpcError(404, "no_result", "the election has no result (yet)")

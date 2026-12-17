@@ -94,6 +94,16 @@ never decide that height again.
   block later (so that it is still there if the store turns out to have lost
   its last block), and at start every log of this validator for a height the
   store already has is removed.
+* The log of a height that does not decide has no cap: a cap would turn a
+  height that is slow to decide into one this validator can never sign again.
+  What bounds it is the round.  No round ends without a quorum, so a
+  validator that waits alone writes nothing however long it waits.  With a
+  quorum that does not decide, a round adds its own entries (at most two
+  proposals of up to the chain's block size, when the node is shown one and
+  proposes one; under a kilobyte for a round of nil votes) and lasts
+  ``delta_ms`` longer than the one before, so after a time T the log holds
+  about ``sqrt(2 T / (3 delta_ms))`` rounds: some 340 after a day at the
+  default 500 ms.  It is read whole at start.
 * If the log cannot be written, the core stops signing for that height (it
   still follows and decides); if the log for a new height cannot be opened,
   the node follows that height without its key.  Either way ``wal_failed`` is
@@ -374,6 +384,7 @@ class ChainDriver:
         self._revalidate_per_block = revalidate_per_block
         self._check_budget = check_budget
         self._check_spent = 0  # what submit_tx has validated since the rejections were last forgotten
+        self._check_epoch = 0  # counts how often that sum was set back to nothing
         self._halted: Optional[str] = None
         self._evidence: list[DuplicateVoteEvidence] = []
         self._proposal_evidence: list[DuplicateProposalEvidence] = []
@@ -457,15 +468,23 @@ class ChainDriver:
         _LIVE[self._slot] = self
 
     def _release(self) -> None:
-        """Close the write-ahead logs and give up the claim on the guard directory."""
+        """Close the write-ahead logs and the sign guard and give up the claim on the guard directory.
+
+        The guard is closed here and not left to the garbage collector: its lock on the guard
+        file would otherwise be held for as long as anything (a traceback, a reference cycle)
+        keeps this object alive, and another process could not take the validator over.  A
+        closed guard authorizes nothing, and its record (``last_signed``) can still be read.
+        """
         for wal in self._wals.values():
             wal.close()
         self._wals.clear()
+        self._guard.close()
         if self._slot is not None and _LIVE.get(self._slot) is self:
             del _LIVE[self._slot]
 
     def close(self) -> None:
-        """Stop this driver for good and release its write-ahead log.
+        """Stop this driver for good and release its write-ahead log and its sign guard (at once:
+        the lock on the guard file is free when this returns, not when the object is collected).
 
         Every later call raises ``ChainError``.  The block store is the
         caller's and is not closed.  Closing twice is harmless.
@@ -572,7 +591,7 @@ class ChainDriver:
         if guard.blocked_by_restore:
             return (
                 "this validator was restored from a backup and signs nothing until the operator has "
-                "said through which height it may have signed "
+                "said through which height it may have signed with 'medivote backup allow-signing' "
                 "(medivote.backup.chain.allow_signing_after_restore) and the node was restarted"
             )
         floor = guard.restore_floor
@@ -1063,6 +1082,7 @@ class ChainDriver:
         try:
             self._rejects_from = None
             self._check_spent = 0
+            self._check_epoch += 1
             self.stale_dropped += len(pool.block_committed(block.txs))
             if self._revalidate_per_block:
                 time_ms = self._next_block_time()
@@ -1142,6 +1162,36 @@ class ChainDriver:
             return self._handle(self._core.start())
         return self._handle(self._core.on_timeout(timeout))
 
+    def _roll_checks(self) -> int:
+        """Forget the refusals, and what validating has cost, if a block interval of the clock has
+        passed since the first of them.  Returns the time a block built now would carry."""
+        now = self._next_block_time()
+        if self._rejects_from is None or not 0 <= now - self._rejects_from < self._genesis.params.block_interval_ms:
+            self._mempool.forget_rejects()
+            self._rejects_from = now
+            self._check_spent = 0
+            self._check_epoch += 1
+        return now
+
+    @property
+    def check_budget(self) -> Optional[int]:
+        """The most work ``submit_tx`` spends on validating between two blocks; ``None``: no bound."""
+        return self._check_budget
+
+    @property
+    def check_spent(self) -> int:
+        """What ``submit_tx`` has spent on validating since that sum was last set back (``check_window``)."""
+        return self._check_spent
+
+    def check_window(self) -> int:
+        """A number that changes whenever ``check_spent`` starts again from nothing: with every
+        block, and when the clock has moved a block interval since the first transaction that
+        was validated.  Calling this sets the sum back if that is due, exactly as the next
+        ``submit_tx`` would, so that a caller who keeps its own accounts beside the driver's
+        (the HTTP server keeps one per remote address) starts them again at the same moment."""
+        self._roll_checks()
+        return self._check_epoch
+
     def submit_tx(self, tx: Tx) -> None:
         """Validate ``tx`` against the committed state and queue it for a block.
 
@@ -1178,11 +1228,7 @@ class ChainDriver:
             raise ValidationError("transaction is already in a block")
         # A rejection is good for the state and, roughly, the time it was made at: all of them go
         # with every block (``Mempool.block_committed``) and when the clock has moved a block interval.
-        now = self._next_block_time()
-        if self._rejects_from is None or not 0 <= now - self._rejects_from < self._genesis.params.block_interval_ms:
-            pool.forget_rejects()
-            self._rejects_from = now
-            self._check_spent = 0
+        now = self._roll_checks()
         refused = pool.rejected_by_id(tx.tx_id)  # these very bytes again: not even a signature check
         if refused is not None:
             raise ValidationError(f"rejected recently: {refused}")

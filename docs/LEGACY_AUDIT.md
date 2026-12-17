@@ -556,7 +556,7 @@ says what the design specifies, not that each part is finished.
 | Textbook RSA blind signatures run by the server (3.5) | Not used; eligibility is the ring signature | 3 (layer 1) |
 | One dealer holds the election key; "threshold" decryption with the full key (3.6, 3.7) | Distributed key generation, threshold t of n, decryption shares with proofs | 3 (layers 2 and 3), 5 (steps 2 and 5) |
 | Random and constant tallies (3.3) | Counting rules as pure functions; the chain computes the result deterministically | 4, 5 (step 6), 6 |
-| Verification endpoints that return constants (3.3) | `medivote verify` replays the chain and re-checks every signature, proof and tally | 1 (goal 3), 3 (layer 6) |
+| Verification endpoints that return constants (3.3) | `medivote audit verify` replays an election from the chain's blocks and re-checks every signature, proof and tally | 1 (goal 3), 3 (layer 6) |
 | Single-process JSON list; hash includes itself; nothing validated on load (3.8) | Byzantine fault tolerant consensus; hash-chained blocks with a Merkle root and a state root; tagged hashes | 3 (layers 4 and 5), 7 |
 | Hard-coded secrets, default passwords and a default super-administrator account (3.9) | Five roles with separate keys; keys at rest encrypted with scrypt and AES-256-GCM | 2, 3 (layers 7 and 8) |
 | `pickle`, loose parsing and `random` (3.3, 3.6) | One canonical encoding, strict decoding, size limits; no `pickle`, `eval` or floats; secrets from `secrets` | 3 (layer 9), 7 |

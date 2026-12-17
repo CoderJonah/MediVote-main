@@ -9,6 +9,9 @@ handlers, so a mistake there is not repeated here.
 What is checked, in order (the names are the ``name`` of each
 :class:`AuditCheck`):
 
+``record.version``         (records without a ring seed only) refused, or audited
+                           under the old rules when ``AuditParams.accept_unseeded``
+                           is set; see the limits below
 ``definition.valid``       the definition validates; its hash is the election id
 ``definition.binding``     every ballot names that id (every proof below is
                            verified in a context derived from it)
@@ -129,6 +132,10 @@ Known limits
   That needs voters whose randomness cancels, which honest voters never
   produce.
 * A roll with fewer than two keys has no rings and fails ``roll.rings``.
+* A record of the older form (version 1: no commitment hashes, no proofs of
+  the shares, no ring seed) is refused with a failed ``record.version``.  Only
+  ``AuditParams(accept_unseeded=True)`` audits one, and then ``record.version``
+  passes with a detail that says what such an audit cannot cover.
 """
 
 from __future__ import annotations
@@ -281,6 +288,16 @@ class AuditParams:
 
     A function that raises or returns something else makes the audit report a
     failed check; it does not make it raise.
+
+    * ``accept_unseeded`` - :func:`audit_election` refuses a record of the
+      older form (wire version 1: no commitment hashes, no proofs of the
+      trustees' shares, no ring seed) unless this is ``True``.  No chain of
+      this code base produces such a record: every election has a
+      commit-then-reveal ceremony and rings made from the trustees' seed.
+      With ``True`` the record is audited under the old rules (rings without
+      a seed) and the report says so in ``record.version``; the count is
+      checked in full, the fairness of the key ceremony and of the rings is
+      not.  :func:`~medivote.audit.audit_chain` never uses this.
     """
 
     tie_base_tag: str = DEFAULT_TIE_BASE_TAG
@@ -288,6 +305,7 @@ class AuditParams:
     tie_seed_tag: str = DEFAULT_TIE_SEED_TAG
     ballots_digest: Callable[[bytes, Sequence[Ballot]], bytes] | None = None
     tie_seed: Callable[[bytes, Point], bytes] | None = None
+    accept_unseeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -1471,6 +1489,28 @@ def audit_election(
         return _report(st)
     if isinstance(transcript.result, AnnouncedResult):
         st.announced = transcript.result
+    if not _is_seeded(transcript):
+        # The older form of a record.  Its rings were assigned without the
+        # trustees' seed and its ceremony had no commit-then-reveal: auditing
+        # it under those rules and calling the outcome "verified" would say
+        # more than was checked, so that is done only for a caller who asks.
+        if params.accept_unseeded is not True:
+            st.fail(
+                "record.version",
+                "refused: this record is of the older form (version 1), without the trustees' "
+                "commitment hashes, the proofs of their shares and the ring seed.  No chain makes "
+                "such a record, and without them the audit cannot check that the key ceremony "
+                "and the rings were fair.  Audit the chain itself (audit_chain, 'medivote audit "
+                "verify'); AuditParams(accept_unseeded=True) audits the count alone",
+            )
+            return _report(st)
+        st.ok(
+            "record.version",
+            "a record of the older form (version 1), audited under the old rules as the caller "
+            "asked: the count is checked in full; NOT checked, because the record does not hold "
+            "them: that every trustee fixed its commitment before seeing another's, that each "
+            "proved its share, and that the rings came from a seed nobody could choose",
+        )
     _guarded(st, "definition", lambda: _check_definition(transcript, st))
     if st.config is None or st.election_id is None:
         for name in (
@@ -1488,6 +1528,14 @@ def audit_election(
     _guarded(st, "decryption", lambda: _check_decryption(transcript, st, params))
     _guarded(st, "result", lambda: _check_result(transcript, st, params))
     return _report(st)
+
+
+def _is_seeded(transcript: object) -> bool:
+    """Whether a record carries the commit-then-reveal and ring seed fields; never raises."""
+    try:
+        return getattr(transcript, "seeded", False) is True
+    except Exception:  # a hostile object in place of a transcript
+        return False
 
 
 def _report(st: _State) -> AuditReport:

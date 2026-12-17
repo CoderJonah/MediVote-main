@@ -20,6 +20,7 @@ from medivote.crypto.group import Point
 from medivote.errors import ValidationError
 
 from .test_audit_election import PAIRWISE, RANKED, Built, build, built, pairwise, ranked
+from .test_audit_election import audit_election  # noqa: F811  (asks for records without a ring seed)
 
 BOTH = pytest.mark.parametrize("mode", [RANKED, PAIRWISE])
 

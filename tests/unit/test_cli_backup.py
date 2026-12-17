@@ -253,7 +253,10 @@ def test_key_recover_failures_name_a_share_by_position_never_by_content(capsys, 
     assert text[:-1] not in err and damaged.read_text().strip() not in err
     # shares of another split of the same key do not mix
     _, _, _, other = split(capsys, tmp_path, keyfile, threshold=3, shares=4, directory="second")
-    recover(files[0], files[1], other[2], match="different splits")
+    # (round 6: the error now says WHICH share is the odd one; with one share of each split it cannot)
+    recover(files[0], files[1], other[2], match="share 3 of 3 is from a different split")
+    recover(other[0], files[1], files[2], match="share 1 of 3 is from a different split")
+    recover(files[0], other[1], match="different splits and no split has the most shares")
     recover(tmp_path / "missing.txt", files[1], files[2], match="could not read share file")
     empty = tmp_path / "empty.txt"
     empty.write_text("\n")

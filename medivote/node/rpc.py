@@ -74,18 +74,43 @@ What a hostile client meets
   signature.  The same budget covers what peers pass on.  An ``RpcServer``
   over a driver that was built without a budget validates everything it is
   sent.
+* *One client that uses the whole budget.*  Refusing an invalid ballot costs
+  its sender nothing, so one sender could spend the whole budget and every
+  honest voter would get the 503.  A remote address that is not this machine
+  (not loopback) may therefore use at most one part in
+  ``tx_check_address_share`` (``limits.tx_check_address_share``, 4 unless
+  set; 1 switches it off) of the budget between two blocks: its first
+  transaction is always looked at, further ones only while what the node
+  spent on that address stays within the share, and beyond it the address
+  gets the same ``503 mempool_full`` without the transaction being looked
+  at.  An IPv6 sender counts by its /64, an IPv4 sender by its address; at
+  most ``MAX_SOURCES`` senders have accounts between two blocks and the rest
+  share one.  The address is the one the connection comes from: no
+  ``Forwarded`` or ``X-Forwarded-For`` header is believed, anybody can write
+  those.  **Behind a reverse proxy on this machine every client has the
+  address 127.0.0.1, which has no share: the proxy must limit how often one
+  client may ``POST /v1/txs``.**  Behind a proxy on another machine all
+  clients together have that machine's share.  What this does not stop:
+  somebody with more addresses than ``tx_check_address_share`` (a botnet, or
+  IPv6 /64s to spare) still spends the whole budget.
 * *Reflected values.*  Nothing from a request is ever put into a response
   header.  Error messages are fixed sentences or the chain's own validation
   messages, cut to 512 printable characters, and always inside JSON.
 * *DNS rebinding.*  A web page on another site can point its own host name at
   127.0.0.1 and have the visitor's browser call this API as if it were that
-  site's.  So a request that names a ``Host`` is answered only if the name is
-  expected: by default, while the server listens on loopback, ``localhost``,
-  ``127.0.0.1`` and ``[::1]``; a list of names when one is configured
-  (``allowed_hosts``; ``("*",)`` switches the check off).  A server that
-  listens elsewhere checks only against a configured list.
+  site's.  So a request is answered only if it names a ``Host`` and the name
+  is expected: by default, while the server listens on loopback,
+  ``localhost``, ``127.0.0.1`` and ``[::1]``; a list of names when one is
+  configured (``allowed_hosts``; ``("*",)`` switches the check off).  A
+  server that listens elsewhere checks only against a configured list.
+  While the check is on, an HTTP/1.1 request without a ``Host`` is refused
+  with 400, as the protocol demands (RFC 9112, 3.2).  An HTTP/1.0 request
+  may leave it out and is answered: no browser can be made to send one, so
+  it cannot be a rebinding page, and whoever can send it by hand reaches the
+  port already.
 
-Not provided: TLS, authentication, rate limiting per client, keep-alive.
+Not provided: TLS, authentication, a rate limit per client on anything but
+the work of validating transactions (above), keep-alive.
 The server listens on 127.0.0.1 unless it is told otherwise; anything else
 belongs behind a reverse proxy that adds TLS and decides who may call.
 """
@@ -102,6 +127,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from ..chain.app import DEFAULT_TX_COST
 from ..chain.driver import ChainDriver
 from ..chain.mempool import MempoolFull
 from ..chain.state import ReadOnlyState, is_state_key
@@ -109,7 +135,7 @@ from ..chain.store import NotFound
 from ..chain.tx import Tx
 from ..codec import MAX_SAFE_INT, canonical_bytes, from_hex, to_hex
 from ..errors import EncodingError, MediVoteError, ValidationError
-from .aio import stop_tasks, within
+from .aio import stop_accepting, stop_tasks, within
 from .config import check_allowed_hosts
 from .static import MAX_STATIC_BYTES, STATIC_CSP, StaticFiles  # noqa: F401 - both names stay importable from here
 
@@ -127,6 +153,10 @@ LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 API_PREFIX = "/v1/"
 LINGER_S = 0.5  # how long a finished connection is kept to take in what the client is still sending
 LINGER_BYTES = 1024 * 1024
+DEFAULT_ADDRESS_SHARE = 4  # one remote address may use this part (1/4) of the check budget between two blocks
+MAX_SOURCES = 4096  # remote addresses with an account of their own between two blocks; the rest share one
+LOCAL_SOURCE = ""  # the source of a connection from this machine (loopback): it has no share
+OTHER_SOURCES = "*"  # the one account of every address beyond MAX_SOURCES, and of an address nobody can name
 
 API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
@@ -220,6 +250,30 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def source_key(host: object) -> str:
+    """The name under which the work caused by a client at address ``host`` is counted.
+
+    ``LOCAL_SOURCE`` for a loopback address (this machine; it is not limited).  An IPv4
+    address counts for itself (also when it arrives as an IPv4-mapped IPv6 address), an
+    IPv6 address by its /64: whoever has one IPv6 address usually has all of its /64.
+    Anything that is not an address counts as ``OTHER_SOURCES``.
+    """
+    if not isinstance(host, str):
+        return OTHER_SOURCES
+    try:
+        address = ipaddress.ip_address(host.partition("%")[0])  # an IPv6 scope ("%eth0") names no other sender
+    except ValueError:
+        return OTHER_SOURCES
+    if isinstance(address, ipaddress.IPv6Address):
+        mapped = address.ipv4_mapped
+        if mapped is None:
+            if address.is_loopback:
+                return LOCAL_SOURCE
+            return f"{ipaddress.IPv6Address((int(address) >> 64) << 64)}/64"
+        address = mapped
+    return LOCAL_SOURCE if address.is_loopback else str(address)
+
+
 def _host_names(allowed: Optional[Sequence[str]], listen_host: str) -> Optional[frozenset[str]]:
     """The ``Host`` names to accept, lower case, or ``None`` for any."""
     if allowed is None:
@@ -266,7 +320,11 @@ class RpcServer:
         cors_origin: Optional[str] = None,
         static_dir: Optional[str] = None,
         allowed_hosts: Optional[Sequence[str]] = None,
+        tx_check_address_share: int = DEFAULT_ADDRESS_SHARE,
     ) -> None:
+        share = tx_check_address_share
+        if isinstance(share, bool) or not isinstance(share, int) or share < 1:
+            raise ValidationError("tx_check_address_share must be a positive integer (1: no share per address)")
         self._driver = driver
         self._host = host
         self._port = port
@@ -281,7 +339,12 @@ class RpcServer:
         self._routes: list[tuple[str, re.Pattern[str], tuple[str, ...], Handler]] = []
         self._server: Optional[asyncio.base_events.Server] = None
         self._open = 0
+        self._stopped = False  # from stop() on, no request is answered any more
         self._connections: set[asyncio.Task[None]] = set()
+        self._address_share = share
+        self._source = LOCAL_SOURCE  # who sent the request being dispatched (dispatching never waits)
+        self._spent_by: dict[str, int] = {}  # source -> what validating its transactions cost in this window
+        self._spent_window: Optional[int] = None  # the driver's check window those sums belong to
         self._slow_paths: dict[str, None] = {}  # in the order they were found costly
         self._slow_until = 0.0  # time.monotonic() until which costly paths rest
         self.add_route("GET", "/v1/status", self._status)
@@ -358,10 +421,10 @@ class RpcServer:
         except (EncodingError, ValidationError) as exc:
             raise RpcError(400, "invalid_tx", f"the transaction does not decode: {exc}") from exc
         try:
-            self._submit(tx)
+            self._submit_for(self._source, tx)
         except MempoolFull as exc:
-            # No room, or the node has validated as much as it may before the next block
-            # (``ChainDriver(check_budget=...)``): either way the next block changes it.
+            # No room, or the node (or this address) has had validated as much as it may before
+            # the next block (``ChainDriver(check_budget=...)``): either way the next block changes it.
             wait = -(-self._driver.genesis.params.block_interval_ms // 1000)
             raise RpcError(
                 503, "mempool_full", "the node has no room for more transactions now", max(1, min(wait, 3600))
@@ -369,6 +432,51 @@ class RpcServer:
         except ValidationError as exc:
             raise RpcError(400, "invalid_tx", str(exc)) from exc
         return {"content_id": to_hex(tx.content_id), "tx_id": to_hex(tx.tx_id)}
+
+    def _submit_for(self, source: str, tx: Tx) -> None:
+        """``submit_tx`` for a client at ``source``, within that address's share of the check budget.
+
+        The driver bounds what validating may cost between two blocks, for everybody together.
+        Here one remote address is kept to a part of that, so that one sender of transactions
+        that cost much to refuse (and cost it nothing) cannot use all of it.  The account of an
+        address is what the driver really spent on its transactions (a transaction that is
+        queued already, or was refused a moment ago, costs nothing), and it starts again
+        whenever the driver's does.  Raises what ``submit_tx`` raises.
+        """
+        driver = self._driver
+        budget = driver.check_budget
+        if budget is None or self._address_share <= 1 or source == LOCAL_SOURCE or tx.tx_id in driver.mempool:
+            # (What is queued already costs the driver a lookup: it is offered to the peers again
+            # and answered as before, whoever sends it.)
+            self._submit(tx)
+            return
+        window = driver.check_window()
+        if window != self._spent_window:
+            self._spent_window = window
+            self._spent_by.clear()
+        if source not in self._spent_by and len(self._spent_by) >= MAX_SOURCES:
+            source = OTHER_SOURCES
+        spent = self._spent_by.get(source, 0)
+        if spent:
+            try:
+                cost = driver.app.tx_cost(tx)
+            except ValidationError:
+                cost = DEFAULT_TX_COST  # as the driver counts what has no handler or no cost
+            if spent + cost > max(1, budget // self._address_share):
+                # Nothing was learnt about the transaction, and nothing of the node's budget was used.
+                raise MempoolFull("this address has had as many transactions validated as it may before the next block")
+        before = driver.check_spent
+        try:
+            self._submit(tx)
+        finally:
+            now_window = driver.check_window()
+            after = driver.check_spent  # read after the window: what was spent in the window that counts now
+            if now_window != window:  # a new window began inside the call: whatever it holds is this call's
+                self._spent_window = now_window
+                self._spent_by.clear()
+                before = 0
+            if after > before:
+                self._spent_by[source] = self._spent_by.get(source, 0) + (after - before)
 
     def _get_tx(self, request: Request) -> Any:
         try:
@@ -403,8 +511,9 @@ class RpcServer:
 
     # -- dispatch ----------------------------------------------------------------------------
 
-    def _dispatch(self, method: str, target: str, body: Optional[bytes]) -> _Response:
-        """Answer one request.  Never raises."""
+    def _dispatch(self, method: str, target: str, body: Optional[bytes], source: str = LOCAL_SOURCE) -> _Response:
+        """Answer one request.  Never raises.  ``source`` says who asks (``source_key``)."""
+        self._source = source if isinstance(source, str) else OTHER_SOURCES
         try:
             path, _, query_text = target.partition("?")
             if not path.startswith("/") or "#" in target:
@@ -530,7 +639,7 @@ class RpcServer:
                 lines.append("Access-Control-Max-Age: 600")
         return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + response.body
 
-    async def _read_request(self, reader: asyncio.StreamReader) -> _Response:
+    async def _read_request(self, reader: asyncio.StreamReader, source: str = LOCAL_SOURCE) -> _Response:
         try:
             head = await reader.readuntil(b"\r\n\r\n")
         except asyncio.LimitOverrunError:
@@ -555,10 +664,15 @@ class RpcServer:
             headers[header.group(1).lower()] = header.group(2)
         if "transfer-encoding" in headers:
             return _error(501, "not_implemented", "transfer encodings are not supported")
-        if self._hosts is not None and "host" in headers:
-            named = _HOST_HEADER_RE.fullmatch(headers["host"].lower())
-            if named is None or named.group(1) not in self._hosts:
-                return _error(421, "wrong_host", "this server does not answer for that Host")
+        if self._hosts is not None:
+            if "host" in headers:
+                named = _HOST_HEADER_RE.fullmatch(headers["host"].lower())
+                if named is None or named.group(1) not in self._hosts:
+                    return _error(421, "wrong_host", "this server does not answer for that Host")
+            elif not lines[0].endswith(" HTTP/1.0"):
+                # HTTP/1.1 demands a Host, and every browser sends one.  Answering without it
+                # would leave the check above to the good will of whoever writes the request.
+                return _error(400, "bad_request", "an HTTP/1.1 request names a Host")
         if method not in _METHODS:
             return _error(405, "method_not_allowed", "only GET and POST are supported", "GET, POST")
         if method == "OPTIONS":
@@ -577,7 +691,11 @@ class RpcServer:
             body = await reader.readexactly(int(length_text))
         elif length_text not in (None, "0"):
             return _error(400, "bad_request", "a GET carries no body")
-        return self._dispatch(method, target, body)
+        if self._stopped:
+            # The server was stopped while this request was being read: the driver and the
+            # store behind the handlers may be closed by now.
+            raise ConnectionAbortedError("the server is stopping")
+        return self._dispatch(method, target, body, source)
 
     @staticmethod
     async def _discard(reader: asyncio.StreamReader) -> None:
@@ -588,7 +706,26 @@ class RpcServer:
                 return
             remaining -= len(chunk)
 
+    @staticmethod
+    def _source_of(writer: asyncio.StreamWriter) -> str:
+        """The account (``source_key``) of the address a connection comes from."""
+        try:
+            peername = writer.get_extra_info("peername")
+        except Exception:  # noqa: BLE001 - a transport that cannot say
+            return OTHER_SOURCES
+        if isinstance(peername, (tuple, list)) and peername:
+            return source_key(peername[0])
+        return OTHER_SOURCES
+
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._stopped:
+            # Accepted in the very turn of the loop in which the server was stopped: stop() could
+            # not cancel a task that had not begun.  It must not go on to read and answer.
+            try:
+                writer.transport.abort()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         task = asyncio.current_task()
         if task is not None:
             self._connections.add(task)
@@ -599,7 +736,7 @@ class RpcServer:
                 response = _error(503, "busy", "too many connections")
             else:
                 try:
-                    response = await within(self._timeout, self._read_request(reader))
+                    response = await within(self._timeout, self._read_request(reader, self._source_of(writer)))
                 except asyncio.TimeoutError:
                     response = _error(408, "timeout", "the request took too long")
                 except (asyncio.IncompleteReadError, OSError):
@@ -643,6 +780,7 @@ class RpcServer:
                 _printable(self._host, 255),
                 "" if self._hosts is not None else ", and it answers under any Host name",
             )
+        self._stopped = False
         self._server = await asyncio.start_server(
             self._serve, host=self._host, port=self._port, limit=self._max_header
         )
@@ -651,6 +789,9 @@ class RpcServer:
         server, self._server = self._server, None
         if server is None:
             return
+        self._stopped = True  # before anything else: a connection that begins from here on is dropped
+        stop_accepting(server)
+        await asyncio.sleep(0)  # a connection accepted a moment ago gets its transport before the server closes
         server.close()
         # Each connection ends at its next wait; one that does not is cancelled again, then left.
         await stop_tasks(list(self._connections), what="HTTP connection", patience=max(1.0, self._timeout))

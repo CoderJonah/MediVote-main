@@ -22,6 +22,10 @@ What is served, and what is not
   whether it points outside or inside, and a link swapped in while a request
   runs is refused too.  (The configured directory itself may be reached
   through links; it is resolved once, when the node starts.)
+* Nothing below a directory named in :data:`REFUSED_DIRECTORIES` (``tests``,
+  ``node_modules``; the name is compared without regard to case): the page's
+  own tests live in ``web/tests``, they are not part of the page, and nothing
+  the page loads comes from there.  Refused before the disk is touched.
 * At most :data:`MAX_STATIC_BYTES` per file and :data:`MAX_DEPTH` segments.
 
 Every refusal is the same 404: a client cannot tell a missing file from a
@@ -57,6 +61,9 @@ CONTENT_TYPES: dict[str, str] = {
     ".mjs": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
 }
+
+#: Directories whose files are never served, wherever below the root they are (lower case).
+REFUSED_DIRECTORIES: frozenset[str] = frozenset({"tests", "node_modules"})
 
 #: The policy sent with every file.  Scripts and styles from this origin only, no inline
 #: code, requests to this origin only, nothing else at all, and no framing.
@@ -106,6 +113,8 @@ def split_path(path: str) -> Optional[tuple[str, ...]]:
         return None
     if content_type_of(segments[-1]) is None:
         return None
+    if any(segment.lower() in REFUSED_DIRECTORIES for segment in segments[:-1]):
+        return None  # a directory of tests or of somebody else's packages: not the page
     return segments
 
 

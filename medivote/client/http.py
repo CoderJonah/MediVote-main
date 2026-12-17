@@ -6,7 +6,8 @@ node wants it.  The client is strict about what it accepts:
 * it speaks plain ``http`` to the one host and port it was given and to
   nothing else: there is no redirect handling (a 3xx answer is an error), no
   proxy, no other scheme;
-* every exchange has a time limit (connect, send and the whole answer);
+* every exchange has a time limit (connect, send and the whole answer, however
+  slowly it arrives);
 * an answer must carry a ``Content-Length`` within ``max_response_bytes``,
   must be ``application/json`` and must be *canonical* JSON (no floats, no
   repeated keys, one encoding), which is what the node always sends;
@@ -67,6 +68,8 @@ from __future__ import annotations
 
 import http.client
 import re
+import socket
+import threading
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -381,13 +384,38 @@ class NodeClient:
     # -- HTTP --------------------------------------------------------------------------
 
     def _exchange(self, method: str, target: str, body: Optional[bytes]) -> tuple[int, Optional[str], bytes]:
-        """One request on one connection: ``(status, Retry-After, body)``.  Bounded in time and size."""
+        """One request on one connection: ``(status, Retry-After, body)``.  Bounded in time and size.
+
+        The time limit is for the whole exchange, not for each read: the
+        socket's own timeout only bounds the wait for the *next* bytes, so a
+        node that lets its answer drip in (one byte of a header every few
+        seconds, or "100 Continue" for ever) would otherwise hold a client
+        for as long as it liked.  A watchdog shuts the connection down at the
+        deadline, which ends whatever read is in progress.
+        """
         deadline = self._monotonic() + self._timeout
         connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        expired = threading.Event()
+
+        def cut() -> None:
+            expired.set()
+            sock = connection.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        watchdog = threading.Timer(self._timeout, cut)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             headers = {"Accept": "application/json", "Connection": "close"}
             if body is not None:
                 headers["Content-Type"] = "application/json"
+            connection.connect()
+            if expired.is_set():  # connected only after the limit (the watchdog found no socket to shut)
+                raise TransportError("the node did not answer in time")
             connection.request(method, target, body=body, headers=headers)
             response = connection.getresponse()
             status = response.status
@@ -416,6 +444,8 @@ class NodeClient:
                     connection.sock.settimeout(left)
                 chunk = response.read(min(remaining, 65536))
                 if not chunk:
+                    if expired.is_set():
+                        raise TransportError("the node did not finish its answer in time")
                     raise ProtocolError("the node's answer is shorter than its Content-Length")
                 chunks.append(chunk)
                 remaining -= len(chunk)
@@ -425,8 +455,11 @@ class NodeClient:
         except TimeoutError as exc:
             raise TransportError("the node did not answer in time") from exc
         except (OSError, http.client.HTTPException) as exc:
+            if expired.is_set():
+                raise TransportError("the node did not finish its answer in time") from exc
             raise TransportError(f"could not talk to the node ({type(exc).__name__})") from exc
         finally:
+            watchdog.cancel()
             connection.close()
 
     def _call(self, method: str, target: str, body: Any = None) -> Any:

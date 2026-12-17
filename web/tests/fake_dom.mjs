@@ -18,6 +18,18 @@ export class FakeElement {
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
+  // A real element would parse these as markup.  The page must never use them:
+  // without these traps an assignment would quietly make a plain property here
+  // and a test would see nothing.
+  set innerHTML(value) {
+    assert.fail('the page never parses a string as HTML (innerHTML)');
+  }
+  set outerHTML(value) {
+    assert.fail('the page never parses a string as HTML (outerHTML)');
+  }
+  insertAdjacentHTML() {
+    assert.fail('the page never parses a string as HTML (insertAdjacentHTML)');
+  }
   append(...nodes) {
     for (const node of nodes) assert.ok(node instanceof FakeElement, 'only elements are appended, never strings');
     this.children.push(...nodes);
@@ -58,10 +70,20 @@ export class FakeDocument {
       this.fixed.set(id, node);
     }
     this.body = new FakeElement('body', this);
+    this.made = [];
     this.activeElement = null;
   }
   createElement(tag) {
-    return new FakeElement(tag, this);
+    const node = new FakeElement(tag, this);
+    this.made.push(node);
+    return node;
+  }
+  write() {
+    assert.fail('the page never writes markup into the document (document.write)');
+  }
+  /** Every element there is: the ones of index.html, and every one the page ever made (shown now or not). */
+  everyElement() {
+    return [...this.fixed.values(), this.body, ...this.made];
   }
   getElementById(id) {
     if (this.fixed.has(id)) return this.fixed.get(id);

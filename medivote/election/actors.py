@@ -75,7 +75,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional, Sequence
 
-from ..chain.tx import Tx
+from ..chain.tx import Tx, unsigned_tx
 from ..client.http import (
     DEFAULT_POLL_S,
     DEFAULT_WAIT_BLOCKS,
@@ -96,9 +96,10 @@ from ..protocol.decryption import make_batch
 from ..protocol.dkg import DkgShares, TrusteeSession, verify_shares_msg
 from ..protocol.election import MODE_ENCRYPTED_RANKING, ElectionConfig
 from ..protocol.pairwise import PairwiseBallot
-from ..protocol.roll import RollEntry, roll_digest, roll_key_id, verify_possession
+from ..protocol.roll import RollEntry, max_ring_members, roll_digest, roll_key_id, verify_possession
 from ..protocol.voter import VoterKey, cast_ballot
 from . import queries, schema, txs
+from .handlers import election_tx_cost
 
 __all__ = [
     "Administrator",
@@ -107,8 +108,14 @@ __all__ = [
     "Trustee",
     "VoteCheck",
     "Voter",
+    "ballot_cost",
+    "check_chain_can_run",
+    "decrypt_batch_size",
+    "decrypt_share_cost",
     "ranking_from_names",
+    "roll_add_size",
     "verified_result",
+    "BACKUP_NOTICE",
     "ROLL_ADD_CHUNK",
     "STATE_VERSION",
     "TRUSTEE_STATE_KIND",
@@ -121,6 +128,14 @@ STATE_VERSION = 1
 ROLL_ADD_CHUNK = 100
 
 _STATE_KEYS = frozenset({"election_id", "index", "session", "shares", "version"})
+
+#: What a trustee is told when its commitment hash goes onto the chain: from then on the state file
+#: cannot be made again.  (A copy made at that moment is enough for every later step: the sealed
+#: shares can be made again from the polynomial in it and the final share from the public ceremony.)
+BACKUP_NOTICE = (
+    "back up the state file now and keep its password: from here on this trustee cannot go on without it, "
+    "and a new one cannot be made"
+)
 
 ROLE_ADMIN = "administrator"
 ROLE_REGISTRAR = "registrar"
@@ -252,6 +267,199 @@ def verified_result(client: NodeClient, election_id: bytes) -> tuple[str, Option
     return status, result, failure
 
 
+class _Definition:
+    """A read-only state that holds one election's definition and nothing else.
+
+    It is what :func:`medivote.election.handlers.election_tx_cost` reads to
+    price a transaction of that election, so the price worked out here is the
+    chain's own arithmetic, not a copy of it.
+    """
+
+    __slots__ = ("_key", "_stored")
+
+    def __init__(self, config: ElectionConfig) -> None:
+        self._key = schema.k_config(config.election_id)
+        self._stored = canonical_bytes(config.to_obj())
+
+    def get(self, key: str) -> Any | None:
+        return canonical_loads(self._stored) if key == self._key else None
+
+    def has(self, key: str) -> bool:
+        return key == self._key
+
+    def iter_prefix(self, prefix: str) -> Iterator[tuple[str, Any]]:
+        return iter(())
+
+
+def _cost(config: ElectionConfig, tx_type: str, payload: dict[str, Any]) -> int:
+    """The chain's price (``handlers.election_tx_cost``) for a transaction of this election with a payload of that shape."""
+    if not isinstance(config, ElectionConfig):
+        raise ValidationError("not an election definition")
+    body = dict(payload, election_id=config.election_id.hex())
+    return election_tx_cost(_Definition(config), unsigned_tx(config.chain_id, tx_type, body))
+
+
+def roll_add_size(config: ElectionConfig, block_cost_limit: int) -> int:
+    """How many roll entries the registrar of this election puts into one ``roll_add`` on a chain with that work limit.
+
+    At most :data:`ROLL_ADD_CHUNK`, and no more than cost half of what a
+    whole block may (one entry where half a block takes none but a whole
+    block one).  ``ValidationError`` where one entry costs more than a block.
+    """
+    if not schema.is_int(block_cost_limit, 1, 10**12):
+        raise ValidationError("a block's work limit is a positive integer")
+
+    def price(entries: int) -> int:
+        return _cost(config, schema.TX_ROLL_ADD, {"entries": [0] * entries})
+
+    if price(1) > block_cost_limit:
+        raise ValidationError(_too_costly("add a voter to the roll of this election", price(1), block_cost_limit, "fewer trustees"))
+    size = 1
+    while size < ROLL_ADD_CHUNK and price(size + 1) <= block_cost_limit // 2:
+        size += 1
+    return size
+
+
+def _too_costly(what: str, cost: int, limit: int, otherwise: str) -> str:
+    return (
+        f"this chain cannot take the transactions that {what}: one costs {cost} units of work and a whole block may "
+        f"cost {limit} (max_block_cost in the genesis document, or max_txs_per_block where that is not set). The "
+        f"limit of a chain cannot be changed afterwards: run the election on a chain whose genesis document sets "
+        f"max_block_cost to at least {2 * cost}, or define it with {otherwise}"
+    )
+
+
+def decrypt_share_cost(config: ElectionConfig, points: int) -> int:
+    """What the chain counts a ``decrypt_share`` of ``points`` positions of this election towards a block's work limit.
+
+    The number is ``handlers.election_tx_cost`` for such a transaction of
+    this election, once its definition is in the committed state (which it is
+    long before anything is decrypted).  It grows with ``points``.
+    """
+    if not isinstance(config, ElectionConfig):
+        raise ValidationError("not an election definition")
+    if not schema.is_int(points, 1, schema.CHUNK):
+        raise ValidationError(f"a decryption batch holds 1 to {schema.CHUNK} positions")
+    return _cost(config, schema.TX_DECRYPT_SHARE, {"batch": {"points": [0] * points}})
+
+
+def decrypt_batch_size(config: ElectionConfig, block_cost_limit: int) -> int:
+    """How many positions a trustee of this election puts into one ``decrypt_share`` on a chain with that work limit.
+
+    The largest number (at most ``schema.CHUNK``) whose cost is no more than
+    *half* of what a whole block may cost: such a transaction always fits a
+    block together with other traffic, two trustees' batches fit one block,
+    and a proposer never has to leave it out for long.  Where not even one
+    position fits half a block but one fits a whole block, the answer is 1
+    (such a batch needs a block almost to itself).  Where one position costs
+    more than a whole block may, the chain can never take a decryption share
+    of this election: ``ValidationError``, saying what would have to change.
+
+    The answer depends only on the definition and the limit, so every trustee
+    of an election cuts its batches at the same places.
+    """
+    if not schema.is_int(block_cost_limit, 1, 10**12):
+        raise ValidationError("a block's work limit is a positive integer")
+    one = decrypt_share_cost(config, 1)
+    if one > block_cost_limit:
+        raise ValidationError(
+            f"this chain cannot take a decryption share of this election: a share for a single position costs {one} "
+            f"units of work and a whole block may cost {block_cost_limit} (max_block_cost in the genesis document, or "
+            f"max_txs_per_block where that is not set). The limit of a chain cannot be changed afterwards: run the "
+            f"election on a chain whose genesis document sets max_block_cost to at least {2 * one}, or define it "
+            f"with fewer trustees or a lower threshold"
+        )
+    budget = block_cost_limit // 2
+    if one > budget:
+        return 1
+    low, high = 1, schema.CHUNK  # cost(low) <= budget; find the largest such number
+    while low < high:
+        middle = (low + high + 1) // 2
+        if decrypt_share_cost(config, middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def ballot_cost(config: ElectionConfig) -> int:
+    """What the chain counts the most expensive ballot of this election towards a block's work limit.
+
+    That is a ballot signed in the largest ring the election can have
+    (``roll.max_ring_members``), priced by ``handlers.election_tx_cost``.
+    """
+    if not isinstance(config, ElectionConfig):
+        raise ValidationError("not an election definition")
+    members = max_ring_members(config.ring_size)
+    return _cost(config, schema.TX_BALLOT_CAST, {"ballot": {"signature": {"s": [0] * members}}})
+
+
+def check_chain_can_run(config: ElectionConfig, block_cost_limit: int) -> None:
+    """``ValidationError`` if a chain with that work limit could never take this election's transactions.
+
+    A transaction that costs more than a whole block may is refused by every
+    node, always.  What a transaction costs depends on how the election is
+    defined: the key ceremony on the number of trustees and the threshold, a
+    ballot on the ring (and in ``pairwise`` mode on the number of
+    candidates), a decryption share on the threshold.  An election that
+    fails this check could be created, perhaps set up and voted in, and then
+    never be counted; so it is refused before it is created.
+
+    Checked: every message of the key ceremony, a ``roll_add`` of one voter,
+    the most expensive ballot, a decryption share for one position.  Not
+    checked, because their cost grows with the roll, which does not exist
+    yet: ``roll_seal`` (1 unit per 100 voters) and ``ring_seed_share`` (1
+    unit per 80 voters).  On a chain with the default limit of 2,000 every
+    election that ``ElectionConfig.validate`` accepts passes.
+    """
+    n, t = len(config.trustees), config.threshold
+    ceremony = {
+        schema.TX_DKG_PRECOMMIT: {},
+        schema.TX_DKG_COMMIT: {"commitment": {"coefficients": [0] * t}},
+        schema.TX_DKG_SHARES: {"shares": {"boxes": [0] * n}},
+        schema.TX_DKG_COMPLAINT: {},
+        schema.TX_DKG_READY: {},
+    }
+    if not schema.is_int(block_cost_limit, 1, 10**12):
+        raise ValidationError("a block's work limit is a positive integer")
+    cost, tx_type = max((_cost(config, tx_type, payload), tx_type) for tx_type, payload in ceremony.items())
+    if cost > block_cost_limit:  # the dearest of them, so that the advice holds for all five
+        raise ValidationError(
+            _too_costly(f"make up the key ceremony of this election ({tx_type})", cost, block_cost_limit, "fewer trustees")
+        )
+    roll_add_size(config, block_cost_limit)
+    decrypt_batch_size(config, block_cost_limit)
+    most = ballot_cost(config)
+    if most > block_cost_limit:
+        raise ValidationError(
+            f"this chain cannot take the ballots of this election: a ballot can cost {most} units of work and a "
+            f"whole block may cost {block_cost_limit} (max_block_cost in the genesis document, or max_txs_per_block "
+            f"where that is not set). The limit of a chain cannot be changed afterwards: run the election on a chain "
+            f"whose genesis document sets max_block_cost to at least {2 * most}, or define it with fewer candidates "
+            f"(in pairwise mode) or a smaller ring_size"
+        )
+
+
+def _cut(runs: Sequence[tuple[int, int]], size: int) -> list[tuple[int, int]]:
+    """``runs`` (``(first, count)``, none across a chunk boundary) cut at every multiple of ``size`` within its chunk.
+
+    The places to cut are fixed by ``size`` alone (counted from the start of
+    each chunk), not by what is covered already: every trustee's batches
+    cover the same ranges, which is what the chain's price for them assumes.
+    """
+    if not schema.is_int(size, 1, schema.CHUNK):
+        raise ValidationError(f"a decryption batch holds 1 to {schema.CHUNK} positions")
+    pieces: list[tuple[int, int]] = []
+    for first, count in runs:
+        end = first + count
+        while first < end:
+            offset = first % schema.CHUNK
+            stop = min(end, first - offset + (offset // size + 1) * size)
+            pieces.append((first, stop - first))
+            first = stop
+    return pieces
+
+
 def _height(value: object) -> int:
     """A stored block height, or 0 for anything that is not one."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -347,7 +555,12 @@ class Administrator(_Actor):
         config.validate()
         if config.chain_id != self._chain_id:
             raise ValidationError("the election is defined for another chain")
-        return queries.get_config(self._view(), config.election_id) is not None
+        if queries.get_config(self._view(), config.election_id) is not None:
+            return True
+        # Before it is created: an election whose decryption shares cost more than a block of this
+        # chain may could be set up and voted in, and then never be counted.
+        check_chain_can_run(config, self._genesis.params.block_cost_limit)
+        return False
 
     def next_step(self, config: ElectionConfig) -> Step:
         """Whether :meth:`create` would send something."""
@@ -422,9 +635,10 @@ class Registrar(_Actor):
         return self._would(schema.TX_ROLL_SEAL, f"would seal the roll of {int(meta['roll_count'])} key(s)")
 
     def add(self, election_id: bytes, entries: Sequence[RollEntry]) -> Step:
-        """Add the entries that are not on the roll yet (``roll_add``, at most 100 keys a transaction)."""
+        """Add the entries that are not on the roll yet (``roll_add``; at most 100 keys a transaction, and no
+        more than cost half of the chain's work limit for a block: :func:`roll_add_size`)."""
         view = self._view()
-        eid, _, meta = self._own(view, election_id)
+        eid, config, meta = self._own(view, election_id)
         missing = self._missing(view, eid, entries)
         if not missing:
             return self._nothing("every one of these keys is on the roll already", done=False)
@@ -434,8 +648,9 @@ class Registrar(_Actor):
         if meta["roll_sealed"]:
             raise ValidationError("the roll is sealed: it takes no more keys")
         where: Optional[TxLocation] = None
-        for start in range(0, len(missing), ROLL_ADD_CHUNK):
-            chunk = list(missing[start : start + ROLL_ADD_CHUNK])
+        size = roll_add_size(config, self._genesis.params.block_cost_limit)  # at most 100, less on a tight chain
+        for start in range(0, len(missing), size):
+            chunk = list(missing[start : start + size])
             where = self._send(txs.roll_add(self._chain_id, eid, chunk, self._key))
         assert where is not None
         return self._did(schema.TX_ROLL_ADD, f"added {len(missing)} key(s) to the roll", where)
@@ -643,7 +858,10 @@ class Trustee(_Actor):
     def _locked(self) -> Iterator[None]:
         """Hold the state file's lock; ``ValidationError`` at once if another program holds it."""
         try:
-            fd = os.open(self._path + ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+            # O_NOFOLLOW: a symbolic link planted at the lock's name is refused, not followed (which would
+            # create or open, and lock, a file somewhere else while a second program locks another one).
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self._path + ".lock", flags, 0o600)
         except OSError as exc:
             raise StorageError(f"trustee state file: its lock cannot be opened ({exc.strerror})") from None
         try:
@@ -710,7 +928,10 @@ class Trustee(_Actor):
                     "without the file the ceremony cannot be completed, and a new one must not be made"
                 )
             if not act:
-                return self._would(schema.TX_DKG_PRECOMMIT, "would create the state file and publish the commitment hash")
+                return self._would(
+                    schema.TX_DKG_PRECOMMIT,
+                    "would create the state file and publish the commitment hash (back the state file up straight afterwards)",
+                )
             keys = [trustee.transport_key for trustee in config.trustees]
             state = _TrusteeState(TrusteeSession(eid, config.threshold, keys, index, self._transport_secret), None)
             self._save(eid, index, state, replace=False)  # on disk before anything of it is public
@@ -720,7 +941,7 @@ class Trustee(_Actor):
             if not act:
                 return self._would(schema.TX_DKG_PRECOMMIT, "would publish the commitment hash")
             where = self._send(txs.dkg_precommit(chain_id, eid, session.commit_hash, self._key))
-            return self._did(schema.TX_DKG_PRECOMMIT, "published the commitment hash", where)
+            return self._did(schema.TX_DKG_PRECOMMIT, "published the commitment hash; " + BACKUP_NOTICE, where)
         if on_chain_hash != session.commit_hash.hex():
             raise ValidationError(
                 "the commitment hash on the chain is not the one of this state file; "
@@ -853,22 +1074,41 @@ class Trustee(_Actor):
         owed = sum(count for _, count in runs)
         if not runs:
             return self._wait("this trustee's decryption shares are all published; waiting for the others")
+        # A transaction that costs more than the chain's work limit for a block is refused by every
+        # node, so the shares go out in batches that each cost no more than half a block.  The limit
+        # is the genesis document's (which this client holds and checks every block against), the
+        # price is the chain's own function.  Refuses, before anything is computed, a chain on which
+        # not even one position fits.
+        limit = self._genesis.params.block_cost_limit
+        size = decrypt_batch_size(config, limit)
+        pieces = _cut(runs, size)
         if not act:
-            return self._would(schema.TX_DECRYPT_SHARE, f"would publish decryption shares for {owed} position(s)")
+            return self._would(
+                schema.TX_DECRYPT_SHARE,
+                f"would publish decryption shares for {owed} position(s) in {len(pieces)} transaction(s)",
+            )
         share = self._share(view, eid, config, index)
         where: Optional[TxLocation] = None
+        price = _Definition(config)
         try:
-            for first, count in runs:
+            for first, count in pieces:
                 bases = schema.load_bases(view, eid, first, count)
                 batch = make_batch(eid, index, share, first, bases)
-                where = self._send(txs.decrypt_share(self._chain_id, eid, batch, self._key))
+                tx = txs.decrypt_share(self._chain_id, eid, batch, self._key)
+                if election_tx_cost(price, tx) > limit:  # cannot happen: `size` was chosen by this very price
+                    raise ValidationError("a decryption batch came out costing more than a block may; nothing was sent")
+                where = self._send(tx)
         except TxRefused:
             now = queries.get_meta(self._view(), eid)
             if now is not None and now.get("status") == schema.STATUS_TALLIED:
                 return self._nothing("the election was tallied meanwhile")
             raise
         assert where is not None
-        return self._did(schema.TX_DECRYPT_SHARE, f"published decryption shares for {owed} position(s)", where)
+        return self._did(
+            schema.TX_DECRYPT_SHARE,
+            f"published decryption shares for {owed} position(s) in {len(pieces)} transaction(s)",
+            where,
+        )
 
 
 # -- the voter -------------------------------------------------------------------------
@@ -984,6 +1224,9 @@ class Voter(_Actor):
         if status == schema.STATUS_TALLIED:
             view.min_height = _height(meta.get("finished_height"))
             result = queries.get_result(view, eid)
+            if result is None:
+                # Not "no result yet": the verified record says there is one and the node does not show it.
+                raise ValidationError("the node withholds the result of a tallied election; ask another node")
         ballots_in_result: Optional[int] = None
         if result is not None and schema.is_int(result.get("ballots"), 0, 10**8):
             ballots_in_result = int(result["ballots"])

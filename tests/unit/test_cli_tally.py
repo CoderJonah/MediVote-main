@@ -322,7 +322,7 @@ def test_analyze_and_report_refusals(capsys, tmp_path):
     path = ballots_file(tmp_path)
     base = ["tally", "run", "--rule", "irv", "--candidates", NAMES, "--ballots", path, "--allow-unseeded"]
     fails(capsys, *base, "--analyze", "--report", code=2, match="not allowed with")
-    long_name = "L" * 81
+    long_name = "L" * 101  # one more than the report takes
     out, err = fails(
         capsys, "tally", "run", "--rule", "irv", "--candidates", f"{long_name},B", "--ballots",
         ballots_file(tmp_path, "B\n"), "--allow-unseeded", "--report",

@@ -11,7 +11,16 @@ import pytest
 from medivote.errors import ValidationError
 from medivote.node import rpc, static
 from medivote.node.rpc import API_CSP
-from medivote.node.static import CONTENT_TYPES, MAX_DEPTH, STATIC_CSP, STATIC_HEADERS, StaticFiles, content_type_of, split_path
+from medivote.node.static import (
+    CONTENT_TYPES,
+    MAX_DEPTH,
+    REFUSED_DIRECTORIES,
+    STATIC_CSP,
+    STATIC_HEADERS,
+    StaticFiles,
+    content_type_of,
+    split_path,
+)
 
 from .test_node_support import Chain, Cluster, get_json, http
 
@@ -86,6 +95,41 @@ def test_only_plain_paths_to_the_six_kinds_of_file_are_looked_up_at_all():
         "/" + "/".join(["d"] * MAX_DEPTH + ["a.js"]), "/" + "a" * 129 + ".js", None, 7, b"/index.html",
     ):  # fmt: skip
         assert split_path(path) is None, path
+
+
+def test_nothing_below_a_directory_of_tests_or_packages_is_looked_up(tmp_path):
+    assert REFUSED_DIRECTORIES == {"tests", "node_modules"}
+    for path in (
+        "/tests/helpers.mjs", "/tests/package.json", "/tests/index.html", "/Tests/helpers.mjs", "/TESTS/a.js",
+        "/js/tests/a.mjs", "/js/medivote/tests/deep/a.mjs", "/tests/tests/a.mjs", "/node_modules/x/index.js",
+        "/js/Node_Modules/x.js", "/a/b/c/d/e/f/tests/a.js",
+    ):  # fmt: skip
+        assert split_path(path) is None, path
+    # Only a directory of that name is refused, never a file that merely has the word in its name.
+    for path in ("/tests.html", "/tests.mjs", "/js/tests.json", "/testsuite/a.js", "/my-tests/a.js", "/tests_old/a.js", "/latest/a.js"):
+        assert split_path(path) is not None, path
+    # On the disk: the files are there, readable, of a kind that is served; they are refused by name alone.
+    web = tmp_path / "web"
+    for directory in ("tests", "Tests", "js/tests", "node_modules/pkg", "testsuite"):
+        (web / directory).mkdir(parents=True)
+        (web / directory / "a.mjs").write_text("export const secret = 1;")
+    (web / "tests.mjs").write_text("export const fine = 1;")
+    files = StaticFiles(web)
+    for path in ("/tests/a.mjs", "/Tests/a.mjs", "/js/tests/a.mjs", "/node_modules/pkg/a.mjs"):
+        assert files.lookup(path) is None, path
+    assert files.lookup("/testsuite/a.mjs").data == b"export const secret = 1;"
+    assert files.lookup("/tests.mjs").data == b"export const fine = 1;"
+
+
+def test_the_pages_own_tests_are_never_served():
+    """``web/tests`` holds test code, fixed test keys and a script that drives the page: none of it is the page."""
+    files = StaticFiles(WEB)
+    tests = sorted(path for path in (WEB / "tests").iterdir() if path.is_file())
+    assert len(tests) > 20 and any(path.name == "helpers.mjs" for path in tests)
+    for path in tests:
+        assert content_type_of(path.name) is not None  # they would be served, were it not for the directory
+        assert files.lookup("/tests/" + path.name) is None, path.name
+    assert files.lookup("/index.html") is not None and files.lookup("/js/medivote/api.mjs") is not None
 
 
 def test_the_table_of_content_types_is_the_six_the_page_needs_and_nothing_else():
@@ -299,6 +343,12 @@ def test_the_real_voting_page_is_served_whole(tmp_path):
                 assert headers["content-security-policy"] == STATIC_CSP
             status, _, body = await http(node.rpc_port, "GET", "/")
             assert status == 200 and body == (WEB / "index.html").read_bytes()
+            # The tests next to the page are not part of it: the one 404, as for a file that is not there.
+            for name in ("helpers.mjs", "ui.test.mjs", "live_voter.mjs", "package.json", "fake_dom.mjs"):
+                assert (WEB / "tests" / name).is_file()
+                status, headers, body = await http(node.rpc_port, "GET", "/tests/" + name)
+                assert (status, body) == (404, NOT_FOUND), name
+                assert headers["content-security-policy"] == API_CSP and headers["cache-control"] == "no-store"
             status, got = await get_json(node.rpc_port, "/v1/status")  # the same origin answers the API
             assert status == 200 and got["chain_id"] == chain.chain_id
 
@@ -382,6 +432,8 @@ def test_every_element_the_page_script_asks_for_is_in_the_page():
     # the script creates itself, so they are not in the file).
     other = [line.strip() for line in app.splitlines() if re.search(r"\$\((?!')", line)]
     assert other == [
+        # (round 6) every button there is, switched off in a browser the page cannot work in
+        "for (const id of [...buttons, 'cast-button', 'key-forget-button', 'receipt-download-button']) $(id).disabled = true;",
         "for (const id of buttons) $(id).disabled = true;",
         "for (const id of buttons) $(id).disabled = false;",
         "const target = wanted.map((id) => $(id)).find((node) => node && !node.disabled);",
@@ -389,6 +441,7 @@ def test_every_element_the_page_script_asks_for_is_in_the_page():
     (buttons,) = re.findall(r"const buttons = \[([^\]]*)\];", app)
     listed = re.findall(rf"'({ID})'", buttons)
     assert len(listed) == 7 and set(listed) <= set(ids)
+    assert {"cast-button", "key-forget-button", "receipt-download-button"} <= set(ids)
     assert re.search(r"const \$ = \(id\) => doc\.getElementById\(id\);", app)
     for name, source in modules_loaded_by("index.html").items():
         # No other way to find an element: nothing is looked up by a selector or a tag built from data.

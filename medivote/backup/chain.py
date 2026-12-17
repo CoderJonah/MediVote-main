@@ -165,7 +165,9 @@ the previous block); and that every block's own commit is signed by more
 than two thirds of the genesis validators' voting power.  It then walks the
 chain once more through the store's read path and checks the links and
 commits itself.  It does not re-execute transactions, so ``state_root`` is
-not checked (there is no state machine to run yet).  And no check can tell
+not checked here: the node does that when it starts from the restored
+directory (``medivote/chain/driver.py`` replays the stored blocks through the
+application and compares the roots).  And no check can tell
 a chain that ends early from one that is complete: that is what
 ``min_height`` is for.  A backup whose blocks are final is a true prefix of
 the chain; with ``min_height`` the caller also bounds how short it may be.
@@ -175,6 +177,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import collections
 import fnmatch
 import json
 import os
@@ -213,7 +216,7 @@ from .archive import (
     _special_kind,
 )
 from .manager import BackupManager, BackupReport, RestoreReport
-from .secretshare import recover_secret, share_from_text, share_to_text, split_secret
+from .secretshare import recover_secret, share_from_text, share_set_id, share_to_text, split_secret
 
 PathArg = Union[str, "os.PathLike[str]"]
 
@@ -344,10 +347,54 @@ def recover_backup_key(shares: Sequence[str]) -> bytes:
             decoded.append(share_from_text(text))
         except BackupError as exc:
             raise BackupError(f"share {position} of {len(shares)}: {exc}") from None
-    key = recover_secret(decoded)
+    total = len(decoded)
+    sets = [share_set_id(share) for share in decoded]
+    if len(set(sets)) > 1:
+        # Shares of two splits (the key was split again and somebody brought an old share, or a
+        # share of another key).  The split most shares agree on is taken as the one meant.
+        counts = collections.Counter(sets).most_common()
+        if counts[0][1] > counts[1][1]:
+            odd = [str(position) for position, set_id in enumerate(sets, start=1) if set_id != counts[0][0]]
+            raise BackupError(
+                f"share {' and share '.join(odd)} of {total} "
+                f"{'is' if len(odd) == 1 else 'are'} from a different split than the other shares "
+                "(an older split of the key, or a split of another key): "
+                + ("leave it out or bring the right one" if len(odd) == 1 else "leave them out or bring the right ones")
+            )
+        raise BackupError(
+            f"the {total} shares come from {len(counts)} different splits and no split has the most shares: "
+            "they cannot be combined, and nothing says which of them is the wrong one"
+        )
+    try:
+        key = recover_secret(decoded)
+    except BackupError as exc:
+        wrong = _the_one_wrong_share(decoded)
+        if wrong is None:
+            raise
+        raise BackupError(
+            f"share {wrong} of {total} is wrong (the other shares agree with each other and rebuild a key "
+            f"without it): leave it out, or bring the right share.  ({exc})"
+        ) from None
     if len(key) != KEY_BYTES:
         raise BackupError("these shares rebuild a secret that is not a 32-byte backup key")
     return key
+
+
+def _the_one_wrong_share(decoded: Sequence[bytes]) -> int | None:
+    """The position (from 1) of the one share without which the others rebuild a key; ``None`` if
+    there is no such share or more than one (then nothing says which share is the wrong one)."""
+    found: list[int] = []
+    for skip in range(len(decoded)):
+        rest = [share for position, share in enumerate(decoded) if position != skip]
+        try:
+            ok = bool(rest) and len(recover_secret(rest)) == KEY_BYTES
+        except BackupError:
+            ok = False
+        if ok:
+            found.append(skip + 1)
+            if len(found) > 1:
+                return None
+    return found[0] if found else None
 
 
 # -- verifying a block store -------------------------------------------------
@@ -1008,7 +1055,8 @@ def allow_signing_after_restore(data_dir: PathArg, signed_through: int) -> Resto
 
     The value cannot be below the height of the restored chain plus one, and
     a directory without a restore marker is refused (there is nothing to
-    allow).  Returns the marker as written.  Raises :class:`BackupError`.
+    allow).  A value that was set can be raised and is never lowered.
+    Returns the marker as written.  Raises :class:`BackupError`.
     """
     if not _is_height(signed_through):
         raise BackupError("signed_through must be a non-negative integer")
@@ -1020,6 +1068,13 @@ def allow_signing_after_restore(data_dir: PathArg, signed_through: int) -> Resto
             f"signed_through must be above the height of the restored chain ({current.restored_height}): "
             "the validator was already working on the next height when the backup was made.  "
             "Use the height the network has reached, plus one"
+        )
+    if current.signed_through is not None and signed_through < current.signed_through:
+        # Lowering it could let the validator sign at a height it was told it may have signed at.
+        raise BackupError(
+            f"signed_through is already {current.signed_through} and is never lowered (asked for: {signed_through}): "
+            "a lower height could let the validator sign a height it has already signed.  If "
+            f"{current.signed_through} was a mistake, restore the backup again into a new directory"
         )
     marker = RestoreMarker(restored_height=current.restored_height, signed_through=signed_through)
     try:

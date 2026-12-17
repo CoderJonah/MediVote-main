@@ -222,7 +222,7 @@ test('the envelope is checked strictly', () => {
   }
   refuses({ ...fresh(), extra: 1 });
   for (const version of [0, 2, '1', true, null, 1.5]) refuses({ ...fresh(), version });
-  for (const title of ['', ' padded', 'two\nlines', 'tab\there', 7, null, 'x'.repeat(81), 'bell\u0007']) {
+  for (const title of ['', ' padded', 'two\nlines', 'tab\there', 7, null, 'x'.repeat(101), 'bell\u0007']) {
     refuses({ ...fresh(), title });
   }
   for (const facts of [null, [], 'facts', 7]) refuses({ ...fresh(), facts });
@@ -250,13 +250,13 @@ test('candidate names are checked', () => {
     ['El​le', names[1], names[2]],
     ['El le', names[1], names[2]],
     ['\ud800', names[1], names[2]],
-    ['x'.repeat(81), names[1], names[2]],
+    ['x'.repeat(101), names[1], names[2]],
     [7, names[1], names[2]],
   ];
   for (const candidates of bad) refuses({ ...fresh(), candidates });
-  // A name of 80 characters outside the BMP is 160 UTF-16 units and still fine.
-  const long = { ...fresh(), candidates: ['\u{1F600}'.repeat(80), names[1], names[2]] };
-  assert.ok(tallyText(long).includes('\u{1F600}'.repeat(80)));
+  // A name of 100 characters outside the BMP is 200 UTF-16 units and still fine.
+  const long = { ...fresh(), candidates: ['\u{1F600}'.repeat(100), names[1], names[2]] };
+  assert.ok(tallyText(long).includes('\u{1F600}'.repeat(100)));
   // With fewer names than the facts describe, the tables no longer fit.
   refuses({ ...fresh(), candidates: names.slice(0, 2) });
   refuses({ ...fresh(), candidates: [...names, 'Extra'] });

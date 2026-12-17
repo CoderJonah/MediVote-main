@@ -4,22 +4,24 @@ This is the specification of the cryptography in this tree.  Every detail
 was taken from the code, not from a design document.  Where the code and
 this document differ, the code is what runs: report the difference.
 
-How it was checked: the hashes, contexts and verification equations in
-sections 4 to 15 were recomputed by hand in a script (plain SHA-256,
-SHA-512, HKDF and AES-GCM calls, and the group operations) and compared
-with what the modules produce (77 comparisons, all equal).  The key
-ceremony's two complaint verdicts were produced by running a good and a bad
-share through `judge_complaint`.  Prover-side nonces are randomised, so
-their derivations were read, not recomputed.  The limits and sizes were
-read from the constants in the code.  The script is not part of the
-repository.  This is
-a check that the document matches the code.  It is not a security proof and
-not an audit: nothing here has been reviewed by anyone outside the project.
+How it was checked: when this document was first written, the hashes,
+contexts and verification equations in sections 4 to 15 were recomputed by
+hand in a script (plain SHA-256, SHA-512, HKDF and AES-GCM calls, and the
+group operations) and compared with what the modules produce.  The script
+is not part of the repository, so that check cannot be repeated from this
+tree.  The parts written since (the hash round of the key ceremony, the
+ring seed, the proof of a share, the tie-break seed and section 19) were
+taken from the code by reading it; `tests/unit/test_election_beacon.py`
+asserts the bases and the seed of section 11.7.  This is a check that the
+document matches the code.  It is not a security proof and not an audit:
+nothing here has been reviewed by anyone outside the project.
 
-Each section names its module.  Everything here is a library: no code in
-this tree puts these messages on the chain.  Section 19 lists what is
-**not** specified because it is not built.  Section 20 lists places where
-two modules, or a module and a document, disagree.
+Each section names its module.  Sections 2 to 15 describe library
+functions.  Which transaction carries which message, who may send it and
+in what order the chain accepts them is in
+[`TRANSACTIONS.md`](TRANSACTIONS.md); section 19 says which checks the
+chain adds.  Section 20 lists places where two modules, or a module and a
+document, disagree.
 
 The security claims that these constructions support, and their limits, are
 in [`THREAT_MODEL.md`](THREAT_MODEL.md).
@@ -276,7 +278,8 @@ LSAG (Liu, Wei, Wong 2004), per link tag.
   number.
 
 The verifier does not check that the image is new.  The caller keeps the set
-of images per link tag.  The nullifier is the pair (link tag, 33-byte image)
+of images per link tag; for elections the chain does
+(`medivote/election/handlers.py`).  The nullifier is the pair (link tag, 33-byte image)
 and nothing else.
 
 ## 10. Sealed box (`medivote/crypto/kem.py`)
@@ -287,6 +290,9 @@ Public-key encryption that anyone can check without being able to read.
 
 ```
 r      = derive_nonce(random scalar, "kem/ephemeral", [K, context, plaintext])
+         or, when the sealer passes secret hedge bytes (a ballot does, section 14):
+         derive_nonce(hash_to_scalar("kem/hedge", hedge), "kem/ephemeral/hedged",
+                      [K, context, plaintext])
 R      = r * G                                  (the ephemeral point)
 S      = r * K                                  (the shared point)
 salt   = tagged_hash("medivote/kem/salt", [R, K, context])
@@ -322,7 +328,8 @@ bytes up to the fixed size.  Unpadding is strict.
 ## 11. Key ceremony (`medivote/crypto/threshold.py`, `medivote/protocol/dkg.py`)
 
 Joint-Feldman distributed key generation for trustees `1 .. n` with
-threshold `t`.  All messages are public.  Shares travel in sealed boxes.
+threshold `t`, with a hash round in front.  All messages are public.  Shares
+travel in sealed boxes.
 
 Trustee `j`'s transport key `T_j` is `transport_keys[j - 1]`; in an election
 that is `trustees[j - 1].transport_key` of the definition.
@@ -345,6 +352,18 @@ Wire form: `{"coefficients": [hex66, ...], "index": i, "proof": {...}}`.
 **Check** (`dkg.verify_commitment_msg`): `1 <= i <= n`, exactly `t`
 coefficients, all usable, and the proof.  The proof of knowledge is what
 stops a late dealer from publishing `X - sum(other C_0)` and owning the key.
+
+**The hash round** (`dkg.commitment_hash`, `dkg.verify_commitment_opening`).
+Before any commitment is published, every trustee publishes
+
+```
+commitment hash = tagged_hash("medivote/dkg/commitment-hash",
+                      [election_id, salt (32 bytes), canonical JSON of the commitment])
+```
+
+and later the commitment together with the salt.  A commitment is accepted
+only when all `n` hashes are on the chain and it opens its trustee's hash.
+So every polynomial is fixed before anybody has seen anybody else's.
 
 ### 11.2 Share
 
@@ -416,12 +435,13 @@ trustee j's share     s_j = sum over dealers i of f_i(j)  mod N        (so V_j =
 ```
 
 A ceremony whose joint coefficient, verification key or final share is the
-identity or zero is refused.  `ceremony_result` re-checks the proofs of
-knowledge only when it is given the election id.
+identity or zero is refused.  `ceremony_result` takes the election id and
+re-checks every commitment's proof of knowledge.
 
-**Known limits** (from `dkg.py`): a dealer who publishes late can bias the
-key (no commit-then-reveal round); one complaint or one silent trustee stops
-the ceremony.
+**Known limits** (from `dkg.py`): one complaint or one silent trustee stops
+the ceremony.  The hash round stops a trustee from choosing its polynomial
+after seeing the others'; it does not stop the last trustee to reveal from
+staying silent once it knows what the key would be.
 
 ### 11.6 A trustee's private state
 
@@ -431,6 +451,27 @@ election, the seat and the transport keys
 (`tagged_hash("medivote/dkg/session", ...)`).  It does not contain the
 transport secret.  It is meant to be stored with the keystore
 (`medivote/crypto/keystore.py`: scrypt and AES-256-GCM).
+
+### 11.7 Values the trustees make together (`medivote/protocol/beacon.py`)
+
+For a public base `B` that is hashed to the curve, trustee `i` publishes
+`D_i = s_i * B` with a Chaum-Pedersen proof that `D_i` has the same discrete
+logarithm to `B` as its verification key `V_i` has to `G`
+(`threshold.partial_decrypt`, with the context
+`tagged_hash("medivote/beacon/context", [purpose, election_id, B])`).  Any
+`t` proven points combine to `x * B` for the election secret `x`.
+
+```
+ring seed:      B    = hash_to_point("election/ring-seed-base", [election_id, roll digest])
+                seed = tagged_hash("medivote/election/ring-seed", [election_id, x * B])
+proof of share: B    = hash_to_point("election/share-proof-base", [election_id])
+```
+
+The ring seed needs `t` trustees and exists only after the roll is sealed
+(section 13.3).  The proof of a share is what a trustee publishes at the end
+of the ceremony; the election key is used only when all `n` have done so.
+A threshold of colluding trustees can compute the ring seed for any roll
+before it is sealed.
 
 ## 12. Decryption batches (`medivote/protocol/decryption.py`)
 
@@ -443,8 +484,10 @@ proof.
 * In `pairwise` mode the bases are the `a` components of the summed
   ciphertexts, one per pair of candidates.
 
-The order of the bases is to be fixed by the chain.  That code is not in
-this tree (section 19).
+The chain fixes the order of the bases when the election closes
+(`medivote/election/handlers.py`).  Position 0 is the tie-break base
+(section 17); in `encrypted_ranking` mode ballot `k` is position `k + 1`,
+and in `pairwise` mode the totals follow in the order of the pairs.
 
 **A batch** from trustee `j` covers the bases `B_0 .. B_{m-1}` at positions
 `first .. first + m - 1`, with `1 <= m <= 512`:
@@ -486,14 +529,15 @@ unrelated point and no error.
 * A ranked ballot: `ballot.open_ranked_ballot(config, K, ballot, x * R)`
   opens the box with the combined point (section 14).
 * A pairwise total `(a, b)`: the message point is `b - x * a` and
-  `dlog.solve` turns it into the count.  **No function in this tree does
-  this step for a threshold-combined point**; `elgamal.decrypt` takes a whole
-  secret key.  The caller has to subtract and call `dlog.solve` itself.
+  `dlog.solve` turns it into the count.  `elgamal.decrypt` takes a whole
+  secret key, so the caller subtracts and calls `dlog.solve` itself; the
+  chain does this when it counts (`medivote/election/handlers.py`).
 
 `medivote/crypto/threshold.py` also has `partial_decrypt`, `verify_partial`
 and `combine_partials`: one Chaum-Pedersen proof per point, with context
 `tagged_hash("medivote/threshold/partial", [context, byte(index)])`.  The
-election protocol does not use them.  A partial decryption and a batch of
+ring seed and the proof of a share use them (section 11.7); the decryption
+of ballots and totals uses batches.  A partial decryption and a batch of
 one are different formats with different proofs.
 
 ## 13. Election definition and voter roll
@@ -533,12 +577,12 @@ another election.
 
 ### 13.3 Ring assignment (`roll.assign_rings`)
 
-Input: the election id, the set of at least two distinct roll keys, and the
-election's `ring_size`.
+Input: the election id, the set of at least two distinct roll keys, the
+election's `ring_size`, and a 32-byte seed.
 
 ```
 roll digest = tagged_hash("medivote/roll/digest", [distinct key encodings, sorted])
-order key   = tagged_hash("medivote/roll/order", [election_id, roll digest, key encoding])
+order key   = tagged_hash("medivote/roll/order/seeded", [election_id, roll digest, seed, key encoding])
 ```
 
 1. Sort the keys by order key (ties, which need a hash collision, by
@@ -549,36 +593,27 @@ order key   = tagged_hash("medivote/roll/order", [election_id, roll digest, key 
 4. Inside each run, sort the keys by encoding.  Each run is a ring; its
    index is its position.
 
-The result depends only on the election id, the set of keys and the ring
-size.  Every key is in exactly one ring.  Ring sizes are between
+The result depends only on the election id, the set of keys, the ring size
+and the seed.  Every key is in exactly one ring.  Ring sizes are between
 `max(2, ceil(ring_size / 2))` and `ring_size + max(2, ceil(ring_size / 2)) - 1`
 when the roll has at least `ring_size` keys; a smaller roll is one ring.  The
-largest possible ring has 383 members.
+largest possible ring has 383 members.  A roll in which two keys share an
+x-coordinate (a key and its negation) is refused.
 
 Ballot verifiers accept a ring of 2 up to that maximum for the election's
 `ring_size`, and a signature with exactly one response per member.
 
-**Known weakness: the grouping can be influenced.**  The order key hashes
-the roll digest, and the digest covers every key.  So adding or changing
-one key changes the order key of every key, and with it who shares a ring
-with whom.  Checked by running `assign_rings` on ten fixed keys plus one
-varying key: eight different last keys gave eight different groupings of
-the ten.  The consequences:
+**The seed.**  On the chain the seed is the trustees' ring seed of section
+11.7, made from the digest of the sealed roll.  Nobody with fewer than `t`
+trustee shares can compute it before the roll is sealed, so neither the
+registrar nor whoever registers the last key can try rolls until the rings
+suit them (`tests/unit/test_election_hardening.py`).  A threshold of
+trustees working with the registrar can.
 
-* Whoever registers the last key before the roll is sealed can see all the
-  other keys, generate candidate keys of their own, compute the rings each
-  one would give, and register the one whose grouping they prefer.
-* The registrar can do the same by choosing which keys to admit, and can
-  also add keys that it controls.
-* Neither can place one chosen voter exactly; each try gives a fresh
-  pseudo-random grouping of everyone, and they pick among the tries.  With
-  small rings or many keys under their control that can be enough to put a
-  target voter in a ring that is mostly theirs.
-
-A fix is planned and **is not in the code**: derive the order from a seed
-that is fixed only after the roll is sealed, so that nobody who can still
-change the roll knows the grouping.  Until then, treat the ring assignment
-as something the registrar and the last registrants can steer.
+`assign_rings` without a seed still exists and uses the order key
+`tagged_hash("medivote/roll/order", [election_id, roll digest, key
+encoding])`.  That form can be steered by whoever fixes the last key of the
+roll: one new key regroups everyone.  The chain never uses it.
 
 ## 14. Ballot format `encrypted_ranking` (`medivote/protocol/ballot.py`)
 
@@ -589,7 +624,9 @@ a voter with secret `x` in ring number `q`:
 I         = x * hash_to_point("ring/link", [E])                    (key image; link tag = E)
 plaintext = pad(ranking as one byte per candidate, most preferred first; to n + 2 bytes)
 context   = tagged_hash("medivote/ballot/context", [E, I])
-box       = seal(K, plaintext, context)                            (ciphertext: n + 18 bytes)
+box       = seal(K, plaintext, context, hedge = tagged_hash("medivote/ballot/ranked/hedge",
+                                                        [x as 32 bytes, context]))
+                                                                   (ciphertext: n + 18 bytes)
 digest    = hash_obj("medivote/ballot/ranked/digest",
                 {"box": box, "election_id": hex(E), "ring_index": q})
 signature = LSAG signature on digest, ring q, link tag E
@@ -634,7 +671,9 @@ order:
 
 ```
 x_ij       = 1 if the voter ranks i above j, else 0
-ct_ij      = ElGamal encryption of x_ij under K with fresh randomness r_ij
+ct_ij      = ElGamal encryption of x_ij under K with randomness r_ij that is hedged
+             with the voter's secret (`pairwise.encryption_hedges`,
+             `elgamal.hedged_randomness`; not spelled out here)
 bit proof  = set-membership proof that ct_ij holds 0 or 1,
              context tagged_hash("medivote/pairwise/bit",    [E, I, bytes(i, j)])
 triple proof = set-membership proof that ct_ij + ct_jk - ct_ik holds 0 or 1,
@@ -682,8 +721,8 @@ ciphertexts remain on the public record under the same key; see section 16.
 
 ## 16. What each ballot kind reveals
 
-Both kinds are public objects.  Anyone who can read the chain would see the
-following.  (No code in this tree puts ballots on a chain yet.)
+Both kinds are public objects.  Anyone who can read the chain sees the
+following.
 
 | | `encrypted_ranking` | `pairwise` |
 |---|---|---|
@@ -693,7 +732,7 @@ following.  (No code in this tree puts ballots on a chain yet.)
 | The ranking, before decryption | hidden from anyone with fewer than `threshold` trustee shares | the same |
 | The ranking, after an honest tally | **public, ballot by ballot**: the tally opens every box.  It stays unlinked to a name, but it stays attached to its ring and key image | not opened: honest trustees decrypt only the per-pair totals |
 | The result data | every ranking, so every rule and the full pairwise matrix | the pairwise matrix: for each pair, how many ballots rank one above the other |
-| What a colluding threshold of trustees can read | every ballot, at any time, also before the election closes | **also every ballot**: each ballot's ciphertexts are under the same key, and a threshold can decrypt them one ballot at a time.  Checked: decrypting one ballot's six ciphertexts with two of three trustees' shares returned exactly that voter's pairwise bits |
+| What a colluding threshold of trustees can read | every ballot, at any time, also before the election closes | **also every ballot**: each ballot's ciphertexts are under the same key, and a threshold can decrypt them one ballot at a time.  This was tried by hand when the document was first written.  `tests/unit/test_review_protocol.py` shows the same for a ranked ballot; a test that does it for a `pairwise` ballot was not found |
 | What the voter can prove to someone else | how they voted, by handing over the secret key (the key image then identifies the ballot) | the same, or by revealing the encryption randomness |
 
 Three things follow for both kinds:
@@ -731,11 +770,20 @@ broken.  This section only records what the protocol layer needs from it.
   `condorcet_winner`, and, when the rankings were given, `irv_winner` and
   `winners_agree`.
 * Every call needs a tie-break seed, and an empty seed is refused unless the
-  caller passes `allow_unseeded=True`.  **Nothing in this tree produces a
-  seed.**  `TALLY_RULES.md`, section 6, proposes one; see section 19.
-* Nothing outside `medivote/tally/` calls `tally()`.  The protocol layer
-  imports only its limits, its rule names and its validation of rankings
-  and matrices.
+  caller passes `allow_unseeded=True`.  On the chain the seed is
+
+  ```
+  base     = hash_to_point("election/tie-break-base", [election_id, ballot digest])
+  tie seed = tagged_hash("medivote/election/tie-seed", [election_id, x * base])
+  ```
+
+  where the ballot digest is a running hash of every accepted ballot
+  (`medivote/election/handlers.py`), so the base is fixed only when the
+  ballot box closes.  `x * base` is position 0 of the decryption (section
+  12).  A threshold of trustees can compute it before the count.
+* The chain calls `tally()` with the election's rule in the block that
+  completes the decryption.  An election definition has no default rule:
+  every definition names one.
 
 ### The open question
 
@@ -772,15 +820,17 @@ through `tally()` for this document: 101 ballots over candidates A, B, C.
 
 What the code does today:
 
-* The default is `condorcet_irv`: elect the Condorcet winner if there is
-  one, otherwise the instant-runoff winner.
+* The rule the code names as its default (`DEFAULT_RULE`) is
+  `condorcet_irv`: elect the Condorcet winner if there is one, otherwise the
+  instant-runoff winner.  Every election definition still has to name its
+  rule.
 * The rule is switchable per election, among the seven rules above.
 * Whichever rule is chosen, the result reports both winners when the
   rankings are available, so a disagreement is visible.
 
 What is left to decide, and is not a question the code can answer:
 
-1. Whether the default should stay the Condorcet winner, or be plain
+1. Whether the named default should stay the Condorcet winner, or be plain
    instant runoff because that is what "ranked choice voting" usually
    means.
 2. Whether an election that announces "ranked choice voting" may use
@@ -795,14 +845,20 @@ Tagged-hash tags (`codec.tagged_hash`) used by the cryptography above:
 
 ```
 medivote/election/id            medivote/roll/possession       medivote/roll/digest
-medivote/roll/order             medivote/ring/digest           medivote/ballot/context
-medivote/ballot/ranked/digest   medivote/pairwise/bit          medivote/pairwise/triple
-medivote/pairwise/digest        medivote/kem/salt              medivote/kem/aad
+medivote/roll/order             medivote/roll/order/seeded     medivote/ring/digest
+medivote/ballot/context         medivote/ballot/ranked/digest  medivote/ballot/ranked/hedge
+medivote/pairwise/bit           medivote/pairwise/triple       medivote/pairwise/digest
+medivote/pairwise/hedge         medivote/kem/salt              medivote/kem/aad
 medivote/kem/pok                medivote/threshold/dkg-pok     medivote/threshold/partial
 medivote/dkg/ceremony           medivote/dkg/share             medivote/dkg/complaint
-medivote/dkg/session            medivote/decryption/context    medivote/decryption/statement
+medivote/dkg/session            medivote/dkg/commitment-hash   medivote/dkg/commitment-salt
+medivote/beacon/context         medivote/election/ring-seed    medivote/election/tie-seed
+medivote/election/ballot-digest medivote/decryption/context    medivote/decryption/statement
 medivote/decryption/proof       medivote/keystore/aad          medivote/tally/tie
 ```
+
+`tests/unit/test_docs.py` checks that every tag in this block is in the
+code.
 
 Challenge tags (prefixed with `medivote/challenge/`, then hashed through
 4.2): `schnorr`, `dleq`, `bitproof/set-membership`, `lsag`,
@@ -810,9 +866,13 @@ Challenge tags (prefixed with `medivote/challenge/`, then hashed through
 
 Nonce tags (prefixed with `medivote/nonce/`): `schnorr`, `dleq`,
 `bitproof/set-membership/nonce`, `.../sim-challenge`, `.../sim-response`,
-`lsag`, `lsag/sim-response`, `kem/ephemeral`.
+`lsag`, `lsag/sim-response`, `kem/ephemeral`, `kem/ephemeral/hedged`,
+`elgamal/randomness`.  The hedges are hashed to a scalar under `kem/hedge`
+and `elgamal/hedge`.
 
-Hash-to-point tag (prefixed with `medivote/h2c/`): `ring/link`.
+Hash-to-point tags (prefixed with `medivote/h2c/`): `ring/link`,
+`election/ring-seed-base`, `election/share-proof-base`,
+`election/tie-break-base`.
 
 Signature tags are prefixed with `medivote/sig/`.
 
@@ -821,31 +881,24 @@ The Merkle tree (`medivote/crypto/merkle.py`) uses `medivote/merkle/leaf`,
 The chain, the block store and the backups have tags of their own, which
 this document does not list; they are defined in their modules.
 
-## 19. Not specified here, because it is not built
+## 19. What the chain adds, and what is not built
 
-The first, third and fifth items are being built in parallel with this
-document and are not in this tree.  When they arrive they need their own
-specification, checked the same way.
+Sections 9, 11, 12, 14 and 15 leave checks to the caller.  For an election
+on the chain the caller is `medivote/election/handlers.py`, and
+[`TRANSACTIONS.md`](TRANSACTIONS.md) is its specification.  It keeps the set
+of used key images, looks every ring up by its index, takes one message per
+trustee and step, enforces the voting window, and fixes which bases may be
+decrypted and when.
 
-* **Election transactions.**  Which transaction carries which of the
-  messages above, who may send it, and in what order the chain accepts them.
-  `medivote/chain/app.py` is a framework with no election handlers.
-* **The checks left to the caller** in sections 9, 11, 12, 14 and 15: the
-  key-image set, ring lookup by index, one message per trustee, the voting
-  window, which bases may be decrypted and when.  Until a caller makes these
-  checks, "one vote per key" and "only after the election closes" are not
-  enforced by anything.
-* **A seed for the ring assignment** that is fixed after the roll is sealed
-  (13.3).
-* **The tally on the chain** and the order of the decryption bases.
-* **The tie-break seed.**  `medivote/tally/` needs a seed and refuses an
-  empty one.  Nothing derives it.  `TALLY_RULES.md`, section 6, proposes a
-  value only a threshold of trustees can compute; it is not implemented.
-* **A verifier program.**
-* **The JavaScript side of ballots.**  `web/js/medivote/` ports sections 2
-  to 10 (codec, hashes, group, basic proofs, ElGamal, set-membership proofs,
-  ring signatures, sealed boxes).  It has no code for sections 11 to 15: no
-  election id, roll, ballot assembly, key ceremony or decryption.
+Not built:
+
+* **Recovery of a key ceremony.**  A complaint or a silent trustee fails the
+  election; there is no disqualification and no second attempt under the
+  same election id.
+* **Re-voting, and any defence against coercion.**
+* **The trustee side in JavaScript.**  `web/js/medivote/` ports what a voter
+  needs (sections 2 to 10, the election id, the roll and rings, both ballot
+  formats, the key file).  It has no key ceremony and no decryption.
 
 ## 20. Where modules or documents disagree
 
@@ -863,31 +916,29 @@ owners of those files.
    election layer allows a `ring_size` of 2 to 256 and rings of 2 to 383
    members.  A ring of one is valid for `ring.verify` and gives no
    anonymity; only the election layer refuses it.
-4. **Related roll keys.**  `ring.py` says the roll can refuse a key whose x
-   coordinate is already present.  `roll.py` does not: `P` and `-P` are both
-   accepted (checked by running `assign_rings` and `verify_possession`).
+4. **Related roll keys.**  Settled: `roll.assign_rings` refuses a roll in
+   which two keys share an x coordinate, and the chain refuses a key whose
+   negation is already on the roll.
 5. **"Every hash is a tagged hash."**  `ARCHITECTURE.md` section 7 said so.
    Exceptions in the code: the SHA-512 expansion in `hash_to_scalar`, the
    HKDF calls in `kem.py` and the backup archive, scrypt in the keystore,
    and the plain SHA-256 file digests of the backup archive.  The
    architecture document now says "every protocol hash".
 6. **Two decryption-share formats.**  `threshold.partial_decrypt` and
-   `decryption.make_batch` (section 12).  `TALLY_RULES.md` section 6 builds
-   its seed proposal on the first; the protocol layer uses the second.
+   `decryption.make_batch` (section 12).  The ring seed uses the first; the
+   tie-break seed is decrypted with the second, as position 0.
 7. **A stale sentence.**  `backup/chain.py` says a restore does not check
    `state_root` because "there is no state machine to run yet".  A state
-   machine framework now exists (`chain/app.py`).  The behaviour is
-   unchanged: a restore still does not re-execute transactions.
-8. **A command that does not exist in this tree.**  `pyproject.toml`
-   declares the script `medivote = "medivote.cli:main"`.  There is no
-   `medivote/cli.py` and no `medivote/cli/` here.
-9. **"They cannot move anybody else."**  The known limits in `roll.py` say
-   that whoever registers the last key can steer where their own keys land
-   and "cannot move anybody else".  The second half is not what the code
-   does: the order key of every key depends on the digest of the whole
-   roll, so one new key regroups everyone (13.3).  The attacker cannot
-   place another voter exactly, but can choose among many groupings.
-10. **The default rule and `pairwise` ballots.**  `election.py` takes its
-    default rule from the tally (`condorcet_irv`) and refuses that same
-    rule in `pairwise` mode.  A `pairwise` election therefore always has to
-    name a rule.  This is consistent, but easy to miss.
+   machine exists (`chain/app.py`, `election/handlers.py`).  The behaviour
+   is unchanged: a restore does not re-execute transactions.  A node that
+   starts on the restored directory compares the state it rebuilds with the
+   `state_root` of the stored blocks (`chain/driver.py`, "Restart").
+8. Settled: the `medivote` command that `pyproject.toml` declares exists
+   (`medivote/cli/`).
+9. Settled: `roll.py` now says that whoever fixes the last key of an
+   unseeded roll chooses the rings, and the chain uses the seeded form
+   (13.3).
+10. **The named default rule and `pairwise` ballots.**  `election.py` has
+    `DEFAULT_TALLY_RULE` (`condorcet_irv`) and refuses that same rule in
+    `pairwise` mode.  No definition gets a rule without naming one, so this
+    is consistent, but easy to miss.

@@ -1,15 +1,7 @@
 # Continuous integration for MediVote 2.
 #
-# STATUS: this workflow has never run on GitHub.  It was written offline.
-# It was checked only by parsing it as YAML and by running its three main
-# commands on one machine (Python 3.13, Node 22).  Treat the first real run
-# as a test of the workflow itself.  In particular, nobody has checked:
-#
-#   - that the runner label and the action versions below resolve;
-#   - that the tests pass on Python 3.11 or 3.12 (only 3.13 has run them);
-#   - the slow job: the slow tests were not run when this file was written.
-#
-# The three commands are the ones in the README and in `make check`:
+# This workflow runs on every push and on every pull request.  It runs the
+# three commands of the README and of `make check`, and the slow tests:
 #
 #   python -m pytest -m "not slow"
 #   python -m mypy medivote --ignore-missing-imports
@@ -25,6 +17,9 @@
 #   slow   the tests marked slow, once, on Python 3.13
 #   js     the JavaScript tests, once, on Node 22
 #
+# This comment says what the workflow runs.  It says nothing about results:
+# look at the runs.
+#
 # Security settings: the workflow uses no secrets; its token can only read
 # the repository; the checkout does not leave credentials behind; it runs
 # no code from outside the repository except the three actions below and
@@ -34,13 +29,11 @@
 #
 #   - The actions are GitHub's own and are pinned to a major version tag
 #     (for example actions/checkout@v4).  A tag can be moved.  Pinning to
-#     a full commit hash is safer; the hashes could not be looked up when
-#     this file was written.
+#     a full commit hash is safer.
 #   - Python and Node are pinned to a minor and a major version, not to a
 #     patch release.
 #   - cryptography, pytest and mypy are installed at whatever version pip
-#     picks.  The local run used cryptography 50.0.1, pytest 9.1.1 and
-#     mypy 2.3.1.
+#     picks.
 #
 # The code under legacy/ is not built, tested or type checked.
 
@@ -80,9 +73,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # tests/interop/ starts `node` to check the JavaScript code against the
-      # Python code, and skips itself when node is missing.  Set up Node 22
-      # so that those tests run.
+      # tests/interop/ and tests/integration/test_web_against_node.py start
+      # `node` to check the JavaScript code against the Python code, and skip
+      # themselves when node is missing.  Set up Node 22 so that they run.
       - name: Set up Node 22
         uses: actions/setup-node@v4
         with:
@@ -112,7 +105,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      # One slow test is an interoperability test that needs node (see above).
+      # Some slow tests need node (see above).
       - name: Set up Node 22
         uses: actions/setup-node@v4
         with:
@@ -143,7 +136,7 @@ jobs:
           node-version: "22"
 
       # No packages and no build step: the tests use Node built-ins only.
-      # Three tests are skipped unless MEDIVOTE_SLOW=1 is set.  This job
-      # does not set it, so those three tests do not run in CI.
+      # Some tests are skipped unless MEDIVOTE_SLOW=1 is set.  This job
+      # does not set it, so those tests do not run in CI.
       - name: JavaScript tests
         run: node --test web/tests/

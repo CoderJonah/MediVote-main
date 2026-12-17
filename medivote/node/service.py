@@ -124,6 +124,7 @@ class Node:
                 cors_origin=self.config.rpc_cors_origin,
                 static_dir=self.config.rpc_static_dir if static_dir is None else os.fspath(static_dir),
                 allowed_hosts=self.config.rpc_allowed_hosts,
+                tx_check_address_share=limits.tx_check_address_share,
             )
         except BaseException:
             # Nothing of a node that could not be built stays behind: no lock on the store,

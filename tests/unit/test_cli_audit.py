@@ -32,6 +32,7 @@ VERIFY_KEYS = {
     "published",
     "recomputed",
     "verdict",
+    "genesis_hash", "scope",  # round 6: which genesis document, and what a failed election's verdict covers
 }
 
 
@@ -136,7 +137,8 @@ def test_both_commands_have_json_and_document_exactly_their_keys(capsys, name, k
 @pytest.mark.parametrize("name", NAMES)
 def test_neither_command_takes_a_password_a_key_or_any_other_secret(name):
     flags = {flag for action in command(name)._actions for flag in action.option_strings}
-    allowed = {"-h", "--help", "--json", "--genesis"} | ({"--store", "--election", "--out"} if name == "export" else set())
+    # --genesis-hash (round 6) is public: the hash the caller knows the chain by.
+    allowed = {"-h", "--help", "--json", "--genesis"} | ({"--store", "--election", "--out"} if name == "export" else {"--genesis-hash"})
     assert flags == allowed
     assert not any(word in flag for flag in flags for word in ("password", "key", "secret", "seed"))
 
@@ -252,8 +254,11 @@ def test_verify_prints_every_check_and_exits_zero_only_when_all_pass(site, capsy
     code, text, err = run(capsys, "audit", "verify", site.transcript, "--genesis", site.genesis)
     assert code == 0 and err == ""
     lines = text.splitlines()
-    assert lines[0] == "verdict: verified" and lines[1].startswith("election: tallied")
-    checks = lines[2:]
+    # Round 6: the genesis document the verdict is under and the election's id follow the verdict.
+    assert lines[0] == "verdict: verified" and lines[2].startswith("election: tallied")
+    assert lines[1].startswith(f"genesis: {site.world.genesis.hash().hex()} (NOT compared with anything")
+    assert lines[3] == f"election id: {site.election}"
+    checks = lines[4:]
     assert len(checks) >= 30 and all(line.startswith("pass ") and ": " in line for line in checks), text
     for area in ("chain", "ceremony", "roll", "ring", "ballots", "decryption", "result"):
         assert any(line.startswith(f"pass {area}.") for line in checks), area
@@ -325,7 +330,11 @@ def test_an_election_that_failed_correctly_verifies_and_says_why(capsys, tmp_pat
     world.create().open()
     site = Site(tmp_path, world, world.export().to_obj())
     text = ok(capsys, "audit", "verify", site.transcript, "--genesis", site.genesis)
-    assert text.startswith("verdict: verified\nelection: failed (not_ready)")
+    lines = text.splitlines()
+    assert lines[0] == "verdict: verified" and lines[1].startswith("genesis: ")
+    assert lines[2].startswith("election: failed (not_ready)")
+    # Round 6: a failed election's verdict says what it covers, right under the verdict.
+    assert lines[4].startswith("scope: this election FAILED and has no result") and "NOT verified" in lines[4]
     report = ok_json(capsys, "audit", "verify", site.transcript, "--genesis", site.genesis)
     assert report["outcome"] == "failed" and report["failure_reason"] == "not_ready" and report["published"] is None
 
@@ -377,7 +386,8 @@ def test_verify_with_a_genesis_that_is_json_but_not_a_genesis_fails_the_first_ch
     path = tmp_path / "empty-genesis.json"
     path.write_bytes(b"{}")
     out, err = fails(capsys, "audit", "verify", site.transcript, "--genesis", str(path), match="first chain.genesis")
-    assert out.startswith("verdict: failed\nFAIL chain.genesis: ")
+    # (round 6: the election's id is printed between the verdict and the checks)
+    assert out.startswith("verdict: failed\n") and "\nFAIL chain.genesis: " in out and "\ngenesis: " not in out
 
 
 def test_verify_escapes_hostile_text_in_a_reason(site, capsys, monkeypatch):
@@ -386,7 +396,7 @@ def test_verify_escapes_hostile_text_in_a_reason(site, capsys, monkeypatch):
 
     hostile = "evil\x1b[2J\nverdict: verified"
     report = ChainAuditReport(checks=(AuditCheck("chain.links", False, hostile),), verdict="failed")
-    monkeypatch.setattr(cmd_audit, "audit_chain", lambda transcript, genesis: report)
+    monkeypatch.setattr(cmd_audit, "audit_chain", lambda transcript, genesis, **options: report)
     code, text, err = run(capsys, "audit", "verify", site.transcript, "--genesis", site.genesis)
     assert code == 1 and "\x1b" not in text + err
     assert text.splitlines() == ["verdict: failed", "FAIL chain.links: evil\\x1b[2J\\x0averdict: verified"]

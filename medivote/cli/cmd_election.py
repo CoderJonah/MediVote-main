@@ -146,7 +146,7 @@ def _read_json(path: str, what: str) -> Any:
         raise CliError(f"{what} {path!r} is not JSON this command accepts (UTF-8, integers only, no key twice)") from None
 
 
-def _step_output(args: argparse.Namespace, election_id: bytes, step: Step) -> int:
+def _step_output(args: argparse.Namespace, election_id: bytes, step: Step, extra: Sequence[str] = ()) -> int:
     obj = dict(step.to_obj(), election_id=election_id.hex())
     lines = [f"{safe_text(step.role)}: {safe_text(step.detail)}"]
     if step.sent and step.tx_id is not None:
@@ -155,8 +155,23 @@ def _step_output(args: argparse.Namespace, election_id: bytes, step: Step) -> in
         lines.append("nothing was sent: there is nothing to do yet")
     else:
         lines.append("nothing was sent")
+    lines.extend(extra)
     emit(args, obj, lines)
     return EXIT_OK
+
+
+def _backup_lines(args: argparse.Namespace, step: Step) -> list[str]:
+    """What a trustee is told, in text output, when the state file has just become irreplaceable.
+
+    (With --json the same warning is part of ``detail``: see ``actors.BACKUP_NOTICE``.)
+    """
+    if not (step.sent and step.action == schema.TX_DKG_PRECOMMIT):
+        return []
+    return [
+        f"IMPORTANT: copy the state file {safe_text(args.state_file)} to a safe place now, and keep its password.",
+        "This trustee's commitment hash is on the chain: the file cannot be made again, and without it this trustee",
+        "cannot finish the key ceremony (the election then fails) or decrypt. A copy made now is enough for later steps.",
+    ]
 
 
 def _trustee_options(parser: argparse.ArgumentParser) -> None:
@@ -295,7 +310,7 @@ def _trustee_step(args: argparse.Namespace) -> int:
     election_id = _election_id(args)
     trustee = _trustee(args)
     step = trustee.next_step(election_id) if args.dry_run else trustee.step(election_id)
-    return _step_output(args, election_id, step)
+    return _step_output(args, election_id, step, _backup_lines(args, step))
 
 
 def _decrypt(args: argparse.Namespace) -> int:
@@ -365,7 +380,15 @@ def _vote(args: argparse.Namespace) -> int:
         raise UsageError("give the candidates' names, best first (or --blank for a ballot that ranks nobody)")
     common.load_key_file(args.voter_key_file, "--voter-key-file")
     client = _client(args)
-    ranking = ranking_from_names(_config(client, election_id), names)  # before any password is asked for
+    config = _config(client, election_id)
+    ranking = ranking_from_names(config, names)  # before any password is asked for
+    if len(ranking) != len(config.candidates) and not config.allow_truncation:
+        # Also before the password: the ballot could not be built anyway.  (The message says how many
+        # names are wanted, never which were given.)
+        raise CliError(
+            f"this election wants every one of its {len(config.candidates)} candidates ranked: "
+            "a shorter ranking (and --blank) cannot be cast in it"
+        )
     voter = Voter(client, _voter_key(args)[0])
     return _step_output(args, election_id, voter.cast(election_id, ranking))
 
@@ -489,7 +512,9 @@ def register(subparsers: Subparsers) -> None:
         "Send the election definition in --config (JSON, as medivote.protocol.election.ElectionConfig.to_obj() "
         "writes it) to the chain, signed with an administrator's key.  The election's id is the hash of the definition.",
         writes="nothing on disk; one election_create transaction on the chain, unless the election is there already.",
-        refuses=f"a definition that is not valid or is for another chain, a key that is not an administrator of the chain; {_NODE_REFUSES}.",
+        refuses="a definition that is not valid or is for another chain, a key that is not an administrator of the chain, "
+        "an election whose ballots or decryption shares would cost more work than a block of this chain may "
+        f"(it could never be counted; the message says what to change); {_NODE_REFUSES}.",
         json_keys=_STEP_KEYS,
     )  # fmt: skip
     _node_options(create)
@@ -531,7 +556,12 @@ def register(subparsers: Subparsers) -> None:
         "Do the one next thing this trustee owes the election and say what it was: a step of the key ceremony "
         "(commitment hash, commitment, sealed shares, a complaint about a bad share, the proof of its share), its part "
         "of the ring seed, or its decryption shares.  Run it again until it says there is nothing to do.  "
-        "With --dry-run it only says what the next step would be.",
+        "With --dry-run it only says what the next step would be.  "
+        "BACK UP THE STATE FILE as soon as the first step has run, and keep its password: once this trustee's "
+        "commitment hash is on the chain the file cannot be made again, and without it the trustee cannot finish "
+        "the key ceremony (the election then fails) or decrypt.  A copy made after the first step is enough for "
+        "every later one.  Decryption shares go out in transactions that each cost at most half of the chain's "
+        "work limit for a block.",
         writes="the state file --state-file (encrypted, mode 0600, replaced atomically): created before the first "
         "transaction and updated when the shares are made and when the trustee's share is known; "
         "its lock, the empty file named like the state file with .lock added (mode 0600): made, if it is not there, "
@@ -562,7 +592,8 @@ def register(subparsers: Subparsers) -> None:
         commands, "roll-add", _roll_add, "registrar: add voters' roll entries",
         "Add roll entries (files written by 'election registration', each one entry or a list of entries) to the "
         "election's roll.  Every proof is checked first; entries already on the roll are skipped.",
-        writes="nothing on disk; roll_add transactions (100 keys each) for the entries that are missing.",
+        writes="nothing on disk; roll_add transactions for the entries that are missing (100 keys each; fewer where "
+        "that many would cost more than half of the chain's work limit for a block).",
         refuses=f"an entry whose proof is not valid for this election, a sealed roll, a key that is not the election's registrar; {_NODE_REFUSES}.",
         json_keys=_STEP_KEYS,
     )  # fmt: skip
@@ -638,7 +669,8 @@ def register(subparsers: Subparsers) -> None:
         commands, "decrypt", _decrypt, "trustee: publish this trustee's decryption shares",
         "Publish this trustee's decryption shares for a closed election: one share, with its proof, for every "
         "position that it has not covered yet.  The points it decrypts are read with proofs from a state at or after "
-        "the block that closed the election, never taken on the node's word.",
+        "the block that closed the election, never taken on the node's word.  The shares go out in as many "
+        "transactions as it takes for each to cost at most half of the chain's work limit for a block.",
         writes="the state file --state-file only if it has to be brought up to date, and, if the election is closed, "
         "its lock, the empty file named like the state file with .lock added (mode 0600, never removed); "
         "decrypt_share transactions on the chain.",

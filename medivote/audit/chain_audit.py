@@ -60,7 +60,7 @@ from ..crypto.threshold import DkgCommitment, PartialDecryption
 from ..errors import MediVoteError, ValidationError
 from ..protocol.ballot import RankedBallot
 from ..protocol.decryption import DecryptionBatch
-from ..protocol.dkg import DkgComplaint, DkgShares
+from ..protocol.dkg import DkgComplaint, DkgShares, judge_complaint
 from ..protocol.election import MODE_ENCRYPTED_RANKING, ElectionConfig
 from ..protocol.pairwise import PairwiseBallot, pairs
 from ..protocol.roll import RollEntry
@@ -365,7 +365,13 @@ class ChainAuditReport:
     * ``height`` - the last block of the transcript; ``finished_height`` -
       the block that finished the election, if any;
     * ``recomputed`` - the result the audit computed (the published layout),
-      ``published`` - the result the chain's state holds, as proven.
+      ``published`` - the result the chain's state holds, as proven;
+    * ``genesis_hash`` - the hash of the genesis document everything was
+      checked against (``None`` if the document was unusable).  A verdict
+      means "under this genesis document": whoever relies on it must know
+      from elsewhere that this is the hash of the chain they mean;
+    * ``scope`` - for an election that failed, one sentence that says what
+      the verdict covers and what it does not; ``None`` otherwise.
     """
 
     checks: tuple[AuditCheck, ...]
@@ -377,6 +383,8 @@ class ChainAuditReport:
     finished_height: int | None = None
     recomputed: dict[str, Any] | None = None
     published: dict[str, Any] | None = None
+    genesis_hash: bytes | None = None
+    scope: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -417,19 +425,25 @@ class ChainAuditReport:
             "election_id": None if self.election_id is None else self.election_id.hex(),
             "failure_reason": self.failure_reason,
             "finished_height": self.finished_height,
+            "genesis_hash": None if self.genesis_hash is None else self.genesis_hash.hex(),
             "height": self.height,
             "outcome": self.outcome,
             "published": self.published,
             "recomputed": self.recomputed,
+            "scope": self.scope,
             "verdict": self.verdict,
         }
 
     def summary(self) -> str:
         """The report as text: one line per check, pass or fail with its reason."""
         lines = [f"verdict: {self.verdict}"]
+        if self.genesis_hash is not None:
+            lines.append(f"genesis: {self.genesis_hash.hex()}")
         if self.outcome is not None:
             ending = self.outcome + (f" ({self.failure_reason})" if self.failure_reason else "")
             lines.append(f"election: {ending}, chain height {self.height}")
+        if self.scope is not None:
+            lines.append(f"scope: {self.scope}")
         for check in self.checks:
             mark = "pass" if check.passed else ("skip" if check.skipped else "FAIL")
             lines.append(f"{mark} {check.name}: {check.detail}")
@@ -637,6 +651,8 @@ def _check_chain(transcript: ChainTranscript, genesis: _Genesis, st: _ea._State)
                 )
             if vals != genesis.validators_hash:
                 links.append(f"block {height} names another validator set than the genesis")
+            if _unhex(header["proposer"], 32) not in genesis.validators:
+                links.append(f"block {height} was proposed by a key that is not a genesis validator")
             if time_ms <= prev_time:
                 links.append(f"the time of block {height} is not after the block before it")
             if root != tx_root(txs):
@@ -694,6 +710,12 @@ class _Record:
 
     config: ElectionConfig | None = None
     created_height: int | None = None
+    created_time_ms: int | None = None
+    #: The failure record the chain must hold (``None``: not failed, or failed by a
+    #: complaint, whose record needs the complaint judged first).
+    failure: dict[str, Any] | None = None
+    ready_from: set[int] = field(default_factory=set)
+    complaint_after_ready: bool = False
     hashes: list[tuple[int, bytes]] = field(default_factory=list)
     salts: list[tuple[int, bytes]] = field(default_factory=list)
     commitments: list[DkgCommitment] = field(default_factory=list)
@@ -736,24 +758,41 @@ def _end_of_block(rec: _Record, height: int, time_ms: int) -> None:
     if config is None or rec.status not in (STATUS_SETUP, STATUS_CLOSED):
         return
 
-    def fail(reason: str) -> None:
+    def fail(reason: str, **details: Any) -> None:
         rec.status, rec.failure_reason = STATUS_FAILED, reason
         rec.failure_height = rec.finished_height = height
+        rec.failure = {"reason": reason, **details}
 
     if rec.status == STATUS_SETUP:
         assert rec.created_height is not None
         if not rec.dkg_complete and height >= rec.created_height + rec.deadlines["ceremony"]:
-            return fail("ceremony_deadline")
+            return fail(
+                "ceremony_deadline",
+                deadline_height=rec.created_height + rec.deadlines["ceremony"],
+                dkg_commits=len(rec.commitments),
+                dkg_hashes=len(rec.hashes),
+                dkg_ready=len(rec.ready),
+                dkg_shares=len(rec.shares),
+            )
         if (
             rec.seed_start is not None
             and not rec.seed_made
             and height >= rec.seed_start + rec.deadlines["ring_seed"]
         ):
-            return fail("ring_seed_deadline")
+            return fail(
+                "ring_seed_deadline",
+                deadline_height=rec.seed_start + rec.deadlines["ring_seed"],
+                ring_seed_shares=len(rec.seed_shares),
+            )
         if time_ms < config.opens_at_ms:
             return None
         if not (rec.dkg_complete and rec.seal is not None and rec.seed_made):
-            return fail("not_ready")
+            return fail(
+                "not_ready",
+                dkg_complete=rec.dkg_complete,
+                ring_seed=rec.seed_made,
+                roll_sealed=rec.seal is not None,
+            )
         if time_ms < config.closes_at_ms:
             return None
         rec.closed_height = height
@@ -772,7 +811,12 @@ def _end_of_block(rec: _Record, height: int, time_ms: int) -> None:
         if rec.combined == rec.positions:
             rec.status, rec.finished_height = STATUS_TALLIED, height
         elif height >= rec.closed_height + rec.deadlines["decryption"]:
-            fail("decryption_deadline")
+            fail(
+                "decryption_deadline",
+                combined=rec.combined,
+                deadline_height=rec.closed_height + rec.deadlines["decryption"],
+                positions=rec.positions,
+            )
     return None
 
 
@@ -811,6 +855,7 @@ def _extract(
                 if config.opens_at_ms <= block.time_ms:
                     create.append(f"{where}: the election opens before the block that creates it")
                 rec.config, rec.created_height, rec.status = config, block.height, STATUS_SETUP
+                rec.created_time_ms = block.time_ms
                 trustee_of = {t.sign_key: i for i, t in enumerate(config.trustees, start=1)}
                 n, threshold = len(config.trustees), config.threshold
                 continue
@@ -933,6 +978,7 @@ def _extract(
                     if len(rec.commitments) < n or len(rec.shares) < n:
                         ceremony.append(f"{where}: before every commitment and shares message")
                     rec.ready.append(proof)
+                    rec.ready_from.add(trustee)
                     if len({p.index for p in rec.ready}) == n and len(rec.ready) == n:
                         rec.dkg_complete = True
                         if rec.seal is not None:
@@ -942,6 +988,7 @@ def _extract(
                     if complaint.complainer != trustee:
                         signers.append(f"{where}: trustee {trustee} complained in another's name")
                     rec.complaints.append(complaint)
+                    rec.complaint_after_ready = trustee in rec.ready_from
                     rec.status, rec.failure_reason = STATUS_FAILED, "dkg_complaint"
                     rec.failure_height = rec.finished_height = block.height
             except (MediVoteError, TypeError, KeyError, AttributeError) as exc:
@@ -1032,8 +1079,82 @@ def _expected_deadlines(deadlines: object) -> dict[str, int] | None:
     return {key: int(value) for key, value in deadlines.items()}
 
 
-def _check_outcome(rec: _Record, meta: object, st: _ea._State) -> None:
-    """How the election ended, by the audit's replay, against the chain's record."""
+#: Every field of the chain's record of an election (``election/<id>/meta``).
+_META_KEYS = frozenset(
+    {
+        "ballot_digest", "ballots", "batches", "closed_height", "combined", "created_height",
+        "created_time_ms", "deadlines", "dkg_commits", "dkg_complete", "dkg_hashes", "dkg_ready",
+        "dkg_shares", "failure", "finished_height", "positions", "ring_count", "ring_seed",
+        "ring_seed_shares", "roll_count", "roll_digest", "roll_sealed", "seed_start_height", "status",
+    }
+)  # fmt: skip
+
+
+def _same_json(left: object, right: object) -> bool:
+    """Equal as JSON values (``true`` is not ``1``); ``False`` for what has no encoding."""
+    try:
+        return canonical_bytes(left) == canonical_bytes(right)
+    except (MediVoteError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def _check_complaint(rec: _Record, election_id: bytes, st: _ea._State) -> None:
+    """An election ended by a complaint: judge the complaint again, as a chain does before accepting it."""
+    config = rec.config
+    assert config is not None
+    problems = _ea._Problems()
+    verdict: str | None = None
+    complaint = rec.complaints[0] if rec.complaints else None
+    if complaint is None:
+        problems.append("the blocks hold no complaint")
+    else:
+        commitment = next((c for c in rec.commitments if c.index == complaint.dealer), None)
+        shares = next((m for m in rec.shares if m.dealer == complaint.dealer), None)
+        if rec.complaint_after_ready:
+            problems.append(
+                "the complaining trustee had already declared its shares good: no chain accepts "
+                "the complaint"
+            )
+        if commitment is None or shares is None:
+            problems.append(
+                "the trustee complained about had not published a commitment and shares: no "
+                "chain accepts the complaint"
+            )
+        else:
+            verdict = judge_complaint(
+                election_id,
+                config.threshold,
+                [trustee.transport_key for trustee in config.trustees],
+                commitment,
+                shares,
+                complaint,
+            )
+            if verdict is None:
+                problems.append(
+                    "the complaint cannot be judged (its proof fails, or the messages it is "
+                    "about do not verify): no chain accepts it, so the election did not fail by it"
+                )
+    if complaint is not None and verdict is not None and not problems.count:
+        rec.failure = {
+            "complainer": complaint.complainer,
+            "dealer": complaint.dealer,
+            "reason": "dkg_complaint",
+            "verdict": verdict,
+        }
+    st.settle(
+        "outcome.complaint",
+        problems,
+        "the complaint that ended the ceremony was judged again from the dealer's commitment "
+        f"and shares: decided against the {verdict} (either verdict ends the ceremony)",
+    )
+
+
+def _check_outcome(rec: _Record, meta: object, st: _ea._State, election_id: bytes) -> None:
+    """How the election ended, by the audit's replay, against the chain's record.
+
+    Every field of the record is worked out again from the blocks and
+    compared; a field the audit does not know fails the check.
+    """
     ending = {
         STATUS_TALLIED: f"the election was tallied at height {rec.finished_height}",
         STATUS_FAILED: (
@@ -1063,39 +1184,70 @@ def _check_outcome(rec: _Record, meta: object, st: _ea._State) -> None:
             f"the chain's record says it finished at height {meta.get('finished_height')!r:.40}, "
             f"the blocks say {rec.finished_height!r}"
         )
-    counts = {
+    if not _same_json(meta.get("deadlines"), rec.deadlines):
+        problems.append(
+            f"deadlines: the chain's record says {meta.get('deadlines')!r:.120}, the audit ran "
+            f"the timeline under {rec.deadlines!r}"
+        )
+    expected: dict[str, Any] = {
         "ballots": len(rec.ballots),
         "batches": len(rec.batches),
         "closed_height": rec.closed_height,
+        "combined": rec.combined,
         "created_height": rec.created_height,
+        "created_time_ms": rec.created_time_ms,
         "dkg_commits": len(rec.commitments),
         "dkg_complete": rec.dkg_complete,
         "dkg_hashes": len(rec.hashes),
         "dkg_ready": len(rec.ready),
         "dkg_shares": len(rec.shares),
+        "finished_height": rec.finished_height,
+        "positions": rec.positions,
         "ring_seed_shares": len(rec.seed_shares),
         "roll_count": len(rec.roll),
+        "roll_digest": None if rec.seal is None else rec.seal[0].hex(),
         "roll_sealed": rec.seal is not None,
+        "seed_start_height": rec.seed_start,
+        "status": rec.status,
     }
-    for name, value in counts.items():
-        if meta.get(name) != value or isinstance(meta.get(name), bool) != isinstance(value, bool):
-            problems.append(f"{name}: the chain's record says {meta.get(name)!r:.40}, the blocks give {value!r}")
-    if meta.get("deadlines") != rec.deadlines:
+    # What cannot always be worked out is compared whenever it can.  When it cannot,
+    # another check has failed already (the complaint, the ring seed, a ballot).
+    if rec.status != STATUS_FAILED:
+        expected["failure"] = None
+    elif rec.failure is not None:
+        expected["failure"] = rec.failure
+    if not rec.seed_made:
+        expected["ring_seed"], expected["ring_count"] = None, 0
+    elif st.ring_seed is not None and st.rings is not None:
+        expected["ring_seed"], expected["ring_count"] = st.ring_seed.hex(), len(st.rings)
+    try:
+        expected["ballot_digest"] = _ea.ballots_digest(election_id, rec.ballots).hex()
+    except (MediVoteError, TypeError, ValueError, AttributeError):
+        pass
+    for name in sorted(expected):
+        if name not in meta or not _same_json(meta[name], expected[name]):
+            problems.append(
+                f"{name}: the chain's record says {meta.get(name, 'nothing')!r:.60}, the blocks "
+                f"give {expected[name]!r:.60}"
+            )
+    unknown = sorted(str(name) for name in set(meta) - _META_KEYS)
+    if unknown:
         problems.append(
-            f"deadlines: the chain's record says {meta.get('deadlines')!r:.120}, the audit ran "
-            f"the timeline under {rec.deadlines!r}"
+            f"the chain's record has {len(unknown)} fields the audit does not know "
+            f"(first: {unknown[0]!r:.40})"
         )
-    if rec.seal is not None and meta.get("roll_digest") != rec.seal[0].hex():
-        problems.append("roll_digest: the chain's record differs from the digest in the seal")
-    if st.ring_seed is not None and meta.get("ring_seed") != st.ring_seed.hex():
-        problems.append("ring_seed: the chain's record differs from the seed the parts combine to")
     if rec.status == STATUS_SETUP or rec.status == STATUS_CLOSED:
         if problems.count:
             st.settle("outcome.status", problems, "")
         else:
             st.skip("outcome.status", f"{ending} at the last block of the transcript")
         return
-    st.settle("outcome.status", problems, f"{ending}, and the chain's record of it says the same")
+    st.settle(
+        "outcome.status",
+        problems,
+        f"{ending}, and all {len(_META_KEYS)} fields of the chain's record of it are the ones "
+        "worked out from the blocks",
+    )
 
 
 def _compare_published(config: ElectionConfig, published: object, st: _ea._State) -> dict[str, Any] | None:
@@ -1106,14 +1258,17 @@ def _compare_published(config: ElectionConfig, published: object, st: _ea._State
     if not isinstance(published, dict):
         st.skip("result.published", "the transcript carries no proof of the published result")
         return expected
+    # As JSON values at every depth: a matrix of true and false is not one of 1 and 0.
     different = sorted(
-        key for key in set(expected) | set(published) if expected.get(key, ...) != published.get(key, ...)
-        or type(expected.get(key)) is not type(published.get(key))
+        str(key)
+        for key in set(expected) | set(published)
+        if key not in expected or key not in published or not _same_json(expected[key], published[key])
     )
     if different:
         st.fail(
             "result.published",
-            "the published result differs from the recount in: " + ", ".join(different[:12]),
+            "the published result differs from the recount in: "
+            + ", ".join(f"{name!r:.40}" for name in different[:12]),
         )
     else:
         st.ok(
@@ -1144,12 +1299,18 @@ def audit_chain(
     params: AuditParams | None = None,
     *,
     deadlines: dict[str, int] | None = None,
+    expected_genesis_hash: bytes | None = None,
 ) -> ChainAuditReport:
     """Re-check one election from the chain's blocks.  Never raises.
 
     ``genesis`` is the genesis document: the decoded JSON object, or its
     canonical bytes.  The caller must have it from somewhere they trust; it
-    is the only thing the audit takes on trust.
+    is the only thing the audit takes on trust.  The report names it by its
+    hash (``genesis_hash``): "verified" means verified under that document,
+    and a chain made up together with its own genesis document verifies
+    under it like any other.  ``expected_genesis_hash`` (32 bytes), if given,
+    is the hash the caller knows the chain by: any other document fails
+    ``chain.genesis`` and nothing else is looked at.
 
     ``deadlines`` is for a chain that runs under other deadlines than
     :data:`DEFAULT_DEADLINES` (``{"ceremony", "decryption", "ring_seed"}``
@@ -1171,16 +1332,35 @@ def audit_chain(
     if not isinstance(parsed, _Genesis):
         st.fail("chain.genesis", str(parsed) if parsed else "the genesis document is unusable")
         return _finish(st, election_id, None, 0, None, None)
+    pinned = expected_genesis_hash is not None
+    if pinned and not (
+        isinstance(expected_genesis_hash, (bytes, bytearray))
+        and bytes(expected_genesis_hash) == parsed.hash
+    ):
+        wanted = (
+            bytes(expected_genesis_hash).hex()
+            if isinstance(expected_genesis_hash, (bytes, bytearray))
+            else "something that is not a hash"
+        )
+        st.fail(
+            "chain.genesis",
+            f"the genesis document given has the hash {parsed.hash.hex()}, not the expected "
+            f"{wanted:.128}: it is not the genesis document of the chain you mean",
+        )
+        return _finish(st, election_id, None, 0, None, None, genesis_hash=parsed.hash)
     st.ok(
         "chain.genesis",
-        f"chain {parsed.chain_id!r:.60}: {len(parsed.validators)} validators with a total "
+        f"genesis document {parsed.hash.hex()}"
+        + (" (the hash expected)" if pinned else " (compare this hash with the published one)")
+        + f", chain {parsed.chain_id!r:.60}: {len(parsed.validators)} validators with a total "
         f"voting power of {parsed.total_power}",
     )
     blocks = _guard(st, "chain", lambda: _check_chain(transcript, parsed, st))
     if not blocks:
         for name in ("chain.state", "record.create", "outcome.status"):
             st.skip(name, "needs a chain that verifies")
-        return _finish(st, election_id, None, len(transcript.blocks), None, None)
+        count = len(transcript.blocks) if isinstance(transcript.blocks, (tuple, list)) else 0
+        return _finish(st, election_id, None, count, None, None, genesis_hash=parsed.hash)
     last = blocks[-1]
 
     # What the chain's state says, proven under the last block's state root.
@@ -1212,60 +1392,107 @@ def audit_chain(
     rec = _guard(st, "record", lambda: _extract(blocks, election_id, parsed, st, limits))
     if not isinstance(rec, _Record) or rec.config is None:
         st.skip("outcome.status", "needs the election's transactions")
-        return _finish(st, election_id, None, last.height, None, published)
+        return _finish(st, election_id, None, last.height, None, published, genesis_hash=parsed.hash)
     config = rec.config
 
-    recomputed: dict[str, Any] | None = None
-    if rec.status == STATUS_FAILED:
-        st.ok(
-            "outcome.scope",
-            "the election failed before a result: nothing was counted, and the messages of "
-            "its unfinished steps were not re-verified",
-        )
-    else:
-        announced: AnnouncedResult | None = None
-        if isinstance(published, dict):
-            try:
-                announced = AnnouncedResult.from_chain_result(published)
-            except MediVoteError:
-                st.fail("result.announced", "the published result is not a result object")
-        digest = _unhex(meta.get("ballot_digest"), 32) if isinstance(meta, dict) else None
-        record = ElectionTranscript(
-            election=config,
-            dkg_commitments=tuple(rec.commitments),
-            dkg_shares=tuple(rec.shares),
-            dkg_complaints=tuple(rec.complaints),
-            roll=tuple(rec.roll),
-            ballots=tuple(rec.ballots),
-            decryption_batches=tuple(rec.batches),
-            result=announced,
-            roll_digest=None if rec.seal is None else rec.seal[0],
-            ballot_digest=digest,
-            dkg_hashes=tuple(rec.hashes),
-            dkg_salts=tuple(rec.salts),
-            ready_proofs=tuple(rec.ready),
-            ring_seed_shares=tuple(rec.seed_shares),
-        )
-        _ea._guarded(st, "definition", lambda: _ea._check_definition(record, st))
-        if st.election_id != election_id:
-            st.fail("definition.id", "the definition on the chain does not hash to the election id")
+    announced: AnnouncedResult | None = None
+    if isinstance(published, dict) and rec.status != STATUS_FAILED:
+        try:
+            announced = AnnouncedResult.from_chain_result(published)
+        except MediVoteError:
+            st.fail("result.announced", "the published result is not a result object")
+    digest = _unhex(meta.get("ballot_digest"), 32) if isinstance(meta, dict) else None
+    record = ElectionTranscript(
+        election=config,
+        dkg_commitments=tuple(rec.commitments),
+        dkg_shares=tuple(rec.shares),
+        dkg_complaints=tuple(rec.complaints),
+        roll=tuple(rec.roll),
+        ballots=tuple(rec.ballots),
+        decryption_batches=tuple(rec.batches),
+        result=announced,
+        roll_digest=None if rec.seal is None else rec.seal[0],
+        ballot_digest=digest,
+        dkg_hashes=tuple(rec.hashes),
+        dkg_salts=tuple(rec.salts),
+        ready_proofs=tuple(rec.ready),
+        ring_seed_shares=tuple(rec.seed_shares),
+    )
+
+    def roll_count() -> None:
+        if rec.seal is None:
+            return
+        if rec.seal[1] == len(rec.roll):
+            st.ok("roll.count", f"the roll was sealed with the count of its keys, {len(rec.roll)}")
         else:
+            st.fail(
+                "roll.count",
+                f"the roll was sealed with a count of {rec.seal[1]}, the chain holds {len(rec.roll)} keys",
+            )
+
+    recomputed: dict[str, Any] | None = None
+    scope: str | None = None
+    _ea._guarded(st, "definition", lambda: _ea._check_definition(record, st))
+    if st.election_id != election_id:
+        st.fail("definition.id", "the definition on the chain does not hash to the election id")
+    elif rec.status == STATUS_FAILED:
+        # No result exists.  Every step the election completed before it failed is
+        # verified in full, exactly as for an election that was counted; the step it
+        # failed in is incomplete by definition and its messages are only checked for
+        # who sent them, their order and their form (record.*, *.order above).
+        verified: list[str] = []
+        unverified: list[str] = []
+        if rec.failure_reason == "dkg_complaint":
+            _guard(st, "outcome", lambda: _check_complaint(rec, election_id, st))
+            verified.append("the complaint that ended the key ceremony")
+        if rec.dkg_complete:
             _ea._guarded(st, "ceremony", lambda: _ea._check_ceremony(record, st))
+            verified.append("the key ceremony")
+        elif rec.hashes or rec.commitments or rec.shares or rec.ready:
+            unverified.append("the proofs in the messages of the key ceremony, which was not completed")
+        if rec.dkg_complete and rec.seal is not None and rec.seed_made:
             _ea._guarded(st, "roll", lambda: _ea._check_roll(record, st))
-            if rec.seal is not None:
-                if rec.seal[1] == len(rec.roll):
-                    st.ok("roll.count", f"the roll was sealed with the count of its keys, {len(rec.roll)}")
-                else:
-                    st.fail(
-                        "roll.count",
-                        f"the roll was sealed with a count of {rec.seal[1]}, the chain holds {len(rec.roll)} keys",
-                    )
+            _guard(st, "roll", roll_count)
+            verified.append("the roll, the ring seed and the rings")
+        elif rec.roll or rec.seed_shares:
+            unverified.append(
+                "the proofs of possession of the keys on the roll and the parts of the ring "
+                "seed, which was never made"
+            )
+        if st.rings is not None and rec.closed_height is not None:
             _ea._guarded(st, "ballots", lambda: _ea._check_ballots(record, st, params))
-            _ea._guarded(st, "decryption", lambda: _ea._check_decryption(record, st, params))
-            _ea._guarded(st, "result", lambda: _ea._check_result(record, st, params))
-            recomputed = _guard(st, "result", lambda: _compare_published(config, published, st))
-    _guard(st, "outcome", lambda: _check_outcome(rec, meta, st))
-    return _finish(st, election_id, rec, last.height, recomputed, published)
+            verified.append(f"all {len(rec.ballots)} ballots")
+        elif rec.ballots:
+            unverified.append("the ballots")
+        if rec.batches:
+            unverified.append(
+                f"the {len(rec.batches)} decryption shares that were published (too few to "
+                "decrypt anything)"
+            )
+        scope = (
+            "this election FAILED and has no result: nothing was counted.  Verified: that the "
+            "blocks are the validators' chain, that the election failed for this reason at this "
+            "block, that the chain's record says the same, and in full "
+            + ("; ".join(verified) if verified else "no step, because none was completed")
+            + ".  NOT verified"
+            + (": " + "; ".join(unverified) if unverified else ": nothing that is on the chain")
+            + "."
+        )
+        st.ok("outcome.scope", scope)
+    else:
+        _ea._guarded(st, "ceremony", lambda: _ea._check_ceremony(record, st))
+        _ea._guarded(st, "roll", lambda: _ea._check_roll(record, st))
+        _guard(st, "roll", roll_count)
+        _ea._guarded(st, "ballots", lambda: _ea._check_ballots(record, st, params))
+        _ea._guarded(st, "decryption", lambda: _ea._check_decryption(record, st, params))
+        _ea._guarded(st, "result", lambda: _ea._check_result(record, st, params))
+        recomputed = _guard(st, "result", lambda: _compare_published(config, published, st))
+    _guard(st, "outcome", lambda: _check_outcome(rec, meta, st, election_id))
+    if rec.status == STATUS_FAILED and published is not None:
+        st.fail("outcome.result", "the chain's state holds a result for an election that failed")
+    return _finish(
+        st, election_id, rec, last.height, recomputed, published, genesis_hash=parsed.hash, scope=scope
+    )
 
 
 def _finish(
@@ -1275,6 +1502,9 @@ def _finish(
     height: int,
     recomputed: dict[str, Any] | None,
     published: object,
+    *,
+    genesis_hash: bytes | None = None,
+    scope: str | None = None,
 ) -> ChainAuditReport:
     checks = tuple(st.checks)
     if any(not check.passed and not check.skipped for check in checks):
@@ -1293,4 +1523,6 @@ def _finish(
         finished_height=None if rec is None else rec.finished_height,
         recomputed=recomputed,
         published=published if isinstance(published, dict) else None,
+        genesis_hash=genesis_hash,
+        scope=scope,
     )

@@ -11,18 +11,18 @@ before you rely on it:
 * **It must not be used for a real election.**  Use it to study, test and
   review the design.
 * **It is unfinished.**  The version is `2.0.0.dev0` and there is no
-  release.  The "Status" section of [`README.md`](README.md) lists what is
-  in the repository and tested and what is not.  In particular, nothing in
-  this tree runs an election on the chain, and there is no verifier.
+  release.  [`docs/STATUS.md`](docs/STATUS.md) says what is in the
+  repository, what "tested" means here, and the known limits.  It has never
+  run over a real network or in a real browser.
 * **Its elliptic-curve arithmetic is not constant time.**  The group
   operations are written in pure Python, and in JavaScript with `BigInt`.
   Their running time depends on secret values, so an attacker who can
   measure timing precisely may learn something about keys or nonces.  See
-  section 7.4 of [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+  section 4.4 of [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
-[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) says what each party can and
-cannot do, what is out of scope, and lists the known weaknesses in its
-section 8.
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) says what each attacker can
+and cannot do (section 2), what the system does not protect against
+(section 4), and lists the known weaknesses in its section 5.
 
 The code under `legacy/` is the previous implementation.  It is not used.
 [`docs/LEGACY_AUDIT.md`](docs/LEGACY_AUDIT.md) records why: it reports that
@@ -76,13 +76,18 @@ Reports of this kind are especially useful:
 * **Consensus:** a block becoming final without signatures from the quorum
   `Q = 2T // 3 + 1` of the total voting power `T`; a validator made to sign
   two different blocks at one height while its sign guard file is intact;
-  the chain halted or forked by less voting power than section 3.4 of
+  the chain halted or forked by less voting power than section 2 of
   `docs/THREAT_MODEL.md` says it takes.
 * **Input handling:** input that crashes or hangs a decoder, is accepted in
   more than one encoding, or passes a strict decoder with the wrong type or
   size.
 * **Keys and backups:** a weakness in how keys are protected at rest, or a
   backup that restores without being re-verified.
+* **The node:** a request or a peer that crashes a node, makes it use memory
+  or time without bound, or gets an answer past the checks of
+  `medivote/client/http.py` or the voting page.
+* **The auditor:** a transcript that `medivote audit verify` accepts for an
+  election that did not happen that way.
 * **Documentation that promises more than the code does.**
 
 ## What is out of scope
@@ -91,15 +96,15 @@ Reports of this kind are especially useful:
   `docs/LEGACY_AUDIT.md` and will not be fixed.  One exception: if you find a
   credential or personal data still present in the repository or its history
   that the audit record does not list, please report it privately.
-* **The known weaknesses** in section 8 of `docs/THREAT_MODEL.md` and the
-  out-of-scope items in its section 7, stated without a new attack.  A
+* **The known weaknesses** in section 5 of `docs/THREAT_MODEL.md` and the
+  items in its section 4, stated without a new attack.  A
   practical attack that uses one of them (for example a measured timing
   attack that recovers a key) is in scope.
 * **Vulnerabilities in dependencies** (Python itself, the `cryptography`
   package, OpenSSL, Node).  Report those to their own projects.  If MediVote
   uses a dependency in a way that makes a problem exploitable, that is in
   scope.
-* **Behaviour the threat model accepts.**  Section 3 of
+* **Behaviour the threat model accepts.**  Section 2 of
   `docs/THREAT_MODEL.md` lists what each party can do if it misbehaves, for
   example that a threshold of trustees can decrypt any single ballot, or
   that validators holding a third or more of the voting power can halt the

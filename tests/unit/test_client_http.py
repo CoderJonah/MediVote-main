@@ -99,7 +99,7 @@ class Net:
     were running when its data directory was made.
     """
 
-    def __init__(self, root, n=4, label="net", interval_ms=60):
+    def __init__(self, root, n=4, label="net", interval_ms=60, max_block_cost=None):
         self.root = root
         self.clock = Clock()
         self.chain_id = "actors-" + label
@@ -111,7 +111,7 @@ class Net:
             self.clock() - 1000,
             self.validators,
             (self.admin.public_key,),
-            ChainParams(block_interval_ms=interval_ms),
+            ChainParams(block_interval_ms=interval_ms, max_block_cost=max_block_cost),
         )
         self.genesis_path = str(root / "genesis.json")
         self.genesis.save(self.genesis_path)
@@ -809,13 +809,36 @@ def test_a_view_with_another_shape_or_about_another_election_is_refused(one, scr
         replay(one, scripted, {"/v1/elections": {"data": [{"election_id": eid}], "height": 1}}).elections()
 
 
-def test_a_transaction_that_is_still_pending_can_be_sent_again(one):
+def test_a_transaction_that_is_still_pending_can_be_sent_again(one, tmp_path):
     """A program that stopped after sending, before the block: it sends the same bytes again and waits."""
+    # Pending for certain: one validator of four makes no block, so what it took stays in its mempool.
+    lonely = Net(tmp_path, n=4, label="lonely").start(0)
+    try:
+        client = lonely.client()
+        waiting = txs.election_create(small_config(lonely, label="pending"), lonely.admin)
+        first = client.submit(waiting)
+        assert first == waiting.tx_id
+        for _ in range(3):
+            assert client.submit(waiting) == first  # taken again without a word
+        assert client.find_tx(first) is None
+        with pytest.raises(TxNotIncluded):
+            client.submit_and_wait(waiting, timeout_s=0.3, poll_s=0.05)
+    finally:
+        lonely.close()
+
+    # On a chain that makes a block every 60 ms the second sending finds the transaction in the mempool
+    # or, now and then, in a block already.  ``submit`` then says so ("already in a block", as its
+    # documentation has it) and nothing else; ``submit_and_wait`` gives the place either way.
     client = one.client()
-    config = small_config(one, label="pending")
-    tx = txs.election_create(config, one.admin)
+    tx = txs.election_create(small_config(one, label="pending"), one.admin)
     first = client.submit(tx)
-    assert client.submit(tx) == first  # still in the mempool, or in a block by now: no error either way
+    try:
+        assert client.submit(tx) == first
+    except TxRefused as refused:
+        assert "already in a block" in str(refused)
     where = client.submit_and_wait(tx)
     assert where.tx_id == first and where.verified
+    assert client.submit_and_wait(tx) == where
+    with pytest.raises(TxRefused, match="already in a block"):  # in a block for certain now
+        client.submit(tx)
     assert client.submit_and_wait(tx) == where

@@ -562,8 +562,19 @@ def test_validators_cannot_fail_an_election_by_recording_shorter_deadlines():
     report = failed(audit(forge_state(obj, world, meta), world), "outcome.status")
     detail = report.check("outcome.status").detail
     assert "deadlines" in detail and "'failed'" in detail and report.outcome == "setup"
-    # The auditor's own expectation is what counts: told to expect one block, the same record verifies.
-    told = audit_chain(ChainTranscript.from_obj(obj), genesis_obj(world), deadlines={**chain_audit.DEFAULT_DEADLINES, "ceremony": 1})
+    # The auditor's own expectation is what counts.  Told to expect one block, it agrees that the election
+    # failed, but (round 6) every field of the record is compared, and the forged failure record above is
+    # not the one a chain writes (it lacks the deadline's height and the four counts) ...
+    short = {**chain_audit.DEFAULT_DEADLINES, "ceremony": 1}
+    told = audit_chain(ChainTranscript.from_obj(obj), genesis_obj(world), deadlines=short)
+    assert told.failure_reason == "ceremony_deadline" and told.failed_names() == ("outcome.status",)
+    assert "failure:" in told.check("outcome.status").detail
+    # ... and with the record a chain under that deadline would have written, it verifies.
+    meta["failure"] = {
+        "deadline_height": 2, "dkg_commits": 0, "dkg_hashes": 3, "dkg_ready": 0, "dkg_shares": 0,
+        "reason": "ceremony_deadline",
+    }  # fmt: skip
+    told = audit_chain(ChainTranscript.from_obj(forge_state(obj, world, meta)), genesis_obj(world), deadlines=short)
     assert told.verdict == VERDICT_VERIFIED and told.failure_reason == "ceremony_deadline", told.summary()
 
 

@@ -912,10 +912,65 @@ default limit of 2000.
   decryption and is not charged to anything: 15 ms for 20,000 ballots of 4
   candidates, 0.17 s for 2,000 ballots of 64, 1.9 s for 20,000 ballots of 64
   (`condorcet_irv`).  So is the state root (0.14 s after 20,000 new keys).
+  * *The bound.*  One election has at most `MAX_ROLL_KEYS` (20,000) ballots
+    of at most `MAX_CANDIDATES` (64) candidates, so one count takes at most
+    the 1.9 s above (reference machine).  Nothing but `MAX_ACTIVE_ELECTIONS`
+    (64) bounds how many elections complete in one block, so the bound for
+    one block is 64 counts: about two minutes.
+  * *What a slow block does to the chain.*  A node executes a block once,
+    when it builds it or when it first checks it, and never again at the
+    commit.  A validator that has no proposal when its propose time-out
+    ends votes nil and the next round's proposer builds a new block.  The
+    time-outs grow by `delta_ms` with every round and have no ceiling, so
+    the height is decided in a round whose propose time-out is longer than
+    the block takes to build: with the default time-outs (3 s, 0.5 s more
+    each round) round 0 for a block of up to 3 s, and about round
+    `2 * (S - 3)` for one of `S` seconds (reasoned, not measured; nodes that
+    are still checking the block of the round before can make it later).
+    A round that fails costs its three time-outs (5 s + 1.5 s x round) and
+    at most one execution of the block its proposer built.
+  * *The worst block time.*  One election of the largest size: committed in
+    round 0, about 4 s after the round began (1.9 s to build, 1.9 s for the
+    others to check).  Sixty-four of them completing in one block: still
+    committed, but after some 240 rounds, which is most of a day in which
+    the chain decides nothing.  That takes the trustees of 64 full elections
+    sending their last parts for the same block; by cost a block has room
+    for them.  Counting in separate blocks would end it and is not done,
+    because it changes `finished_height`, which the audit recomputes
+    (section 5): a decision, see the round 6 report.
+  * While a node executes it answers nobody; peers that hear nothing from
+    it for four times `status_interval_ms` (8 s by default) drop the
+    connection and dial again.
+  * Test: `test_a_block_that_takes_longer_to_execute_than_the_timeouts_is_committed_and_the_chain_goes_on`
+    (four nodes; one block takes longer than the propose and the vote
+    time-outs together; it is committed in a later round, each node
+    executes each block once, and the chain goes on).
 * *Whoever sends a ballot.*  `ballot_cast` is unsigned.  A well-formed
   ballot that does not verify costs the node that checks it what a good one
-  costs (0.4 s for a 256-member ring) and its sender nothing; only the
-  node's own limits per peer bound that.
+  costs (0.4 s for a 256-member ring) and its sender nothing.  The handler
+  looks at what is cheap first (the election's status, the ring index, a
+  key image already used, strict decoding, the length of the signature
+  against the stored ring) and decodes the ring and checks the proofs last,
+  so only a ballot that is well-formed up to its proofs costs that much.
+  What bounds it:
+  * between two blocks a node validates new transactions for at most
+    `limits.tx_check_budget` units of work, whoever sends them, and answers
+    `503 mempool_full` with `Retry-After` after that;
+  * of that, its HTTP server gives one remote address at most one part in
+    `limits.tx_check_address_share` (default 4: a quarter).  An address
+    that has used its part gets the same `503` until the next block; the
+    others keep theirs.  The address is the one the connection comes from
+    (an IPv6 address counts by its /64).  `X-Forwarded-For` and the like
+    are not believed.  Connections from this machine (127.0.0.1, ::1) have
+    no share.
+  * **Behind a reverse proxy the shares do not tell clients apart.**  With
+    the proxy on the node's machine every client is 127.0.0.1 and nothing
+    is shared out; with the proxy on another machine all its clients are
+    one address with one share.  Either way the proxy has to limit
+    `POST /v1/txs` per client itself.
+  * A sender with as many addresses as the share is large (four) still
+    spends the whole budget.  Peers are bounded by the node's limits per
+    peer, as before.
 * *Caches.*  The figures assume cold caches; a node that has seen the
   transaction in its pool is faster, never slower.
 
@@ -955,12 +1010,12 @@ default limit of 2000.
 
 ## 12. Differences from the architecture document
 
-`docs/ARCHITECTURE.md` section 5 writes `dkg_share`; the type on the chain is
-`dkg_shares`.  There are ceremony transactions it does not have:
-`dkg_precommit` and `dkg_ready`; `dkg_commit` carries a salt; any judged
-complaint aborts the election, not only a valid one.  Rings are not assigned
-at `roll_seal` but by the trustees' `ring_seed_share`s after it.  Deadlines
-are constants in blocks, not part of the election definition.
+None known since round 6: `docs/ARCHITECTURE.md` section 5 was brought in
+line with this document.  It names the ceremony transactions as the chain has
+them (`dkg_precommit`, `dkg_commit`, `dkg_shares`, `dkg_ready`), says that any
+complaint that can be judged ends the ceremony, and puts the ring seed after
+`roll_seal`.  Where the two documents ever disagree about a transaction, this
+one describes the code.
 
 ## 13. What changed in round 4
 
@@ -998,3 +1053,25 @@ Nothing on the wire, in the state or in the views.  Additions only:
   before decoding the ring (an unsigned transaction could make a node decode
   511 points for nothing).
 * `roll_json` computes the digest of an unsealed roll without decoding it.
+
+## 15. What changed in round 6
+
+Nothing on the wire, in the state, in the views or in the costs.  For the
+node that runs the chain:
+
+* One remote address gets a share of the check budget (section 11, "Whoever
+  sends a ballot"): `limits.tx_check_address_share`, default 4.  A
+  configuration written before round 6 loads with the default.
+* An HTTP/1.1 request without `Host` is answered `400 bad_request` while the
+  node checks `Host` (it does while it listens on this machine only or has
+  host names configured, and not with the name `*`).  HTTP/1.0 without `Host`
+  is answered as before.
+* Closing a driver frees the validator's signing lock at once.
+* Stopping a node closes a connection that was accepted in the same moment
+  instead of leaving it half-built (Python 3.13 printed a traceback for it at
+  exit).
+* The bound of the end-of-block count and what a slow block does to the chain
+  are stated in section 11.
+* The plain-language account of a count takes candidate names of up to 100
+  characters, as long as a definition may make them (it was 80, and the
+  account of an election with a longer name could not be served).

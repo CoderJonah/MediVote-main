@@ -174,6 +174,11 @@ class Limits:
     that limit itself, one block's worth.  Beyond it a submission is answered "try again
     later" without being looked at, so that no stream of transactions, however costly
     each is to refuse, keeps the node from voting in time.
+
+    ``tx_check_address_share``: one remote address that is not this machine may use one
+    part in this many of that budget between two blocks (``medivote.node.rpc``, "One
+    client that uses the whole budget"); 1 means no limit per address.  A configuration
+    without the key (written before it existed) gets the default.
     """
 
     max_frame_bytes: int = 0
@@ -188,10 +193,12 @@ class Limits:
     snapshot_every: int = 1
     snapshots_kept: int = 2
     tx_check_budget: int = 0
+    tx_check_address_share: int = 4
 
     def __post_init__(self) -> None:
         bounds = {
             "tx_check_budget": (0, MAX_BLOCK_COST_LIMIT),
+            "tx_check_address_share": (1, 1_000_000),
             "max_frame_bytes": (0, 256 * 1024 * 1024),
             "max_peers": (1, 1024),
             "peer_queue": (1, 1_000_000),

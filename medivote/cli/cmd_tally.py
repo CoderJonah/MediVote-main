@@ -384,7 +384,7 @@ def register(subparsers: Subparsers) -> None:
         "cannot read (an unknown candidate, a candidate ranked twice, nothing between two '>'): the "
         "whole count fails with the line's number and no ballot is dropped silently; candidate names "
         "that are numbers or contain '>' or '#'; --analyze together with --report; with --report, "
-        "candidate names longer than 80 characters or with characters that cannot be printed.",
+        "candidate names longer than 100 characters or with characters that cannot be printed.",
         json_keys={
             "analysis": "null unless --analyze was given; then {agreement, comparison, margins, single_peaked, "
             "ties}, each the to_obj() of the medivote.tally function of that name (winner_agreement, "

@@ -937,8 +937,13 @@ class Boundaries:
 
     ``run(action, intruder, at)`` runs ``action()`` and, just before the ``at``-th instruction executed
     inside those functions, runs ``intruder()`` on the same thread: what a finalizer does, at a place of
-    our choosing.  It returns whether there was an ``at``-th instruction.  (The interpreter starts to
-    report instructions of a function only from its second call under a tracer, hence ``warm_up``.)
+    our choosing.  It returns whether there was an ``at``-th instruction.
+
+    When the interpreter starts to report a function's instructions differs between versions: from the
+    function's second call under a tracer on some, and on Python 3.12 only once a tracer is installed
+    again after a frame asked for them.  ``__enter__`` therefore runs ``warm_up`` until two runs in a row
+    report the same number of instructions, installing the tracer again in between, and fails with a
+    plain sentence where the interpreter never reports any.
     """
 
     def __init__(self, warm_up):
@@ -950,18 +955,30 @@ class Boundaries:
             )
         }
         self.at, self.seen, self.intruder, self.where = 0, 0, None, set()
+        self.reported = 0  # every instruction reported, whether or not an intruder is waiting
         self.warm_up = warm_up
 
     def __enter__(self):
         sys.settrace(self._tracer)
-        self.warm_up()
-        self.warm_up()
-        return self
+        last = -1
+        for _ in range(20):
+            before = self.reported
+            self.warm_up()
+            count = self.reported - before
+            if count and count == last:
+                return self
+            last = count
+            sys.settrace(None)
+            sys.settrace(self._tracer)
+        sys.settrace(None)
+        raise AssertionError("this interpreter does not report the lock table's instructions to a tracer")
 
     def __exit__(self, *exc_info):
         sys.settrace(None)
 
     def _inside(self, frame, event, arg):
+        if event == "opcode":
+            self.reported += 1
         if event == "opcode" and self.intruder is not None:
             self.seen += 1
             if self.seen == self.at:

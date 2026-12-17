@@ -8,7 +8,7 @@
 import { el, facts, fill, renderChecks, renderSections, say } from './ui/dom.mjs';
 import * as rank from './ui/ranking.mjs';
 import { agreementSentence, explainedResult, parseExplanation, summariseResult } from './ui/result.mjs';
-import { FlowError, VotingSession, decodeReceipt, encodeReceipt, explain } from './ui/session.mjs';
+import { FlowError, VotingSession, decodeReceipt, encodeReceipt, explain, platformProblem, refusedByNode } from './ui/session.mjs';
 
 export const KEY_FILE_NAME = 'medivote-voter-key.json';
 export const RECEIPT_FILE_NAME = 'medivote-receipt.json';
@@ -32,7 +32,8 @@ function browserEnvironment(doc) {
 
 export function start(doc, environment = browserEnvironment(doc)) {
   const $ = (id) => doc.getElementById(id);
-  const session = new VotingSession({ fetch: environment.fetch });
+  const platform = environment.platform ?? globalThis;
+  const session = new VotingSession({ fetch: environment.fetch, platform });
   let ranking = null; // a ui/ranking.mjs state, once an election is loaded
   let names = [];
   let allowTruncation = false;
@@ -44,25 +45,45 @@ export function start(doc, environment = browserEnvironment(doc)) {
 
   const buttons = ['connect-button', 'election-button', 'key-load-button', 'key-create-button', 'review-button', 'check-button', 'result-button'];
 
-  /** Run one step: show errors in the alert box, keep buttons from being pressed twice. */
+  // Without the browser's random numbers and cryptography the page does
+  // nothing at all, and says why: no button works, no listener is attached.
+  const cannotWork = platformProblem(platform);
+  if (cannotWork !== '') {
+    say($('error-box'), cannotWork);
+    for (const id of [...buttons, 'cast-button', 'key-forget-button', 'receipt-download-button']) $(id).disabled = true;
+    return session;
+  }
+
+  let busy = false;
+
+  /**
+   * Run one step: show errors in the alert box, and let one step run at a
+   * time (a press while another step is still running does nothing; the
+   * buttons are disabled meanwhile, this is for the press that gets through).
+   */
   async function step(status, working, action) {
+    if (busy) return;
+    busy = true;
     say($('error-box'), '');
     if (status) say(status, working);
     for (const id of buttons) $(id).disabled = true;
-    const castWas = $('cast-button').disabled;
     $('cast-button').disabled = true;
     try {
       await action();
     } catch (error) {
       if (status) say(status, '');
       say($('error-box'), explain(error));
-      $('cast-button').disabled = castWas;
     } finally {
+      busy = false;
       for (const id of buttons) $(id).disabled = false;
+      // "Cast" can be pressed exactly when a reviewed ballot is waiting and the box under it is ticked.
+      $('cast-button').disabled = !(session.pendingReceipt() !== null && $('confirm-final').checked && !$('confirm-final').disabled);
     }
   }
 
+  /** Clear the review.  The ballot it showed is thrown away with it: what is not on the screen is never cast. */
   function resetReview() {
+    session.discardBallot();
     fill($('review-output'));
     $('confirm-final').checked = false;
     $('confirm-final').disabled = true;
@@ -198,6 +219,10 @@ export function start(doc, environment = browserEnvironment(doc)) {
       lines.push(
         el(doc, 'p', eligible.onRoll ? `This key is on the voter roll. Your ballot will hide among ${eligible.ringSize} voters (ring ${eligible.ringIndex}).` : eligible.reason),
       );
+      // The rings were proved to be the chain's, and rings exist only once the roll is closed for good.
+      if (!eligible.onRoll && session.rings !== null) {
+        lines.push(el(doc, 'p', 'The voter roll of this election is closed: no key can be added to it any more, so this key cannot vote in this election. Sending its registration line to the registrar will not change that.'));
+      }
     } else {
       lines.push(el(doc, 'p', 'Load the election (step 2) to see the registration line and whether this key is on the roll.'));
     }
@@ -282,13 +307,31 @@ export function start(doc, environment = browserEnvironment(doc)) {
   );
 
   $('confirm-final').addEventListener('change', () => {
-    $('cast-button').disabled = !$('confirm-final').checked;
+    $('cast-button').disabled = busy || !$('confirm-final').checked || session.pendingReceipt() === null;
   });
 
   $('cast-button').addEventListener('click', () =>
     step($('cast-status'), 'Sending your ballot...', async () => {
       if (!$('confirm-final').checked) throw new FlowError('Tick the box above the button first.');
-      const receipt = await session.cast();
+      // The receipt is known before anything is sent.  If the node's answer gets lost,
+      // or the node refuses, it is the one thing that lets the voter find out where the
+      // ballot is; so it is put into step 6 first, and the message says what to do.
+      const pending = session.pendingReceipt();
+      let receipt;
+      try {
+        receipt = await session.cast();
+      } catch (error) {
+        // The node answered and refused (for example: this key has already voted): its words, and no
+        // receipt for a ballot it says it did not take.  A receipt already in step 6 stays there.
+        if (pending === null || refusedByNode(error)) throw error;
+        $('receipt-election').value = pending.electionId;
+        $('receipt-tx').value = pending.txId;
+        $('receipt-image').value = pending.keyImage;
+        throw new FlowError(
+          `${explain(error)} This page cannot tell from that whether your ballot is on the chain. Its receipt is filled in at step 6: press "Check that my ballot is on the chain" there. ` +
+            'If the ballot is found, you have voted and need do nothing more. If it is still not found after a minute, press "Cast my ballot" again: the same ballot is sent, and a key can never vote twice.',
+        );
+      }
       // The key has done its work: it does not stay in the page after the ballot is sent.
       // (If the ballot never reaches the chain, the key file opens it again.)
       session.forgetKey();
@@ -362,8 +405,16 @@ export function start(doc, environment = browserEnvironment(doc)) {
       fill($('agreement-output'));
       fill($('explanation-output'));
       say($('result-caption'), '');
-      const summary = await session.loadElection(session.election?.idHex ?? $('election-id').value);
+      // Loading the election again starts it afresh in the session: a ballot reviewed before is gone,
+      // so the review goes with it (and the ranking, when this is another election than the one ranked).
+      const before = session.election?.idHex ?? null;
+      resetReview();
+      const summary = await session.loadElection(before ?? $('election-id').value);
       showElection(summary);
+      if (ranking === null || before !== summary.idHex) {
+        ranking = rank.emptyRanking(names.length);
+        drawRanking();
+      }
       const result = summariseResult(summary.result, summary.candidates);
       if (!result.ok) {
         say($('result-output'), `${result.problem} The node reports the status: ${summary.status ?? 'unknown'}.`);

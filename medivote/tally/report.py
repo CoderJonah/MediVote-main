@@ -70,7 +70,9 @@ from .rules import RANKING_ONLY_RULES, RULES, TallyResult
 
 FORMAT_VERSION = 1
 TITLE = "How this election was counted"
-MAX_NAME_LENGTH = 80
+# As long as an election's definition may make a candidate's name (medivote/protocol/election.py,
+# MAX_NAME_CHARS): a result that the chain can store must be one that can be explained.
+MAX_NAME_LENGTH = 100
 MAX_TEXT_LENGTH = 8192
 MAX_SECTIONS = 16
 MAX_LINES = 256
