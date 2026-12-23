@@ -388,7 +388,7 @@ export function manage(site, id) {
     return { title, node };
   }
   const status = h('div', {});
-  const work = h('div', {});
+  const work = h('div', { class: 'columns' });
   let registrar = null; // the registrar's key while this screen is open
   let shown = '';
   let stage = '';
@@ -565,7 +565,7 @@ export function manage(site, id) {
     async () => {
       const view = await loadElectionView(site, id);
       draw(view);
-      return h('div', {}, h('header', { class: 'page-head' }, h('h1', { tabindex: '-1' }, title), h('p', { class: 'lead' }, `${view.config.title} · ${statusOf(view.status).label}`)), status, h('div', { class: 'columns' }, work));
+      return h('div', {}, h('header', { class: 'page-head' }, h('h1', { tabindex: '-1' }, title), h('p', { class: 'lead' }, `${view.config.title} · ${statusOf(view.status).label}`)), status, work);
     },
     'Loading the election…',
   ).then((worked) => {
@@ -599,7 +599,7 @@ export function keys(site) {
         const line = JSON.stringify({ name, sign_key: sign.publicHex, transport_key: transport.publicHex });
         return {
           files: [{ name: 'trustee-sign.key', bytes: await sign.encrypt(password) }, { name: 'trustee-transport.key', bytes: transport.file }],
-          after: () => h('div', {}, h('h3', {}, 'Send this line to the administrator'), h('p', {}, 'Nothing in it is secret.'), site.copyBlock(line, 'Trustee line', { multiline: true })),
+          after: () => h('div', {}, h('h2', {}, 'Send this line to the administrator'), h('p', {}, 'Nothing in it is secret.'), site.copyBlock(line, 'Trustee line', { multiline: true })),
         };
       },
     },

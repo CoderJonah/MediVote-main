@@ -281,7 +281,17 @@ function booth(site, id, summary) {
     try {
       receipt = await session.cast();
     } catch (error) {
-      if (pending === null || refusedByNode(error)) throw error; // the node answered and did not take it
+      if (pending === null) throw error;
+      if (refusedByNode(error)) {
+        // The node answered and did not take it.  Its own words, and what they mean most often.
+        if (here()) {
+          site.fill(
+            problems,
+            site.box('bad', 'The node did not take your ballot', h('p', {}, `It says: “${error.message}”`), /already/i.test(error.message) ? h('p', {}, 'A key can vote once. If you voted before, that ballot stands. ', site.link('Check it with your receipt', 'check')) : null),
+          );
+        }
+        return;
+      }
       keepReceipt(site, entry);
       if (here()) unsure(error, entry, problems);
       return;

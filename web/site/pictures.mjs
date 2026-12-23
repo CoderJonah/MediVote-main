@@ -45,7 +45,7 @@ export function versus(site, a, b, forA, forB) {
   const total = forA + forB;
   const share = total === 0 ? 50 : (100 * forA) / total;
   const winner = forA > forB ? 'a' : forB > forA ? 'b' : null;
-  const side = (name, count, key) => h('span', { class: `versus-side${winner === key ? ' versus-wins' : ''}` }, h('b', {}, name), ' ', h('span', { class: 'number' }, String(count)), winner === key ? h('span', { class: 'said' }, ' (wins)') : null);
+  const side = (name, count, key) => h('span', { class: `versus-side${winner === key ? ' versus-wins' : ''}` }, h('b', {}, `${name}:`), ' ', h('span', { class: 'number' }, String(count)), winner === key ? h('span', { class: 'said' }, ' (wins)') : null);
   return h(
     'li',
     { class: 'versus' },
@@ -69,7 +69,7 @@ export function comparisons(site, names, matrix, first = null) {
   const top = pairs.filter(([i]) => i === first);
   const rest = pairs.filter(([i]) => i !== first);
   if (top.length === 0 || rest.length === 0) return h('ul', { class: 'versus-list' }, pairs.map(row));
-  return h('div', {}, h('ul', { class: 'versus-list' }, top.map(row)), h('details', {}, h('summary', {}, `The other ${plural(rest.length, 'comparison')}`), h('ul', { class: 'versus-list' }, rest.map(row))));
+  return h('div', {}, h('ul', { class: 'versus-list' }, top.map(row)), h('details', {}, h('summary', {}, rest.length === 1 ? 'The other comparison' : `The other ${plural(rest.length, 'comparison')}`), h('ul', { class: 'versus-list' }, rest.map(row))));
 }
 
 /** The rounds of an instant runoff as a table, one row per choice. */

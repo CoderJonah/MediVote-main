@@ -11,7 +11,7 @@
 //
 // What "the page" means here: `start(document, environment)` of web/app.mjs is
 // what a browser runs.  It is run here unchanged, on the stand-in document of
-// fake_dom.mjs built from the index.html THE NODE SERVES, and every button is
+// fake_dom.mjs built from the plain.html THE NODE SERVES, and every button is
 // pressed through its listener.  The network is the real one (Node's fetch to
 // the node); a recorder in between writes down every request, and for the
 // steps that say so alters the node's answers the way a lying node would.
@@ -120,7 +120,7 @@ function recorder(tamperName = null, electionId = null) {
   assert.ok(tamperName === null || tamper, `no such lie: ${tamperName}`);
   const fetch = async (input, init = {}) => {
     const target = String(input);
-    assert.ok(target.startsWith(`${job.url}/`), `a request left the node's origin: ${target}`);
+    assert.ok(target.startsWith(`${job.url}/plain.html`), `a request left the node's origin: ${target}`);
     const path = target.slice(job.url.length);
     log.push({ method: init.method ?? 'GET', path, body: init.body ?? null, headers: init.headers ?? {}, credentials: init.credentials ?? null });
     const response = await realFetch(target, init);
@@ -160,10 +160,10 @@ function auditRequests(log) {
 let pageHtml = null;
 let served = null;
 
-/** index.html as the node serves it, with the headers it came with. */
+/** plain.html as the node serves it, with the headers it came with. */
 async function loadPage() {
   if (pageHtml !== null) return;
-  const response = await realFetch(`${job.url}/`);
+  const response = await realFetch(`${job.url}/plain.html`);
   const html = await response.text();
   served = {
     status: response.status,

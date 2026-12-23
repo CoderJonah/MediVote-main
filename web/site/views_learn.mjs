@@ -193,7 +193,7 @@ export function network(site) {
       return;
     }
     const { network: net } = site;
-    const height = h('span', {}, 'asking…');
+    const height = h('span', {}, h('span', { class: 'waiting' }, 'Asking the node…'));
     site.fill(
       place,
       site.isPractice ? h('p', {}, 'You are in practice. The chain runs inside this page: its four validators are made up, and one of them is switched off on purpose.') : null,
@@ -220,7 +220,7 @@ export function network(site) {
       const signed = checks.every((item) => item.ok === true);
       site.fill(height, `${status.height.toLocaleString('en-US')}, ${new Date(header.timeMs).toISOString().replace('T', ' ').slice(0, 19)} UTC. ${signed ? 'Signed by the validators.' : 'Its signatures could not be verified.'}`);
     };
-    ask().catch(() => site.fill(height, 'the node gives no answer'));
+    ask().catch(() => site.fill(height, 'The node gives no answer.'));
     site.poll(ask);
   };
   draw();
@@ -268,7 +268,7 @@ export function about(site) {
         : h('p', { class: 'lead' }, `${operator.name} runs this site.${operator.describesItself ? ` It describes itself as ${operator.describesItself}.` : ''}`),
       operator === null ? null : h('p', {}, 'Whoever runs a voting site may care who wins. So here is what depends on trusting them, and what does not.'),
       h('h2', {}, 'What the operator cannot do alone'),
-      h('ul', { class: 'ticks' }, h('li', {}, 'Change the choices, the dates or the counting rule of an election that exists.'), h('li', {}, 'Change or remove a ballot that is on the chain.'), h('li', {}, 'Cast a ballot with a key that is not on the voter list, or a second one with a key that is.')),
+      h('ul', { class: 'nots' }, h('li', {}, 'Change the choices, the dates or the counting rule of an election that exists.'), h('li', {}, 'Change or remove a ballot that is on the chain.'), h('li', {}, 'Cast a ballot with a key that is not on the voter list, or a second one with a key that is.')),
       h('p', { class: 'hint' }, 'The last two hold as long as other people run enough of the validators. The network screen lists them.'),
       h('h2', {}, 'What you have to trust, or check'),
       h(

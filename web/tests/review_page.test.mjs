@@ -33,7 +33,7 @@ import { FakeNode, reply } from './fake_node.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const web = join(here, '..');
-const HTML = readFileSync(join(web, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+const HTML = readFileSync(join(web, 'plain.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
 const PASSWORD = 'a long test password'; // protects test keys only
 const SMALL = { scryptN: 1024 };
 const ORIGIN = 'https://node.example';
@@ -289,7 +289,7 @@ function inspect(doc) {
     assert.ok(node instanceof FakeElement);
     assert.ok(TAGS.has(node.tagName), `the page made a <${node.tagName}>`);
     for (const [name, value] of Object.entries(node.attributes)) {
-      if (doc.fixed.get(node.attributes.id) === node) continue; // an element of index.html: its attributes are the file's
+      if (doc.fixed.get(node.attributes.id) === node) continue; // an element of plain.html: its attributes are the file's
       assert.ok(['id', 'class', 'type', 'scope'].includes(name), `the page set the attribute ${name}`);
       if (name === 'id') assert.match(value, /^(add|up|down|remove)-\d+$/);
       if (name === 'class') assert.ok(CLASSES.has(value), value);

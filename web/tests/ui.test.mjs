@@ -1,5 +1,5 @@
 // api.mjs (the node client and its light-client checks), the page's logic
-// (web/ui/*.mjs) and the page itself (index.html, app.mjs, style.css).
+// (web/ui/*.mjs) and the page itself (plain.html, app.mjs, style.css).
 //
 // No browser runs here.  The client is tested against a chain made by the
 // Python code (tests/vectors/ballot_v1.json, "chain") and against a small
@@ -882,7 +882,7 @@ test('flow: what cannot be verified is said, and a false or missing inclusion is
 
 // -- the page ------------------------------------------------------------------------------------------------
 
-const HTML = readFileSync(join(web, 'index.html'), 'utf8');
+const HTML = readFileSync(join(web, 'plain.html'), 'utf8');
 const CSS = readFileSync(join(web, 'style.css'), 'utf8');
 const APP = readFileSync(join(web, 'app.mjs'), 'utf8');
 const PAGE_SCRIPTS = new Map([
@@ -919,7 +919,7 @@ test('page: a strict Content-Security-Policy, no inline code and nothing from el
   // No address of another site anywhere in what the browser loads (the node's address is typed by the voter).
   const urls = /(?:https?:)?\/\/[a-z0-9]/i;
   const allowedExamples = /https:\/\/node\.example(:8443)?|https:\/\/node\.\.\./g;
-  assert.ok(!urls.test(HTML_NO_COMMENTS.replace(allowedExamples, '')), 'index.html');
+  assert.ok(!urls.test(HTML_NO_COMMENTS.replace(allowedExamples, '')), 'plain.html');
   assert.ok(!urls.test(CSS) && !/@import|url\(/i.test(CSS), 'style.css');
   for (const [name, source] of PAGE_SCRIPTS) assert.ok(!urls.test(withoutComments(source).replace(allowedExamples, '')), name);
   for (const [name, source] of MODULES) assert.ok(!urls.test(withoutComments(source).replace(allowedExamples, '')), name);
@@ -991,7 +991,7 @@ test('page: every control has a label and a type, steps are headed, and state is
   // State is never colour alone: the style sheet sets no colour of its own at all.
   assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(|\b(red|green|orange|yellow)\b/i.test(CSS.replace(/\/\*[\s\S]*?\*\//g, '')));
   assert.ok(/:focus-visible\s*{[^}]*outline/.test(CSS), 'a visible focus ring');
-  // Every id app.mjs asks for exists in index.html (or is made by app.mjs itself).
+  // Every id app.mjs asks for exists in plain.html (or is made by app.mjs itself).
   const dynamic = /^(add|up|down|remove)-/;
   const asked = new Set(Array.from(APP.matchAll(/\$\('([^']+)'\)/g), (m) => m[1]));
   for (const id of ['connect-button', 'election-button', 'key-load-button', 'key-create-button', 'review-button', 'check-button', 'result-button']) asked.add(id);

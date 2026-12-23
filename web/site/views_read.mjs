@@ -1,7 +1,7 @@
 // The screens for looking: the front page, the elections, one election, its
 // result, and its public record.
 
-import { agreementSentence, explainedResult, summariseResult } from '../ui/result.mjs';
+import { explainedResult, summariseResult } from '../ui/result.mjs';
 import { renderSections } from '../ui/dom.mjs';
 import { FlowError } from '../ui/session.mjs';
 import { combine } from '../js/medivote/api.mjs';
@@ -37,7 +37,6 @@ export function home(site) {
             h('h1', { tabindex: '-1' }, 'Ranked voting you can check yourself'),
             h('p', { class: 'lead' }, 'Put the choices in your order. Your ballot is sealed on your own device, and anyone can count the election again.'),
             h('div', { class: 'row' }, site.isPractice ? site.link('See the practice elections', 'elections', null, { class: 'button primary' }) : site.practiceButton('Try a practice election', toPractice), site.isPractice ? null : site.link('See elections', 'elections', null, { class: 'button' })),
-            h('p', { class: 'hero-note' }, 'Not ready for a real election: nobody outside the project has reviewed it. ', site.link('Read the limits', 'safety')),
           ),
           threeWaysPicture(site),
         ),
@@ -279,6 +278,22 @@ export async function openedRankings(client, id) {
   }
 }
 
+/** In a sentence or two: do the two best-known ways of counting pick the same choice, and which one decided? */
+export function agreement(raw, names) {
+  const name = (choice) => (Number.isSafeInteger(choice) ? (names[choice] ?? null) : null);
+  const winner = name(raw.winner);
+  const best = name(raw.condorcet_winner);
+  const runoff = name(raw.irv_winner);
+  const beats = best === null ? 'No choice beats all the others one to one.' : `${best} beats every other choice one to one.`;
+  let more = '';
+  if (runoff === null) more = 'There is no instant runoff to compare with, because this election never opens a single ranking.';
+  else if (runoff === best) more = 'An instant runoff picks it too.';
+  else if (runoff === winner) more = `${runoff} wins the instant runoff${best === null ? '' : ', which decides here'}.`;
+  else more = `An instant runoff of the same ballots would pick ${runoff}. The rule for this election was fixed before anyone voted.`;
+  const other = winner !== null && winner !== best && winner !== runoff ? ` This election's own rule picks ${winner}.` : '';
+  return `${beats} ${more}${other}`;
+}
+
 async function drawResult(site, id) {
   const { h } = site;
   const client = site.requireClient();
@@ -307,14 +322,14 @@ async function drawResult(site, id) {
         'section',
         { class: 'winner', 'aria-label': 'The winner' },
         h('span', { class: 'oval oval-filled', 'aria-hidden': 'true' }, '1'),
-        h('div', {}, h('p', { class: 'winner-name' }, names[winner]), h('p', {}, `Elected by: ${rule.name}. ${plural(raw.counted ?? raw.ballots, 'ballot')} counted${raw.spoiled > 0 ? `, ${raw.spoiled} could not be read as a ranking` : ''}.`)),
+        h('div', {}, h('p', { class: 'winner-name' }, names[winner]), h('p', {}, `Counting rule: ${rule.name}. ${plural(raw.counted ?? raw.ballots, 'ballot')} counted${raw.spoiled > 0 ? `, ${raw.spoiled} could not be read as a ranking` : ''}.`)),
       ),
     );
   }
   parts.push(...summary.warnings.map((text) => site.box('bad', 'Do not rely on this result', h('p', {}, text))));
   if (raw.ballots === 0) return h('div', {}, parts, h('p', {}, 'No ballots were cast.'));
   if (combine(proof) !== true) parts.push(site.box('warn', 'This result could not be verified', h('p', {}, "This page is taking the node's word for it. See the checks at the end.")));
-  parts.push(h('p', { class: 'agreement' }, agreementSentence(summary)));
+  parts.push(h('p', { class: 'agreement' }, agreement(raw, names)));
 
   // The explanation the node wrote, shown only when its numbers are the ones of this result.
   let explained = null;

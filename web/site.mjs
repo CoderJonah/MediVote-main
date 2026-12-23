@@ -108,7 +108,7 @@ export async function startSite(doc, environment = browserEnvironment(doc)) {
       $('strip'),
       site.isPractice
         ? h('div', { class: 'wrap' }, h('p', {}, h('b', {}, 'Practice.'), ' Made-up voters. Nothing counts, and nothing leaves this page.'), h('button', { type: 'button', class: 'strip-button', on: { click: async () => { await site.leavePractice(); site.go('home'); } } }, 'Leave'))
-        : h('div', { class: 'wrap' }, h('p', {}, h('b', {}, 'Test software.'), ' Nobody outside the project has reviewed it. ', site.link('What it cannot do', 'safety'))),
+        : h('div', { class: 'wrap' }, h('p', {}, h('b', {}, 'Test software.'), ' Not for real elections yet. ', site.link('What it cannot do', 'safety'))),
     );
     $('strip').classList.toggle('strip-practice', site.isPractice);
     const here = (name) => (name === current.name || (name === 'elections' && ['election', 'vote', 'register', 'result', 'record'].includes(current.name)) || (name === 'organize' && ['organize-new', 'manage', 'keys'].includes(current.name)) ? 'page' : null);

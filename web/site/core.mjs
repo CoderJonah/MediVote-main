@@ -273,6 +273,10 @@ export class Site {
         running = false;
         button.disabled = wasDisabled;
         if (working !== null) this.fill(button, label);
+        // A browser takes the focus away from a button that is disabled or gone; nobody should have to start at the top again.
+        if (this.doc.activeElement === null || this.doc.activeElement === this.doc.body) {
+          (button.isConnected ? button : this.doc.querySelector('#main h1'))?.focus({ preventScroll: true });
+        }
       }
     };
     button.addEventListener('click', press);

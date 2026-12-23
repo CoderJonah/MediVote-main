@@ -5,7 +5,7 @@ There is no browser here.  So one validator is started in this process on
 repository's ``web/`` as its static directory, and ``web/tests/live_voter.mjs``
 is run under Node.js against it.  That script runs the page's own entry point
 (``start`` of ``web/app.mjs``) on a stand-in document built from the
-``index.html`` the node serves, and presses the page's buttons.  Everything it
+``plain.html`` the node serves, and presses the page's buttons.  Everything it
 asks goes over real HTTP to the real routes.
 
 The story, in order (one scenario, run once per module; the tests below look
@@ -477,7 +477,7 @@ async def scenario(tmp: Path) -> dict[str, Any]:
             },
             "key_file_texts": {name: path.read_text() for name, path in key_files.items()},
             "genesis_hash": chain.genesis.hash().hex(),
-            "index_html": (WEB / "index.html").read_text(encoding="utf-8"),
+            "index_html": (WEB / "plain.html").read_text(encoding="utf-8"),
         }
     finally:
         await cluster.stop_all()

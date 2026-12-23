@@ -81,7 +81,7 @@ export class FakeDocument {
   write() {
     assert.fail('the page never writes markup into the document (document.write)');
   }
-  /** Every element there is: the ones of index.html, and every one the page ever made (shown now or not). */
+  /** Every element there is: the ones of plain.html, and every one the page ever made (shown now or not). */
   everyElement() {
     return [...this.fixed.values(), this.body, ...this.made];
   }
