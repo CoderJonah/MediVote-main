@@ -401,6 +401,9 @@ test('voting: rank, change, read back, cast, find, save, and check again', async
   await reader.press('Look for this ballot');
   await reader.press('Show the ranking on this ballot');
   assert.deepEqual(reader.doc.querySelectorAll('.ballot .choice-name').map((node) => node.textContent), ['Playground', 'Dog run']);
+  await reader.press('Forget these receipts');
+  reader.sees(/This page has forgotten them/);
+  assert.ok(reader.site.receipts.length === 0 && !/Dog run/.test(reader.text));
 });
 
 test('voting: an answer that is lost on the way leaves the voter with a receipt and no second vote', async () => {
@@ -601,7 +604,7 @@ test('keys: a trustee gets two files and one line to send', async () => {
   reader.sees(/Fill in the name first/);
   await reader.type('key-name', 'Ada');
   await reader.press('Make the key');
-  assert.deepEqual(reader.saved.map((item) => item.name), ['trustee-sign.key', 'trustee-transport.key']);
+  assert.deepEqual(reader.saved.map((item) => item.name), ['trustee-sign.json', 'trustee-transport.json']);
   const line = reader.doc.querySelector('.copy-block code').textContent;
   assert.equal(parseTrustees(line)[0].name, 'Ada');
   sound(reader, 'keys');

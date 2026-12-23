@@ -234,7 +234,7 @@ function electionForm(site) {
         h('p', {}, 'Save the definition and have the administrator run this on their own machine.'),
         site.button('Save the definition', () => site.save('election.json', bytes, file)),
         file,
-        site.copyBlock('medivote election create --node http://NODE:PORT --genesis genesis.json --config election.json --key-file admin.key', 'Command'),
+        site.copyBlock('medivote election create --node http://NODE:PORT --genesis genesis.json --config election.json --key-file admin-key.json', 'Command'),
       ),
     );
     review.querySelector('h2').focus();
@@ -550,7 +550,7 @@ export function manage(site, id) {
   const trusteeSection = (view) => {
     if (view.status === 'failed' || view.status === 'tallied') return null;
     const people = view.config.trustees;
-    const step = `medivote election trustee-step --node http://NODE:PORT --genesis genesis.json --election ${id} --key-file trustee-sign.key --transport-key-file trustee-transport.key --state-file trustee-state.json`;
+    const step = `medivote election trustee-step --node http://NODE:PORT --genesis genesis.json --election ${id} --key-file trustee-sign.json --transport-key-file trustee-transport.json --state-file trustee-state.json`;
     return h(
       'section',
       {},
@@ -602,7 +602,7 @@ export function keys(site) {
         const transport = await makeTransportKey(password);
         const line = JSON.stringify({ name, sign_key: sign.publicHex, transport_key: transport.publicHex });
         return {
-          files: [{ name: 'trustee-sign.key', bytes: await sign.encrypt(password) }, { name: 'trustee-transport.key', bytes: transport.file }],
+          files: [{ name: 'trustee-sign.json', bytes: await sign.encrypt(password) }, { name: 'trustee-transport.json', bytes: transport.file }],
           after: () => h('div', {}, h('h2', {}, 'Send this line to the administrator'), h('p', {}, 'Nothing in it is secret.'), site.copyBlock(line, 'Trustee line', { multiline: true })),
         };
       },
@@ -611,7 +611,7 @@ export function keys(site) {
   };
   async function signing(kind, password, label) {
     const key = await RoleKey.generate(kind);
-    return { files: [{ name: `${kind}.key`, bytes: await key.encrypt(password) }], after: () => site.copyBlock(key.publicHex, label) };
+    return { files: [{ name: `${kind}-key.json`, bytes: await key.encrypt(password) }], after: () => site.copyBlock(key.publicHex, label) };
   }
 
   const form = h('div', {});

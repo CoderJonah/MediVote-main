@@ -619,14 +619,18 @@ export function check(site) {
   const read = (text) => decodeReceipt(text.trim());
 
   if (site.receipts.length > 0) {
-    node.append(
-      h(
-        'section',
-        {},
+    const cast = h('section', {});
+    const drawCast = () =>
+      site.fill(
+        cast,
         h('h2', {}, 'Cast since you opened this page'),
+        site.receipts.length === 0 ? h('p', {}, 'This page has forgotten them.') : null,
         h('ul', { class: 'tickets' }, site.receipts.map((item) => h('li', { class: 'ticket' }, h('h3', {}, item.title), h('p', { class: 'ticket-facts' }, item.sure ? 'The node took this ballot.' : 'The answer of the node was lost.'), site.button('Look for this ballot', () => look(item.receipt), { primary: true })))),
-      ),
-    );
+        // On a shared device the next person should not find a receipt here.
+        site.receipts.length === 0 ? null : site.button('Forget these receipts', () => { site.receipts.length = 0; site.fill(answer); drawCast(); }, { small: true }),
+      );
+    drawCast();
+    node.append(cast);
   }
   const file = h('input', { id: 'receipt-file', type: 'file', accept: '.json,application/json' });
   const text = h('textarea', { id: 'receipt-text', rows: '4', spellcheck: 'false', autocapitalize: 'none', autocomplete: 'off' });

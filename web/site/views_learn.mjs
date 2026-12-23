@@ -292,7 +292,7 @@ export function about(site) {
       h('h2', {}, 'What this site keeps about you'),
       h('p', {}, 'The page sets no cookies, stores nothing in your browser, and loads nothing from other companies. The web server and the node can see your network address, as with any website.'),
       h('div', { class: 'row' }, source === null ? null : h('a', { href: source, rel: 'noreferrer noopener', class: 'button' }, 'Read the source code'), site.link('Test this device', 'device', null, { class: 'button' })),
-      h('p', { class: 'hint' }, 'There is also ', h('a', { href: 'plain.html' }, 'a plain voting page'), ' that does the same in one long form.'),
+      site.env.plainPage === false ? null : h('p', { class: 'hint' }, 'There is also ', h('a', { href: 'plain.html' }, 'a plain voting page'), ' that does the same in one long form.'),
     ),
   };
 }
