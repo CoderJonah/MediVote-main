@@ -138,7 +138,7 @@ export function phases(site, view) {
   const states = [
     ['The election is on the chain', 'done', `Its question, choices and counting rule cannot be changed any more.`],
     ['The trustees make the key', view.ceremonyComplete ? 'done' : 'now', view.ceremonyComplete ? `${plural(trustees, 'trustee')} made it together. Any ${config.threshold} of them can open the ballots.` : `${view.ready} of ${trustees} trustees have finished.`],
-    ['The voter list is closed', view.rollSealed ? 'done' : 'now', view.rollSealed ? `${plural(view.rollCount ?? 0, 'voter')} on the list${view.ringSizes.length > 0 ? `, in ${plural(view.ringSizes.length, 'group')}` : '. The groups are not made yet'}.` : `${plural(view.rollCount ?? 0, 'voter')} on the list so far.`],
+    ['The registrar fills and closes the voter list', view.rollSealed ? 'done' : 'now', view.rollSealed ? `${plural(view.rollCount ?? 0, 'voter')} on the list${view.ringSizes.length > 0 ? `, in ${plural(view.ringSizes.length, 'group')}` : '. The groups are not made yet'}.` : `${plural(view.rollCount ?? 0, 'voter')} on the list so far.`],
     ['Voting', status === 'open' ? 'now' : over ? 'done' : 'later', `${when(config.opensAtMs)} to ${when(config.closesAtMs)}.${view.ballotCount ? ` ${plural(view.ballotCount, 'ballot')} cast.` : ''}`],
     ['The trustees open the ballots', status === 'closed' ? 'now' : status === 'tallied' ? 'done' : 'later', status === 'closed' ? countingLine(view) : status === 'tallied' ? 'Done.' : `It takes ${config.threshold} of ${trustees} trustees.`],
     ['The result', status === 'tallied' ? 'done' : 'later', status === 'tallied' ? 'It is on the chain.' : 'The chain counts by itself once the ballots are open.'],

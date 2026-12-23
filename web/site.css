@@ -15,18 +15,19 @@
   --gold: #ffd700;
   --on-gold: #141414;
   --gold-tint: #fff6c2;
+  --gold-edge: #141414;
   --sans: "Helvetica Neue", Helvetica, Roboto, Arial, "Liberation Sans", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", "Liberation Mono", monospace;
   --gap: 1rem;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --paper: #1c1c1a; --ground: #111110; --ink: #f4f4ee; --soft: #b4b4a9; --hair: #44443e; --rule: #f4f4ee; --gold-tint: #3a3310;
+    --paper: #1c1c1a; --ground: #111110; --ink: #f4f4ee; --soft: #b4b4a9; --hair: #44443e; --rule: #f4f4ee; --gold-tint: #3a3310; --gold-edge: #ffd700;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #1c1c1a; --ground: #111110; --ink: #f4f4ee; --soft: #b4b4a9; --hair: #44443e; --rule: #f4f4ee; --gold-tint: #3a3310;
+  --paper: #1c1c1a; --ground: #111110; --ink: #f4f4ee; --soft: #b4b4a9; --hair: #44443e; --rule: #f4f4ee; --gold-tint: #3a3310; --gold-edge: #ffd700;
 }
 :root[data-theme="light"] { color-scheme: light; }
 
@@ -101,8 +102,7 @@ a:hover { text-decoration-color: currentColor; }
 .row { display: flex; flex-wrap: wrap; gap: 0.625rem; align-items: flex-start; margin: 1.125rem 0; }
 .button { display: inline-flex; align-items: center; justify-content: center; min-height: 2.875rem; padding: 0.5rem 1.125rem; font: inherit; font-weight: 700; line-height: 1.2; text-align: center; text-decoration: none; color: var(--ink); background: var(--paper); border: 2px solid var(--ink); border-radius: 999px; cursor: pointer; }
 .button:hover { background: var(--gold-tint); }
-.button.primary { background: var(--gold); color: var(--on-gold); border-color: var(--on-gold); }
-:root[data-theme="dark"] .button.primary { border-color: var(--gold); }
+.button.primary { background: var(--gold); color: var(--on-gold); border-color: var(--gold-edge); }
 .button.primary:hover { background: #ffe44d; }
 .button.small { min-height: 2.75rem; padding: 0.25rem 0.875rem; font-size: 0.9375rem; }
 .button[disabled], .move[disabled] { opacity: 0.45; cursor: default; }
@@ -155,7 +155,7 @@ thead th { border-bottom: 2px solid var(--ink); font-size: 0.875rem; vertical-al
 
 /* states of an election: a tag that says it */
 .status { display: inline-block; font-weight: 700; font-size: 0.9375rem; padding: 0.125rem 0.75rem; border: 2px solid var(--ink); border-radius: 999px; background: var(--paper); color: var(--ink); }
-.status-open { background: var(--gold); color: var(--on-gold); border-color: var(--on-gold); }
+.status-open { background: var(--gold); color: var(--on-gold); border-color: var(--gold-edge); }
 .status-tallied { background: var(--ink); color: var(--paper); }
 .status-failed { border-style: dashed; }
 
@@ -171,7 +171,7 @@ thead th { border-bottom: 2px solid var(--ink); font-size: 0.875rem; vertical-al
 .hero a:not(.button) { text-decoration-color: currentColor; }
 .hero .button { background: transparent; color: var(--on-gold); border-color: var(--on-gold); }
 .hero .button:hover { background: rgba(255, 255, 255, 0.4); }
-.hero .button.primary { background: var(--on-gold); color: #ffffff; }
+.hero .button.primary { background: var(--on-gold); color: #ffffff; border-color: var(--on-gold); }
 .hero .button.primary:hover { background: #333330; }
 .hero .button-problem { color: var(--ink); }
 .hero :focus-visible { outline-color: var(--on-gold); box-shadow: 0 0 0 2px #ffffff; }
