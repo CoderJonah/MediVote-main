@@ -51,7 +51,10 @@ WORKFLOW = ".github/workflows/ci.yml"
 BEING_WRITTEN: frozenset[str] = frozenset()
 
 #: Options of other programs that the documents show.
-OTHER_PROGRAMS_OPTIONS: frozenset[str] = frozenset({"--ignore-missing-imports", "--test"})
+OTHER_PROGRAMS_OPTIONS: frozenset[str] = frozenset({"--check", "--ignore-missing-imports", "--test"})
+
+#: Files an operator makes, which are therefore not in the repository.
+OPERATORS_FILES: frozenset[str] = frozenset({"config.json", "genesis.json"})
 
 #: Where a short name such as ``crypto/ring.py`` or ``consensus/wal.py`` is looked for.
 SEARCH_ROOTS: tuple[str, ...] = ("", "medivote", "medivote/chain", "docs", "web", "web/js/medivote", "tests", "tools")
@@ -237,7 +240,7 @@ def test_every_file_named_in_the_documents_exists() -> None:
                 if not _looks_like_a_path(word):
                     continue
                 checked += 1
-                if not (_exists(word) or word in tags or _is_being_written(word)):
+                if not (_exists(word) or word in tags or word in OPERATORS_FILES or _is_being_written(word)):
                     missing.append((name, word))
     assert checked > 300
     assert sorted(set(missing)) == []
