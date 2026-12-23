@@ -17,7 +17,7 @@ import { practiceControls } from './practice_controls.mjs';
 import { PRACTICE_RULES } from './practice.mjs';
 import { RoleKey, electionCreateTx, makeTransportKey, rollAddTx, rollSealTx } from './roles.mjs';
 import { listed, modeOf, plural, ruleOf, statusOf, when } from './words.mjs';
-import { loadElectionView, phases } from './views_read.mjs';
+import { glance, loadElectionView, phases } from './views_read.mjs';
 import { newKeyForm } from './views_vote.mjs';
 
 const ADD_AT_ONCE = 100; // roll entries in one transaction, as `medivote election roll-add` sends them
@@ -394,10 +394,8 @@ export function manage(site, id) {
   let stage = '';
   site.onLeave(() => { registrar = null; });
 
-  const signature = (view) => JSON.stringify([view.status, view.rollCount, view.rollSealed, view.ready, view.ceremonyComplete, view.ballotCount, view.decryption, view.batchTrustees, view.ringSizes.length]);
   const stageOf = (view) => JSON.stringify([view.status, view.rollSealed, view.ceremonyComplete, view.ringSizes.length > 0]);
   const draw = (view) => {
-    shown = signature(view);
     site.fill(status, practiceControls(site, id, refresh), h('section', {}, h('h2', {}, 'Where it stands'), phases(site, view), deadline(view)));
     // What is being typed is left alone unless the election moved on.
     if (stageOf(view) !== stage) {
@@ -407,8 +405,12 @@ export function manage(site, id) {
   };
   async function refresh() {
     const here = site.stillHere();
+    const seen = await glance(site, id);
+    if (!here() || seen === shown) return;
     const view = await loadElectionView(site, id);
-    if (here() && signature(view) !== shown) draw(view);
+    if (!here()) return;
+    shown = seen;
+    draw(view);
   }
 
   const deadline = (view) => {
@@ -560,16 +562,18 @@ export function manage(site, id) {
     );
   };
 
+  const here = site.stillHere();
   site.show(
     place,
     async () => {
+      shown = await glance(site, id);
       const view = await loadElectionView(site, id);
       draw(view);
       return h('div', {}, h('header', { class: 'page-head' }, h('h1', { tabindex: '-1' }, title), h('p', { class: 'lead' }, `${view.config.title} · ${statusOf(view.status).label}`)), status, work);
     },
     'Loading the election…',
   ).then((worked) => {
-    if (worked) site.poll(refresh);
+    if (worked && here()) site.poll(refresh);
   });
   return { title, node };
 }

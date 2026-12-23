@@ -15,7 +15,7 @@ import { PracticeNode } from './practice.mjs';
 import { plural, shortHex } from './words.mjs';
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const POLL_MS = 5000;
+const POLL_MS = 10000;
 
 /** `#vote-<id>` as `{name: 'vote', id}`; anything without an id as `{name, id: null}`. */
 export function parseRoute(hash) {
@@ -67,6 +67,7 @@ export class Site {
     this.kept = new Map(); // forms that keep what was typed while other screens are looked at
     this.cleanups = [];
     this.visit = 0;
+    this.silent = false; // the node has not answered the last few looks
   }
 
   get isPractice() {
@@ -199,21 +200,33 @@ export class Site {
   poll(task, everyMs = POLL_MS) {
     const here = this.stillHere();
     let timer = null;
+    let missed = 0;
+    const heard = (silent) => {
+      if (silent === this.silent) return;
+      this.silent = silent;
+      this.drawFrame?.();
+      this.announce(silent ? 'The node is not answering. What you see may be old.' : 'The node is answering again.');
+    };
     const next = () => {
       timer = this.env.setTimeout(async () => {
         if (!here()) return;
         if (!this.doc.hidden) {
           try {
             await task();
+            missed = 0;
           } catch (error) {
-            // A missed look is not worth a message: the next one comes in a moment.
+            missed += 1; // one missed look is not worth a message
           }
+          if (here()) heard(missed >= 3);
         }
         if (here()) next();
       }, everyMs);
     };
     next();
-    this.onLeave(() => this.env.clearTimeout(timer));
+    this.onLeave(() => {
+      this.env.clearTimeout(timer);
+      this.silent = false;
+    });
   }
 
   go(name, id = null) {
@@ -352,7 +365,12 @@ export class Site {
       }
       return true;
     } catch (error) {
-      if (here()) this.fill(place, this.problem(error, 'This could not be loaded'), this.button('Try again', () => this.show(place, load, waiting)));
+      if (here()) {
+        // A screen always has its heading, also when it has nothing else to show.
+        const heading = this.doc.querySelector('#main h1') ? null : this.heading('Something is missing here');
+        this.fill(place, heading, this.problem(error, 'This could not be loaded'), this.button('Try again', () => this.show(place, load, waiting)));
+        if (heading !== null && this.doc.activeElement === this.doc.getElementById('main')) heading.querySelector('h1').focus({ preventScroll: true });
+      }
       return false;
     }
   }
@@ -382,7 +400,7 @@ export class Site {
     const live = this.config.network !== null;
     return this.box(
       'note',
-      live ? 'The election network cannot be reached' : 'No election network is connected yet',
+      live ? 'This site could not connect to its election network' : 'No election network is connected yet',
       this.h('p', {}, live ? `${this.networkProblem} You can try again, or look around with practice elections.` : 'Try the practice elections: they run inside this page, with made-up voters, and nothing is sent anywhere.'),
       this.h('div', { class: 'row' }, this.practiceButton(), live ? this.button('Try again', () => this.connectConfigured()) : this.link('Connect to a node', 'network', null, { class: 'button' })),
     );

@@ -76,10 +76,10 @@ export function listed(items) {
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-/** Milliseconds since 1970 in the reader's own time zone and language habits. */
+/** Milliseconds since 1970 in the reader's own time zone, which is named. */
 export function when(ms) {
   if (!Number.isSafeInteger(ms) || ms < 0 || ms > 8.64e15) return 'an unknown time';
-  return new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ms));
+  return new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(new Date(ms));
 }
 
 /** "in 3 hours", "2 days ago", from `now`. */

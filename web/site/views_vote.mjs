@@ -112,7 +112,7 @@ function booth(site, id, summary) {
       },
       { primary: !site.isPractice, working: 'Opening your key…', problems },
     );
-    const own = h('div', {}, site.field('Your key file', file, 'The file you saved when you registered.'), site.field('Password of the key file', password), open, h('p', { class: 'hint' }, 'The key is opened on this device and is never sent. It is forgotten when you leave this screen.'));
+    const own = h('div', {}, site.field('Your key file', file, 'The file you saved when you registered.'), site.field('Password of the key file', password), open, h('p', { class: 'hint' }, 'The key is opened on this device and is never sent. It is forgotten when you leave this screen. ', site.link('What this page cannot protect', 'safety')));
     const spare = site.isPractice ? site.practice.sparesFor(id) : 0;
     const practice = site.isPractice
       ? h(
@@ -221,7 +221,7 @@ function booth(site, id, summary) {
 
   // 3. read it back
   async function askForReview() {
-    const waiting = step(2, h('p', { class: 'waiting', role: 'status' }, 'Sealing your ballot on this device…'));
+    const waiting = step(2, h('p', { class: 'waiting', role: 'status' }, 'Sealing your ballot on this device. This can take a moment…'));
     waiting.focus();
     const here = site.stillHere();
     await pause(site, 20); // let the browser draw the line above before the work starts

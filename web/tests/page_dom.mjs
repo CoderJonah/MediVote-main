@@ -258,7 +258,8 @@ export class Reader {
     this.moved = [];
     this.environment = {
       platform: globalThis,
-      setTimeout: (task, ms) => setTimeout(task, Math.min(ms, 20)), // waiting is shortened, never skipped
+      // Waiting is shortened, never skipped.  A watch that would go on for ever does not keep the tests running.
+      setTimeout: (task, ms) => (ms < 10000 ? setTimeout(task, Math.min(ms, 20)) : setTimeout(task, 20).unref()),
       clearTimeout: (timer) => clearTimeout(timer),
       readFile: async (file) => file.bytes,
       download: async (name, bytes) => (this.saved.push({ name, bytes }), true),

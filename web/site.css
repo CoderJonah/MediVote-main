@@ -38,7 +38,7 @@ main { flex: 1 0 auto; width: 100%; min-width: 0; outline: none; }
 .page { padding-top: 1.5rem; padding-bottom: 4rem; }
 .narrow { max-width: 42rem; }
 
-h1, h2, h3 { line-height: 1.12; text-wrap: balance; margin: 0; font-weight: 800; }
+h1, h2, h3 { line-height: 1.12; text-wrap: balance; overflow-wrap: anywhere; margin: 0; font-weight: 800; }
 h1 { font-size: clamp(2rem, 1.5rem + 2.6vw, 3.25rem); letter-spacing: -0.03em; }
 h2 { font-size: 1.5rem; letter-spacing: -0.02em; margin: 2.5rem 0 0.75rem; }
 h3 { font-size: 1.125rem; letter-spacing: -0.01em; margin: 1.5rem 0 0.375rem; }

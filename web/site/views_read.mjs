@@ -157,7 +157,23 @@ export function phases(site, view) {
 function countingLine(view) {
   const { combined, positions } = view.decryption;
   const { threshold } = view.config;
-  return combined === positions && positions > 0 ? 'All ballots are open. The count is in the next block.' : `${view.batchTrustees === null ? 'Some' : view.batchTrustees} of the ${threshold} trustees needed ${view.batchTrustees === 1 ? 'has' : 'have'} done their part.`;
+  if (combined === positions && positions > 0) return 'All ballots are open. The count is in the next block.';
+  if (view.batchTrustees === null) return `The trustees are sending their parts. ${combined.toLocaleString('en-US')} of ${positions.toLocaleString('en-US')} parts are complete.`;
+  return `${view.batchTrustees} of the ${threshold} trustees needed ${view.batchTrustees === 1 ? 'has' : 'have'} done their part.`;
+}
+
+const BATCHES = 100;
+
+/**
+ * What changes about an election while it is watched, as one string: the
+ * node's short summary, which is all that is asked for every few seconds.
+ * The screens load everything again, with the checks, when it changes.
+ */
+export async function glance(site, id) {
+  const { data } = await site.requireClient().view(`/v1/elections/${id}`);
+  const more = data.status === 'setup' && data.ceremony_complete !== true ? (await site.requireClient().electionView('ceremony', id)).data.ready : 0;
+  const parts = data.status === 'closed' ? (await site.requireClient().electionView('decryption', id, 0, 1)).data.batch_count : 0;
+  return JSON.stringify([data.status, data.ballot_count, data.roll_count, data.roll_sealed, data.ceremony_complete, data.ring_sizes?.length, data.decryption, more, parts]);
 }
 
 /** Everything the election screen and the organizer's screen show about an election. */
@@ -173,8 +189,9 @@ export async function loadElectionView(site, id) {
   else if (election.status === 'setup' || election.status === 'failed') ready = count((await client.electionView('ceremony', id)).data.ready);
   let batchTrustees = null;
   if (election.status === 'closed') {
-    const { data } = await client.electionView('decryption', id, 0, 100);
-    batchTrustees = Array.isArray(data.batches) ? new Set(data.batches.map((batch) => batch.trustee)).size : null;
+    const { data } = await client.electionView('decryption', id, 0, BATCHES);
+    // A full page is not all of them: then nothing is said about who has finished.
+    batchTrustees = Array.isArray(data.batches) && data.batches.length < BATCHES ? new Set(data.batches.map((batch) => batch.trustee)).size : null;
   }
   return {
     ...election,
@@ -196,19 +213,20 @@ export function election(site, id) {
   }
   let shown = '';
   const load = async () => {
+    const seen = await glance(site, id);
     const view = await loadElectionView(site, id);
-    shown = signature(view);
+    shown = seen;
     return draw(view);
   };
-  const signature = (view) => JSON.stringify([view.status, view.ballotCount, view.rollCount, view.rollSealed, view.ready, view.ceremonyComplete, view.decryption, view.batchTrustees]);
   const refresh = async () => {
     const here = site.stillHere();
+    const seen = await glance(site, id);
+    if (!here() || seen === shown) return;
     const view = await loadElectionView(site, id);
-    if (!here() || signature(view) === shown) return;
-    const before = shown;
-    shown = signature(view);
+    if (!here()) return;
+    shown = seen;
     site.fill(place, draw(view));
-    if (before !== '') site.announce(`Updated. ${statusOf(view.status).label}. ${plural(view.ballotCount ?? 0, 'ballot')}.`);
+    site.announce(`Updated. ${statusOf(view.status).label}. ${plural(view.ballotCount ?? 0, 'ballot')}.`);
   };
   function draw(view) {
     const { config, status } = view;
@@ -247,8 +265,9 @@ export function election(site, id) {
       ),
     );
   }
+  const here = site.stillHere();
   site.show(place, load, 'Loading the election…').then((worked) => {
-    if (worked) site.poll(refresh);
+    if (worked && here()) site.poll(refresh);
   });
   return { title: 'Election', node };
 }
@@ -460,7 +479,7 @@ export function record(site, id) {
     async () => {
       const client = site.requireClient();
       const view = await loadElectionView(site, id);
-      const [ceremony, roll, decryption] = await Promise.all([client.electionView('ceremony', id), client.view(`/v1/elections/${id}/roll?keys=0`), client.electionView('decryption', id, 0, 100)]);
+      const [ceremony, roll, decryption] = await Promise.all([client.electionView('ceremony', id), client.view(`/v1/elections/${id}/roll?keys=0`), client.electionView('decryption', id, 0, BATCHES)]);
       const trustees = Array.isArray(ceremony.data.trustees) ? ceremony.data.trustees : [];
       const openedBy = new Set((decryption.data.batches ?? []).map((batch) => batch.trustee));
       const yes = (value) => (value ? 'Yes' : 'No');

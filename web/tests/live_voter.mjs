@@ -120,7 +120,7 @@ function recorder(tamperName = null, electionId = null) {
   assert.ok(tamperName === null || tamper, `no such lie: ${tamperName}`);
   const fetch = async (input, init = {}) => {
     const target = String(input);
-    assert.ok(target.startsWith(`${job.url}/plain.html`), `a request left the node's origin: ${target}`);
+    assert.ok(target.startsWith(`${job.url}/`), `a request left the node's origin: ${target}`);
     const path = target.slice(job.url.length);
     log.push({ method: init.method ?? 'GET', path, body: init.body ?? null, headers: init.headers ?? {}, credentials: init.credentials ?? null });
     const response = await realFetch(target, init);

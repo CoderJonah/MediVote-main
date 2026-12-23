@@ -398,30 +398,34 @@ def modules_loaded_by(page):
     return found
 
 
-def test_every_module_the_page_imports_exists_and_is_served_as_javascript():
-    modules = modules_loaded_by("index.html")
-    assert {"app.mjs", "ui/dom.mjs", "ui/ranking.mjs", "ui/result.mjs", "ui/session.mjs"} <= set(modules)
-    assert {"js/medivote/api.mjs", "js/medivote/keyfile.mjs", "js/medivote/tallyview.mjs"} <= set(modules)
-    assert not any(name.startswith("tests/") for name in modules)  # the page runs no test code
+def test_every_module_a_page_imports_exists_and_is_served_as_javascript():
+    plain, site = modules_loaded_by("plain.html"), modules_loaded_by("index.html")
+    assert {"app.mjs", "ui/dom.mjs", "ui/ranking.mjs", "ui/result.mjs", "ui/session.mjs"} <= set(plain)
+    assert {"main.mjs", "site.mjs", "ui/dom.mjs", "ui/ranking.mjs", "ui/result.mjs", "ui/session.mjs"} <= set(site)
     files = StaticFiles(str(WEB))
-    for name, source in modules.items():
-        file = files.lookup("/" + name)
-        assert file is not None, name  # a module the node would answer 404 for stops the whole page
-        assert file.data == source.encode("utf-8"), name
-        # A browser refuses a module script that is not served as JavaScript (and nosniff forbids guessing).
-        assert file.content_type == "text/javascript; charset=utf-8", name
-    # Nothing under ui/ is left over: every file there is part of the page.
-    assert {p.relative_to(WEB).as_posix() for p in (WEB / "ui").iterdir()} <= set(modules)
-    html = files.lookup("/")
-    assert html is not None and html.content_type == "text/html; charset=utf-8"
-    assert html.data == (WEB / "index.html").read_bytes()
-    (sheet,) = re.findall(r'<link rel="stylesheet" href="([^"]+)">', without_comments(html.data.decode("utf-8")))
-    css = files.lookup("/" + sheet)
-    assert css is not None and css.content_type == "text/css; charset=utf-8"
+    for page, modules in (("plain.html", plain), ("index.html", site)):
+        assert {"js/medivote/api.mjs", "js/medivote/keyfile.mjs", "js/medivote/tallyview.mjs"} <= set(modules)
+        assert not any(name.startswith("tests/") for name in modules)  # a page runs no test code
+        for name, source in modules.items():
+            file = files.lookup("/" + name)
+            assert file is not None, name  # a module the node would answer 404 for stops the whole page
+            assert file.data == source.encode("utf-8"), name
+            # A browser refuses a module script that is not served as JavaScript (and nosniff forbids guessing).
+            assert file.content_type == "text/javascript; charset=utf-8", name
+        html = files.lookup("/" + page)
+        assert html is not None and html.content_type == "text/html; charset=utf-8"
+        assert html.data == (WEB / page).read_bytes()
+        (sheet,) = re.findall(r'<link rel="stylesheet" href="([^"]+)">', without_comments(html.data.decode("utf-8")))
+        css = files.lookup("/" + sheet)
+        assert css is not None and css.content_type == "text/css; charset=utf-8"
+    # Nothing under ui/ or site/ is left over: every file there is part of a page.
+    assert {p.relative_to(WEB).as_posix() for p in (WEB / "ui").iterdir()} <= set(plain)
+    assert {p.relative_to(WEB).as_posix() for p in (WEB / "site").iterdir()} <= set(site)
+    assert "app.mjs" not in site and not any(name.startswith("site") for name in plain)  # two pages, one voting session
 
 
 def test_every_element_the_page_script_asks_for_is_in_the_page():
-    html = without_comments((WEB / "index.html").read_text(encoding="utf-8"))
+    html = without_comments((WEB / "plain.html").read_text(encoding="utf-8"))
     ids = re.findall(r'\sid="([^"]*)"', html)
     assert len(ids) == len(set(ids)) and all(re.fullmatch(ID, value) for value in ids)  # an id names one element
     app = (WEB / "app.mjs").read_text(encoding="utf-8")
@@ -443,7 +447,7 @@ def test_every_element_the_page_script_asks_for_is_in_the_page():
     assert len(listed) == 7 and set(listed) <= set(ids)
     assert {"cast-button", "key-forget-button", "receipt-download-button"} <= set(ids)
     assert re.search(r"const \$ = \(id\) => doc\.getElementById\(id\);", app)
-    for name, source in modules_loaded_by("index.html").items():
+    for name, source in modules_loaded_by("plain.html").items():
         # No other way to find an element: nothing is looked up by a selector or a tag built from data.
         assert not re.search(r"querySelector|getElementsBy|\.forms\b|\.all\b", source), name
         assert name == "app.mjs" or "getElementById" not in source, name
@@ -455,8 +459,8 @@ def test_every_element_the_page_script_asks_for_is_in_the_page():
 
 
 def test_the_policy_allows_exactly_what_the_page_does():
-    html = without_comments((WEB / "index.html").read_text(encoding="utf-8"))
-    modules = modules_loaded_by("index.html")
+    html = without_comments((WEB / "plain.html").read_text(encoding="utf-8"))
+    modules = modules_loaded_by("plain.html")
     css = (WEB / "style.css").read_text(encoding="utf-8")
     (meta,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)
     for policy in (directives(meta), directives(STATIC_CSP)):
@@ -494,16 +498,57 @@ def test_the_policy_allows_exactly_what_the_page_does():
     assert blobs == ["app.mjs"] and modules["app.mjs"].count("createObjectURL") == 1 and "revokeObjectURL" in modules["app.mjs"]
     # No address of any other machine is in anything the browser loads, outside comments and two example texts.
     examples = re.compile(r"https://node\.example(:8443)?|https://node\.\.\.|'https:'|'http:'|https:// or http://")
-    for name, text in [("index.html", html), ("style.css", css), *modules.items()]:
+    for name, text in [("plain.html", html), ("style.css", css), *modules.items()]:
         code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
         code = re.sub(r"(?m)(^|\s)//.*$", "", code)
         assert not re.search(r"(?:https?:|wss?:|ftp:)?//[A-Za-z0-9\[]", examples.sub("", code)), name
 
 
+REFUSED = (
+    r"new\s+(Shared)?Worker\b", r"serviceWorker", r"\bWebSocket\b", r"\bEventSource\b", r"\bXMLHttpRequest\b", r"sendBeacon",
+    r"\bnew\s+Image\b", r"\bFontFace\b", r"\beval\s*\(", r"new\s+Function\b", r"setTimeout\(\s*['\"`]", r"setInterval\(\s*['\"`]",
+    r"\.style\b", r"\.cssText\b", r"setAttribute\(\s*'(style|on[a-z]+|src|srcdoc|action|formaction)'", r"createElement\(\s*'(script|style|link|iframe|img|form|base)'",
+    r"window\.open\b", r"\.submit\(\)",
+)  # fmt: skip
+
+
+def test_the_website_does_only_what_its_policy_allows():
+    """The same as for the plain page, for ``index.html`` and what it loads; the differences are written out."""
+    html = without_comments((WEB / "index.html").read_text(encoding="utf-8"))
+    modules = modules_loaded_by("index.html")
+    css = (WEB / "site.css").read_text(encoding="utf-8")
+    (meta,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)
+    (plain,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', (WEB / "plain.html").read_text(encoding="utf-8"))
+    assert meta == plain
+    assert not re.search(r"<(img|picture|svg|video|audio|source|track|iframe|frame|object|embed|form|base|style|canvas)\b", html, flags=re.I)
+    assert not re.search(r"\sstyle\s*=|\son[a-z]+\s*=|javascript:", html, flags=re.I)
+    assert not re.search(r"url\(|@import|@font-face|image-set\(", css, flags=re.I)
+    for name, source in modules.items():
+        code = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        code = re.sub(r"(?m)(^|\s)//.*$", "", code)
+        for pattern in REFUSED:
+            assert not re.search(pattern, code), (name, pattern)
+        # The browser itself is reached for in one place, ``browserEnvironment`` of site.mjs: requests (handed to the
+        # API client, and used for the site's own two files), the address after the #, saving a file, copying public text.
+        if name != "site.mjs":
+            assert not re.search(r"createObjectURL|\bnavigator\b|\blocation\b|\bhistory\b|globalThis\.(document|window)", code), name
+        for pattern in (r"localStorage", r"sessionStorage", r"indexedDB", r"\bcaches\b", r"\.cookie\b|cookieStore", r"\bconsole\b", r"postMessage", r"window\.name"):
+            assert not re.search(pattern, code), (name, pattern)
+    site = modules["site.mjs"]
+    assert re.findall(r"view\.location\.\w+", site) == ["view.location.origin", "view.location.hash", "view.location.hash", "view.location.hash"]
+    # What goes into the address is the name of a screen and an election's public id, made in one place.
+    core = modules["site/core.mjs"]
+    assert re.findall(r"\.env\.go\(([^;]*)\);", core) == ["routeTo(name, id)"]
+    # Copying is for public text: no module copies a key file, a password or a receipt.
+    for name, source in modules.items():
+        for call in re.findall(r"(?:site|this)\.copy(?:Block)?\(([^,)]*)", source):
+            assert not re.search(r"password|secret|bytes|receipt|seed", call, flags=re.I), (name, call)
+
+
 def test_the_page_code_has_nowhere_to_keep_a_secret_and_one_way_to_send_anything():
     """The voter's secret key lives in one private field of the session.  Nothing the page loads names a
     place that outlives the page (storage, cookies, the address bar, the console), so it cannot end up there."""
-    modules = modules_loaded_by("index.html")
+    modules = modules_loaded_by("plain.html")
     nowhere = (
         r"localStorage", r"sessionStorage", r"indexedDB", r"\bcaches\b", r"\bcookie", r"cookieStore", r"\bconsole\b",
         r"\bhistory\b", r"pushState", r"replaceState", r"location\.(assign|replace|reload|href|hash|search)\b",
