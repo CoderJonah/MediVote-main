@@ -44,6 +44,12 @@ export function readConfig(value) {
   };
 }
 
+/** What organizers need from a genesis file that `Genesis.decode` has already accepted. */
+function genesisDetails(bytes) {
+  const { admins, params } = JSON.parse(new TextDecoder().decode(bytes));
+  return { admins, workLimit: params.max_block_cost ?? params.max_txs_per_block };
+}
+
 export class Site {
   constructor(doc, environment) {
     this.doc = doc;
@@ -58,6 +64,7 @@ export class Site {
     this.listeners = new Set();
     this.spare = null; // the practice voter's key in use: {id, secret}
     this.receipts = []; // receipts of ballots cast since the page was opened
+    this.kept = new Map(); // forms that keep what was typed while other screens are looked at
     this.cleanups = [];
     this.visit = 0;
   }
@@ -107,7 +114,7 @@ export class Site {
       throw new FlowError('The genesis file does not have the fingerprint this site was set up with. Do not vote here until its operator has explained why.');
     }
     const node = await session.connect(address);
-    this.#adopt(session, null, { kind: 'live', name: name ?? genesis.chainId, chainId: genesis.chainId, fingerprint: genesis.hashHex, origin: node.origin });
+    this.#adopt(session, null, { kind: 'live', name: name ?? genesis.chainId, chainId: genesis.chainId, fingerprint: genesis.hashHex, origin: node.origin, ...genesisDetails(genesisBytes) });
   }
 
   async startPractice() {
@@ -118,7 +125,7 @@ export class Site {
     const session = new VotingSession({ fetch: node.fetch, platform: this.platform });
     const genesis = session.loadGenesis(node.genesisBytes);
     await session.connect(node.origin);
-    this.#adopt(session, node, { kind: 'practice', name: 'Practice', chainId: genesis.chainId, fingerprint: genesis.hashHex, origin: node.origin });
+    this.#adopt(session, node, { kind: 'practice', name: 'Practice', chainId: genesis.chainId, fingerprint: genesis.hashHex, origin: node.origin, ...genesisDetails(node.genesisBytes) });
   }
 
   /** Forget the practice chain and everything done on it, and go back to the site's own network, if any. */
@@ -135,6 +142,7 @@ export class Site {
     this.networkProblem = '';
     this.spare = null;
     this.receipts.length = 0;
+    this.kept.clear();
     if (network !== null) network.genesis = session.genesis;
     this.changed();
   }
@@ -142,6 +150,26 @@ export class Site {
   requireClient() {
     if (this.client === null) throw new FlowError('Connect to an election network first, or start practice.');
     return this.client;
+  }
+
+  /** Milliseconds since 1970: the practice chain keeps its own time, which jumps ahead. */
+  now() {
+    return this.isPractice ? Math.max(Date.now(), this.practice.timeMs) : Date.now();
+  }
+
+  /**
+   * Send a transaction and wait until it is in a block.  Being in a block is
+   * not yet having worked: the caller looks at the election afterwards.
+   */
+  async sendAndWait(tx) {
+    const client = this.requireClient();
+    const { txId } = await client.submitTx(tx);
+    for (let i = 0; i < 40; i++) {
+      const located = await client.tx(txId);
+      if (located.found) return located.height;
+      await new Promise((resolve) => this.env.setTimeout(resolve, 1500));
+    }
+    throw new FlowError('The node took this, but it is not in a block after a minute. Look at the election again before you send anything twice.');
   }
 
   /** Why this browser cannot vote, or ''. */
@@ -313,7 +341,11 @@ export class Site {
     this.fill(place, this.h('p', { class: 'waiting', role: 'status' }, waiting));
     try {
       const content = await load();
-      if (here()) this.fill(place, content);
+      if (here()) {
+        this.fill(place, content);
+        // The router left the focus on `main` when the screen had no heading yet.
+        if (this.doc.activeElement === this.doc.getElementById('main')) place.querySelector('h1')?.focus({ preventScroll: true });
+      }
       return true;
     } catch (error) {
       if (here()) this.fill(place, this.problem(error, 'This could not be loaded'), this.button('Try again', () => this.show(place, load, waiting)));

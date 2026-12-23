@@ -55,7 +55,7 @@ export const modeOf = (mode) => MODES[mode] ?? { name: String(mode), line: '' };
 /** The limits a voter or an organizer has to know, most serious first (docs/STATUS.md). */
 export const LIMITS = Object.freeze([
   ['It has had no outside review.', 'The people who wrote the software also wrote its tests. Nobody independent has audited it, so it must not be used for a real election yet.'],
-  ['You can prove how you voted.', 'Someone who has your key can find your ballot. That makes it possible to buy a vote or to force one.'],
+  ['You can prove how you voted.', 'Someone who has your key can find your ballot. So can someone who has your receipt, once an election that publishes rankings is counted. That makes it possible to buy a vote or to force one.'],
   ['The registrar decides who is on the voter list.', 'The software proves that a ballot came from a key on the list. It cannot tell whose key it is, or whether someone was left out.'],
   ['Enough trustees together can read every ballot.', 'Each election says how many it takes. They could do it before voting closes, and nobody would see it. They still cannot tell which voter in a group cast a ballot.'],
   ['One trustee can stop an election.', 'A trustee who reports a problem or stays silent while the key is made ends the election, and it has to be created again.'],
