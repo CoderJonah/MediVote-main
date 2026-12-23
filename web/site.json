@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "operator": {
+    "name": "The Median",
+    "describes_itself": "a political party for the middle"
+  },
+  "source": "https://github.com/CoderJonah/MediVote-main",
+  "network": null
+}
