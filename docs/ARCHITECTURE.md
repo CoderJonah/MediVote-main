@@ -260,7 +260,9 @@ medivote/node/
     service.py, aio.py           the node process
 medivote/cli/                    the `medivote` command: keys, genesis,
                                  node, election, tally, audit, store, backup
-web/index.html, app.mjs, ui/     the voting page
+web/index.html, site.mjs, site/  the website (WEBSITE.md)
+web/plain.html, app.mjs          the plain voting page
+web/ui/                          the voting flow both of them use
 web/js/medivote/                 JavaScript port of what a voter needs:
                                  codec, hash, group, sigma, elgamal,
                                  bitproof, kem, ring, merkle, election,

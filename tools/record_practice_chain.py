@@ -278,7 +278,7 @@ def practice_votes() -> dict[str, Vote]:
             rankings=spread((4, (2, 3, 1)), (3, (3, 2)), (3, (1, 2, 0, 3)), (2, (0, 1))),
         ),
         Vote(
-            "bus-shelter", "What colour should the bus shelters be?", ("Green", "Yellow", "Grey"),
+            "bus-shelter", "What color should the bus shelters be?", ("Green", "Yellow", "Grey"),
             "Called off. The trustees did not finish making the key before the opening time.",
             opens=t + 13 * DAY, closes=t + 15 * DAY, voters=4,
         ),

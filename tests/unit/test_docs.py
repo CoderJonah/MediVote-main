@@ -40,6 +40,7 @@ DOCUMENTS: tuple[str, ...] = (
     "docs/ARCHITECTURE.md",
     "docs/PROTOCOL.md",
     "docs/THREAT_MODEL.md",
+    "docs/WEBSITE.md",
     "docs/TALLY_RULES.md",
     "docs/STATUS.md",
 )

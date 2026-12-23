@@ -85,7 +85,7 @@ export function instantRunoff(rankings, n, order = null) {
 
 /**
  * Do all these rankings fit on a line with the choices in the order given
- * (each has one favourite and likes choices less the further they are from
+ * (each has one favorite and likes choices less the further they are from
  * it, on either side)?  Only complete rankings can be judged; with a short
  * one, or none at all, the answer is false.
  */
@@ -105,8 +105,8 @@ export function fitsOnALine(rankings, n) {
 }
 
 /**
- * The favourite of the voter in the middle when the voters are lined up by
- * their favourites, for `counts[i]` voters whose favourite is choice `i` of a
+ * The favorite of the voter in the middle when the voters are lined up by
+ * their favorites, for `counts[i]` voters whose favorite is choice `i` of a
  * line.  `{choice, voter, voters}` (`voter` is 1-based), or `null` for an even
  * number of voters whose middle two disagree, and for no voters.
  */

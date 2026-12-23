@@ -431,7 +431,7 @@ export class PracticeNode {
     if (this.#status(config, meta) !== 'open' || this.sparesFor(id) < 2) return false;
     const secret = this.#voters.get(id).pop();
     const rings = this.#get(id, 'rings').map((_, index) => this.#get(id, `ring/${pad(index, 8)}`).map((hex) => Point.fromHex(hex)));
-    const start = randomBytes(1)[0] % config.nCandidates; // a favourite, and then outwards from it along the list
+    const start = randomBytes(1)[0] % config.nCandidates; // a favorite, and then outwards from it along the list
     const ranking = Array.from({ length: config.nCandidates }, (_, i) => i).sort((a, b) => Math.abs(a - start) - Math.abs(b - start) || a - b);
     const ballot = await new VoterKey(scalarFromHex(secret)).castBallot(config, Point.fromHex(this.#get(id, 'key').election_key), rings, ranking);
     const tx = ballotTx(config.chainId, ballot.toObj());

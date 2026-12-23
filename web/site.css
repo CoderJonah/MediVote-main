@@ -270,7 +270,7 @@ thead th { border-bottom: 2px solid var(--ink); font-size: 0.875rem; vertical-al
 .choice-pick:hover { background: var(--gold-tint); }
 .choice-pick:hover .oval { background: var(--gold); }
 .choice-ranked { flex-wrap: wrap; }
-.moves { display: flex; gap: 0.25rem; margin-left: auto; }
+.moves { display: flex; flex: none; gap: 0.25rem; margin-left: auto; }
 .move { font: inherit; font-size: 1.25rem; font-weight: 700; line-height: 1; width: 2.75rem; height: 2.75rem; display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--hair); border-radius: 0.375rem; background: var(--paper); color: var(--ink); cursor: pointer; flex: none; }
 .move:hover:not([disabled]) { border-color: var(--ink); background: var(--gold-tint); }
 @media (max-width: 30rem) { .paper { padding-left: 1.625rem; padding-right: 0.5rem; } .paper::before { left: 0.375rem; } .paper .choice { gap: 0.375rem 0.625rem; } .moves { gap: 2px; } .moves .move { width: 2.5rem; } }

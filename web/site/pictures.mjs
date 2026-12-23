@@ -16,7 +16,7 @@ export function mark(site) {
 }
 
 /**
- * Voters standing on a line at their favourite.  `counts[i]` voters stand at
+ * Voters standing on a line at their favorite.  `counts[i]` voters stand at
  * `labels[i]`; `winner` is the marked stop; with `showMiddle` the voter in the
  * middle of the line is marked too.
  */
@@ -36,7 +36,7 @@ export function voterLine(site, { labels, counts, winner = null, showMiddle = fa
   });
   const said = labels.map((label, i) => `${label}: ${plural(counts[i], 'voter')}`).join(', ');
   const extra = `${winner === null ? '' : ` ${labels[winner]} wins.`}${middle === null ? '' : ` The voter in the middle prefers ${labels[middle.choice]}.`}`;
-  return h('div', { class: 'line', role: 'img', 'aria-label': `Voters by their favourite. ${said}.${extra}` }, stops);
+  return h('div', { class: 'line', role: 'img', 'aria-label': `Voters by their favorite. ${said}.${extra}` }, stops);
 }
 
 /** One comparison: two names, two numbers, and a bar split between them. */

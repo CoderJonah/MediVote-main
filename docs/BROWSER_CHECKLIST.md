@@ -1,9 +1,10 @@
-# Browser checklist for the voting page
+# Browser checklist for the website and the plain voting page
 
 The tests of this project run the page's code under Node.js with a stand-in for
 the browser's document. No test here has ever opened the page in a real browser.
 This list is what a person must check by hand, in each browser the election will
-support. It takes about ten minutes once a test node is running.
+support. It takes about twenty minutes once a test node is running.  Parts 1 to 5 are
+about the plain page (`web/plain.html`), part 6 about the website.
 
 Do it again after every change to anything under `web/`, to
 `medivote/node/static.py`, or to the headers in `medivote/node/rpc.py`.
@@ -22,13 +23,13 @@ what it must show. One line that fails is a reason not to use the page.
   tab open, and "Disable cache" switched off.
 
 In the table, "the address" means the node's address on this computer, for
-example `http://127.0.0.1:8443/`.
+example `http://127.0.0.1:8443/`. The plain page is at `plain.html` under it.
 
 ## Part 1: the page loads under its rules (2 minutes)
 
 | # | Do this | You must see |
 |---|---------|--------------|
-| 1 | Open the address. | The heading "MediVote: cast your ballot". The line "This page needs JavaScript modules…" is gone. The red error box is empty. |
+| 1 | Open `<the address>plain.html`. | The heading "MediVote: cast your ballot". The line "This page needs JavaScript modules…" is gone. The red error box is empty. |
 | 2 | Look at the Console. | No error and no warning. In particular no line that mentions "Content Security Policy", "refused to load", "refused to execute" or "MIME type". |
 | 3 | In the Network tab, click the first request (the page itself) and read the response headers. | `Content-Security-Policy` begins with `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'`, and contains `form-action 'none'` and `frame-ancestors 'none'`. `X-Content-Type-Options: nosniff`. `Cache-Control: no-store`. `Referrer-Policy: no-referrer`. |
 | 4 | Click a `.mjs` request and the `.css` request. | The same four headers on each. Content type `text/javascript; charset=utf-8` for `.mjs`, `text/css; charset=utf-8` for `.css`. Every request goes to the node's own address, none to another site. |
@@ -45,7 +46,7 @@ Only if the node is reachable from a second computer over `http://` (not
 
 | # | Do this | You must see |
 |---|---------|--------------|
-| 9 | From the second computer open `http://<name or number of the node>:<port>/`. | In the error box, a sentence that begins "This page does nothing" and says that the browser does not give the page its cryptography (crypto.subtle), that browsers give it only over https or on this computer itself, and to open the page over https. |
+| 9 | From the second computer open `http://<name or number of the node>:<port>/plain.html`. | In the error box, a sentence that begins "This page does nothing" and says that the browser does not give the page its cryptography (crypto.subtle), that browsers give it only over https or on this computer itself, and to open the page over https. |
 | 10 | Try every button on the page. | Every button is greyed out and does nothing. No request leaves the page (Network tab) when you click. |
 
 ## Part 3: one vote, with the mouse (3 minutes)
@@ -90,6 +91,25 @@ With NVDA or JAWS (Windows), VoiceOver (macOS, iOS) or TalkBack (Android).
 | 32 | Rank a candidate and move it. | Each button says what it does and to whom (for example "Move Ada up"). The new ranking sentence is read out. |
 | 33 | Review and cast a ballot. | The review is read out before you can cast. After casting, the sentence that the ballot was sent and taken is read out. |
 | 34 | Show a result. | The table is announced with its caption, and its row and column headings are read with each number. |
+
+## Part 6: the website (10 minutes)
+
+Open the address itself. Do lines 35 to 42 on a phone as well, upright.
+
+| # | Do this | You must see |
+|---|---------|--------------|
+| 35 | Look at the start page and the Console. | A gold band with a white (or, in dark mode, black) card that shows voters as dots. A strip at the top that says it is test software. No error in the Console. |
+| 36 | Press the three buttons on the card. | The marked time and the sentence under it change each time: 8 PM, 10 PM, 6 PM. |
+| 37 | Press "Try a practice election". | A list of seven elections and a dark strip that says "Practice". No request goes to `/v1/` (Network tab). |
+| 38 | Vote in the open one with "Use a practice voter's key". | Each press on a choice moves it up into the numbered list. The arrows change the order. After "Cast my ballot" a box says "Your ballot is on the chain". |
+| 39 | Press "Save my receipt", then load that file on "Check a ballot". | The browser saves one `.json` file. The same box appears again. |
+| 40 | Go back to the election, press "Close voting now", then "Let the trustees open the ballots", then "See the result". | A winner in a gold box, bars for each pair, and a table of rounds. "Count on this device" says "Same result". |
+| 41 | Turn the phone's or computer's dark mode on and off. | Every text stays readable, and nothing disappears. |
+| 42 | Make the window as narrow as 360 pixels, and zoom to 200 %. | No sideways scrolling, except inside tables. Every button can still be pressed. |
+| 43 | Open the menu with the keyboard, then press Escape. | It opens and closes, and the focus is back on the "Menu" button. |
+| 44 | With a screen reader, rank three choices. | Each button says what it does ("Rank Playground second", "Move Playground up"). The new ranking is read out after each press. |
+| 45 | Press "Leave", then open "Test this device" and start the test. | Four lines that begin with "Works", and "This device can vote". |
+| 46 | On a node with a network in `site.json`, open "The network". | The name and the fingerprint of the genesis file, and a block number that grows. Compare the fingerprint with the published one. |
 
 ## What the page cannot check, and where it differs from the command-line client
 

@@ -60,8 +60,9 @@ Then, as needed: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (the cryptography),
 [`docs/TALLY_RULES.md`](docs/TALLY_RULES.md) (the counting rules and how to
 choose one), [`docs/OPERATIONS.md`](docs/OPERATIONS.md) (keys, backups and
 restores), [`docs/AUDIT.md`](docs/AUDIT.md) (checking an election again),
-[`docs/BROWSER_CHECKLIST.md`](docs/BROWSER_CHECKLIST.md) (the voting page in
-real browsers), [`SECURITY.md`](SECURITY.md) and
+[`docs/WEBSITE.md`](docs/WEBSITE.md) (the website and how to put it online),
+[`docs/BROWSER_CHECKLIST.md`](docs/BROWSER_CHECKLIST.md) (both pages in real
+browsers), [`SECURITY.md`](SECURITY.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Repository layout
@@ -79,13 +80,14 @@ medivote/           the Python package
     audit/          the auditor
     backup/         archives, replication, restore
     cli/            the `medivote` command
-web/                the voting page (index.html, app.mjs, ui/, js/medivote/)
+web/                the website (index.html, site/), the plain voting page
+                    (plain.html, app.mjs), and what both use (ui/, js/medivote/)
 web/tests/          JavaScript tests (Node built-ins only)
 tests/unit/         Python unit tests
 tests/integration/  whole elections, also over several nodes
 tests/interop/      Python and JavaScript checked against each other
 tests/vectors/      test vectors shared by both
-tools/              test-vector generators, a benchmark
+tools/              test-vector generators, the practice chain, a benchmark
 docs/               the documents listed above
 legacy/             the old application; not used (see below)
 ```

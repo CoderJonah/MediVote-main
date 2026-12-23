@@ -28,7 +28,8 @@ step can be checked again later from the record alone.
   `election`, `tally`, `audit`, `store` and `backup` (`medivote/cli/`).
 * **Auditor:** checks an election again from the public record
   (`medivote/audit/`, `medivote audit export`, `medivote audit verify`).
-* **Voting page:** makes the ballot on the voter's own device (`web/`).
+* **Website:** makes the ballot on the voter's own device, and lets
+  administrators and registrars do their part ([`WEBSITE.md`](WEBSITE.md)).
 * **Backups:** encrypted, signed copies of a node, and a restore that checks
   the chain again (`medivote/backup/`).
 
@@ -42,8 +43,8 @@ step can be checked again later from the record alone.
   not an outside audit, and there has been none.
 * No real network: nodes have only talked to each other on one machine
   (`tests/integration/test_election_over_nodes.py`).
-* No real browser: the page's code runs in tests under Node with a stand-in
-  for the browser's document (`web/tests/fake_dom.mjs`).
+* No real browser: the website's code runs in tests under Node with a
+  stand-in for the browser's document (`web/tests/page_dom.mjs`).
 * The arithmetic is plain Python (and plain JavaScript on the page).  It is
   not constant time: how long it takes depends on secret numbers, and
   someone who can measure that closely may learn them.
@@ -91,7 +92,7 @@ step can be checked again later from the record alone.
 
 1. A voter can prove how they voted, so votes can be bought or forced: in
    `encrypted_ranking` mode by showing their key, which points to their
-   published ranking, and in `pairwise` mode with software that keeps the
+   published ranking (so does their receipt), and in `pairwise` mode with software that keeps the
    random numbers used to encrypt.
 2. The registrar alone decides who is on the list of voters, and can add
    keys of its own; nothing in the software checks who a key belongs to.
