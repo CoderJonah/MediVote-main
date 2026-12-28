@@ -8,8 +8,10 @@
 // everything the page verifies about the practice chain is really verified.
 //
 // What is only pretended is said wherever it is shown:
-// * the practice trustees act at once and this page holds their joint secret,
-//   which nobody may ever hold in a real election;
+// * the practice trustees make a real key with real messages, but this page
+//   plays all of them, so it could read every ballot, which nobody may ever be
+//   able to do in a real election.  A reader can take the chair of one of them
+//   (`takeChair`), and the others then wait for that one;
 // * time moves when a button is pressed;
 // * nothing is sent anywhere, and nothing is kept when the page is closed.
 //
@@ -21,12 +23,13 @@ import { RankedBallot, ballotContext, decodeRanking, verifyRankedBallot } from '
 import { canonicalBytes, fromHex, hashObj, taggedHash, toHex } from '../js/medivote/codec.mjs';
 import { ElectionConfig, MODE_ENCRYPTED_RANKING, ValidationError } from '../js/medivote/election.mjs';
 import { MediVoteError } from '../js/medivote/errors.mjs';
-import { Point, baseMul, randomBytes, randomScalar, scalarFromHex, scalarToHex } from '../js/medivote/group.mjs';
+import { Point, baseMul, hashToPoint, randomBytes, randomScalar, scalarFromHex, scalarToHex } from '../js/medivote/group.mjs';
 import { concatBytes, utf8 } from '../js/medivote/hash.mjs';
 import * as kem from '../js/medivote/kem.mjs';
 import { VoterKey } from '../js/medivote/keyfile.mjs';
 import { merkleProof, merkleRoot } from '../js/medivote/merkle.mjs';
 import { RollEntry, assignRings, rollDigest, rollKeyId, verifyPossession } from '../js/medivote/roll.mjs';
+import { DkgCommitment, TrusteeSession, ceremonyResult, combineShares, commitmentHash, decodeShares, ringSeed, ringSeedBase, verifyBatch, verifyCommitment, verifyReadyProof, verifyRingSeedShare, verifyShares } from '../js/medivote/trustee.mjs';
 import { Tx, ballotTx } from '../js/medivote/tx.mjs';
 import { headToHeadWinner, instantRunoff, pairwiseMatrix } from './count.mjs';
 import { RoleKey } from './roles.mjs';
@@ -35,6 +38,7 @@ import { RoleKey } from './roles.mjs';
 export const PRACTICE_ORIGIN = 'https' + '://practice.invalid';
 export const PRACTICE_RULES = Object.freeze(['condorcet_irv', 'irv']);
 const STEP_MS = 2000;
+const TRUSTEE_TXS = ['dkg_precommit', 'dkg_commit', 'dkg_shares', 'dkg_ready', 'ring_seed_share', 'decrypt_share'];
 
 const pad = (number, digits) => String(number).padStart(digits, '0');
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -52,7 +56,9 @@ export class PracticeNode {
   #state;
   #blocks;
   #validators;
-  #secrets;
+  #trustees; // [{name, key: RoleKey, secret}]: the practice trustees, all played by this page
+  #sessions; // election id -> Map(number of the trustee -> what they keep: the bytes, or the open TrusteeSession)
+  #chairs = new Map(); // election id -> the number of the trustee whose chair the reader took
   #leaves = null;
   #txs = new Map();
   #explanations;
@@ -68,11 +74,12 @@ export class PracticeNode {
     node.#state = new Map(Object.entries(data.state));
     node.#blocks = data.blocks.map((block) => ({ header: block.header, commit: block.commit, txs: null, list: block.txs }));
     node.#explanations = new Map(Object.entries(data.explanations));
-    node.#secrets = new Map(Object.entries(data.secrets.elections));
+    node.#sessions = new Map(Object.entries(data.secrets.sessions).map(([id, kept]) => [id, new Map(kept.map((hex, i) => [i + 1, fromHex(hex)]))]));
     node.#voters = new Map(Object.entries(data.secrets.voters).map(([id, keys]) => [id, [...keys]]));
     node.notes = new Map(data.elections.map((item) => [item.id, item.note]));
     node.slugs = new Map(data.elections.map((item) => [item.slug, item.id]));
-    node.trustees = data.secrets.trustees;
+    node.trustees = data.secrets.trustees.map(({ name, sign_key, transport_key }) => ({ name, sign_key, transport_key })); // the public part
+    node.#trustees = await Promise.all(data.secrets.trustees.map(async (item) => ({ name: item.name, key: await RoleKey.fromSeed('trustee-sign', fromHex(item.seed)), secret: scalarFromHex(item.transport_secret) })));
     node.#validators = await Promise.all(data.validators.map(async (item) => ({ publicHex: item.public_key, key: await importSeed(item.seed) })));
     node.admin = await RoleKey.fromSeed('admin', fromHex(data.secrets.admin));
     node.registrar = await RoleKey.fromSeed('registrar', fromHex(data.secrets.registrar));
@@ -175,9 +182,11 @@ export class PracticeNode {
       if (tx.type === 'election_create') this.#create(payload, signer);
       else if (tx.type === 'roll_add') this.#rollAdd(payload, signer);
       else if (tx.type === 'roll_seal') this.#rollSeal(payload, signer);
+      else if (TRUSTEE_TXS.includes(tx.type)) this.#trusteeTx(tx.type, payload, signer);
       else throw invalid('the practice node does not take this kind of transaction');
     }
     await this.#commit([tx]);
+    if (tx.type === 'decrypt_share') await this.#finish(payload.election_id);
     return { content_id: toHex(tx.contentId), tx_id: toHex(tx.txId) };
   }
 
@@ -274,49 +283,258 @@ export class PracticeNode {
     return [...this.#state.keys()].filter((key) => key.startsWith(prefix)).sort().map((key) => this.#state.get(key));
   }
 
-  // -- what only a practice chain can do -------------------------------------------------------
+  // -- the trustees' transactions, judged as medivote/election/handlers.py judges them --------------
 
-  /** What the pretend trustees can do now for this election: 'key', 'groups', 'count' or `null`. */
-  trusteesCan(id) {
+  #trusteeTx(type, payload, signer) {
+    const id = payload.election_id;
     const { config, meta } = this.#load(id);
-    const status = this.#status(config, meta);
-    if (status === 'setup' && !meta.dkg_complete) return 'key';
-    if (status === 'setup' && meta.roll_sealed && meta.ring_count === 0) return 'groups';
-    if (status === 'closed') return 'count';
-    return null;
-  }
+    const eid = config.electionId;
+    const n = config.trustees.length;
+    const index = config.trustees.findIndex((trustee) => toHex(trustee.signKey) === signer) + 1;
+    if (index === 0) throw invalid('the signer is not a trustee of this election');
+    const own = pad(index, 2);
+    const once = (name) => {
+      if (this.#get(id, `${name}/${own}`) !== undefined) throw invalid('this trustee has already done this step');
+    };
+    const need = (holds, message) => {
+      if (!holds) throw invalid(message);
+    };
+    if (type !== 'decrypt_share') need(meta.status === 'setup' && this.timeMs < config.opensAtMs, 'the setup phase ended at the election\'s opening time');
+    if (type.startsWith('dkg_')) need(!meta.dkg_complete, 'the key ceremony is already complete');
+    const transportKeys = config.trustees.map((trustee) => trustee.transportKey);
+    const pending = () => this.#get(id, 'dkg/keys').verification_keys.map((hex) => Point.fromHex(hex));
 
-  /** The pretend trustees do their next step, all at once. */
-  async trusteesAct(id) {
-    const what = this.trusteesCan(id);
-    if (what === 'key') await this.#makeKey(id);
-    else if (what === 'groups') await this.#makeGroups(id);
-    else if (what === 'count') await this.#count(id);
-    return what;
-  }
-
-  async #makeKey(id) {
-    const { config, meta } = this.#load(id);
-    const total = config.trustees.length;
-    if (!this.#secrets.has(id)) this.#secrets.set(id, scalarToHex(randomScalar()));
-    const pending = this.#get(id, 'dkg/keys') ?? { election_key: baseMul(scalarFromHex(this.#secrets.get(id))).toHex(), verification_keys: [] };
-    this.#set(id, 'key', pending);
-    for (let i = 1; i <= total; i++) if (this.#get(id, `dkg/ready/${pad(i, 2)}`) === undefined) this.#set(id, `dkg/ready/${pad(i, 2)}`, this.height + 1);
-    Object.assign(meta, { dkg_hashes: total, dkg_commits: total, dkg_shares: total, dkg_ready: total, dkg_complete: true });
-    if (meta.roll_sealed) meta.seed_start_height = this.height + 1;
+    if (type === 'dkg_precommit') {
+      once('dkg/hash');
+      fromHex(payload.commitment_hash, 32);
+      this.#set(id, `dkg/hash/${own}`, payload.commitment_hash);
+      meta.dkg_hashes += 1;
+    } else if (type === 'dkg_commit') {
+      once('dkg/commit');
+      need(meta.dkg_hashes === n, 'every trustee\'s commitment hash must be on the chain first');
+      const commitment = DkgCommitment.fromObj(payload.commitment);
+      need(commitment.index === index, 'a trustee may only publish its own commitment');
+      need(toHex(commitmentHash(eid, commitment, fromHex(payload.salt, 32))) === this.#get(id, `dkg/hash/${own}`), 'the commitment does not open the hash this trustee published');
+      need(verifyCommitment(eid, config.threshold, n, commitment), 'the DKG commitment does not verify');
+      this.#set(id, `dkg/commit/${own}`, commitment.toObj());
+      this.#set(id, `dkg/salt/${own}`, payload.salt);
+      meta.dkg_commits += 1;
+      if (meta.dkg_commits === n) {
+        const { electionKey, verificationKeys } = ceremonyResult(eid, config.threshold, n, this.#commitments(id, n));
+        this.#set(id, 'dkg/keys', { election_key: electionKey.toHex(), verification_keys: verificationKeys.map((key) => key.toHex()) });
+      }
+    } else if (type === 'dkg_shares') {
+      once('dkg/shares');
+      need(this.#get(id, `dkg/commit/${own}`) !== undefined, 'the trustee must publish its commitment before its shares');
+      const shares = decodeShares(payload.shares);
+      need(shares.dealer === index && verifyShares(eid, transportKeys, shares), 'the DKG shares message does not verify');
+      this.#set(id, `dkg/shares/${own}`, payload.shares);
+      meta.dkg_shares += 1;
+    } else if (type === 'dkg_ready') {
+      once('dkg/ready');
+      need(meta.dkg_commits === n && meta.dkg_shares === n, 'every trustee\'s commitment and shares must be on the chain first');
+      need(payload.proof?.index === index && verifyReadyProof(eid, pending(), payload.proof), 'the proof that the trustee holds its share does not verify');
+      this.#set(id, `dkg/ready/${own}`, this.height + 1);
+      this.#set(id, `dkg/proof/${own}`, payload.proof);
+      meta.dkg_ready += 1;
+      if (meta.dkg_ready === n) {
+        this.#set(id, 'key', copy(this.#get(id, 'dkg/keys')));
+        meta.dkg_complete = true;
+        if (meta.roll_sealed) meta.seed_start_height = this.height + 1;
+      }
+    } else if (type === 'ring_seed_share') {
+      once('seed/share');
+      need(meta.dkg_complete && meta.roll_sealed && meta.ring_seed === null, 'the ring seed needs a complete key ceremony and a sealed roll');
+      const digest = fromHex(meta.roll_digest);
+      need(payload.partial?.index === index && verifyRingSeedShare(eid, digest, pending(), payload.partial), 'the part of the ring seed does not verify');
+      this.#set(id, `seed/share/${own}`, payload.partial);
+      meta.ring_seed_shares += 1;
+      if (meta.ring_seed_shares === config.threshold) this.#makeGroups(id, config, meta);
+    } else {
+      need(meta.status === 'closed', 'decryption shares are accepted only while the election is closed');
+      this.#decryptShare(id, config, meta, index, payload.batch, pending());
+    }
     this.#set(id, 'meta', meta);
-    await this.#commit([]);
   }
 
-  async #makeGroups(id) {
-    const { config, meta } = this.#load(id);
-    const seed = randomBytes(32);
+  #commitments(id, n) {
+    return Array.from({ length: n }, (_, i) => DkgCommitment.fromObj(this.#get(id, `dkg/commit/${pad(i + 1, 2)}`)));
+  }
+
+  #makeGroups(id, config, meta) {
+    const partials = config.trustees.map((_, i) => this.#get(id, `seed/share/${pad(i + 1, 2)}`)).filter((item) => item !== undefined);
+    const { seed, point } = ringSeed(config.electionId, config.threshold, partials);
     const rings = assignRings(config.electionId, this.#rollKeys(id).map((hex) => Point.fromHex(hex)), config.ringSize, seed);
     rings.forEach((ring, index) => this.#set(id, `ring/${pad(index, 8)}`, ring.map((key) => key.toHex())));
     this.#set(id, 'rings', rings.map((ring) => ring.length));
-    Object.assign(meta, { ring_count: rings.length, ring_seed: toHex(seed), ring_seed_shares: config.threshold });
+    this.#set(id, 'seed', { base: ringSeedBase(config.electionId, fromHex(meta.roll_digest)).toHex(), height: this.height + 1, point: point.toHex(), seed: toHex(seed), used: partials.map((item) => item.index) });
+    Object.assign(meta, { ring_count: rings.length, ring_seed: toHex(seed) });
+  }
+
+  #decryptShare(id, config, meta, index, batch, keys) {
+    const bases = this.#get(id, 'bases/000000'); // a practice election never has more than one list of 512
+    const cover = this.#get(id, `cover/${pad(index, 2)}/000000`) ?? '0'.repeat(meta.positions);
+    const first = batch?.first_position;
+    const end = first + batch?.points?.length;
+    if (!Number.isSafeInteger(first) || first < 0 || !(end <= meta.positions)) throw invalid('the batch covers positions the election does not have');
+    if (cover.slice(first, end).includes('1')) throw invalid('this trustee has already covered one of these positions');
+    if (batch.trustee !== index || verifyBatch(config.electionId, keys[index - 1], bases.slice(first, end).map((hex) => Point.fromHex(hex)), batch) === null) throw invalid('the decryption batch does not verify');
+    const sequence = meta.batches;
+    this.#set(id, `batch/${pad(sequence, 8)}`, batch);
+    this.#set(id, `cover/${pad(index, 2)}/000000`, cover.slice(0, first) + '1'.repeat(end - first) + cover.slice(end));
+    meta.batches += 1;
+    const blank = (make) => Array.from({ length: meta.positions }, make);
+    const record = copy(this.#get(id, 'dec/000000') ?? { combined: blank(() => null), opened: blank(() => null), used: blank(() => []) });
+    for (let position = first; position < end; position++) {
+      const used = record.used[position];
+      if (used.length >= config.threshold) continue;
+      used.push(sequence);
+      if (used.length < config.threshold) continue;
+      const parts = used.map((number) => this.#get(id, `batch/${pad(number, 8)}`)).map((item) => [item.trustee, [Point.fromHex(item.points[position - item.first_position])]]);
+      record.combined[position] = combineShares(config.threshold, new Map(parts))[0].toHex();
+      meta.combined += 1;
+    }
+    this.#set(id, 'dec/000000', record);
+  }
+
+  /** What follows by itself once every position is opened: read the rankings and count them. */
+  async #finish(id) {
+    const { config, meta } = this.#load(id);
+    if (meta.status !== 'closed' || meta.combined < meta.positions) return;
+    const record = copy(this.#get(id, 'dec/000000'));
+    const key = Point.fromHex(this.#get(id, 'key').election_key);
+    for (let index = 0; index < meta.ballots; index++) {
+      const ballot = RankedBallot.fromObj(copy(this.#get(id, `ballot/${pad(index, 8)}`)), config);
+      let ranking = null;
+      try {
+        ranking = decodeRanking(await kem.openWithSharedPoint(key, Point.fromHex(record.combined[index + 1]), ballot.box, ballotContext(ballot.electionId, ballot.keyImage)), config);
+      } catch (error) {
+        if (!(error instanceof MediVoteError)) throw error;
+      }
+      record.opened[index + 1] = ranking ?? false;
+    }
+    this.#set(id, 'dec/000000', record);
+    const seed = toHex(taggedHash('medivote/election/tie-seed', config.electionId, Point.fromHex(record.combined[0]).toBytes()));
+    this.#set(id, 'result', practiceResult(config, record.opened.filter(Array.isArray), meta.ballots, seed));
+    Object.assign(meta, { status: 'tallied', finished_height: this.height + 1 });
     this.#set(id, 'meta', meta);
+    this.#state.delete(`index/active/${id}`);
     await this.#commit([]);
+  }
+
+  // -- what only a practice chain can do -------------------------------------------------------
+
+  /** The practice trustees of this election: `[{index, name, taken}]`; a trustee the reader wrote in is not one. */
+  practiceTrustees(id) {
+    const { config } = this.#load(id);
+    return config.trustees.flatMap((trustee, i) => (this.#playerOf(trustee) === undefined ? [] : [{ index: i + 1, name: trustee.name, taken: this.#chairs.get(id) === i + 1 }]));
+  }
+
+  #playerOf(trustee) {
+    return this.#trustees.find((player) => player.key.publicHex === toHex(trustee.signKey) && baseMul(player.secret).equals(trustee.transportKey));
+  }
+
+  /** Take the chair of a practice trustee: `{signKey, transportSecret, kept}`.  The others then leave room for them. */
+  takeChair(id, index) {
+    const player = this.#playerOf(this.#load(id).config.trustees[index - 1]);
+    if (player === undefined) throw new MediVoteError('This is not one of the practice trustees.');
+    this.#chairs.set(id, index);
+    // Nothing of this trustee is on the chain yet: the reader starts at the beginning, with a file of their own.
+    if (this.#get(id, `dkg/hash/${pad(index, 2)}`) === undefined) this.#sessions.get(id)?.delete(index);
+    const kept = this.#sessions.get(id)?.get(index);
+    return { signKey: player.key, transportSecret: player.secret, kept: kept instanceof TrusteeSession ? kept.exportSecret() : (kept ?? null) };
+  }
+
+  /** Leave it again; `kept` is what the trustee has to keep, so that the pretend one can go on. */
+  leaveChair(id, index, kept = null) {
+    if (this.#chairs.get(id) !== index) return;
+    this.#chairs.delete(id);
+    if (kept !== null) this.#keep(id, index, kept);
+  }
+
+  #keep(id, index, kept) {
+    if (!this.#sessions.has(id)) this.#sessions.set(id, new Map());
+    this.#sessions.get(id).set(index, kept);
+  }
+
+  /** What `player` keeps for this election, or `null` when the reader made that and has it. */
+  #sessionOf(id, config, index, player) {
+    let kept = this.#sessions.get(id)?.get(index);
+    if (kept instanceof TrusteeSession) return kept;
+    const seat = [config.electionId, config.threshold, config.trustees.map((trustee) => trustee.transportKey), index, player.secret];
+    if (kept === undefined) {
+      if (this.#get(id, `dkg/hash/${pad(index, 2)}`) !== undefined) return null;
+      kept = new TrusteeSession(...seat);
+    } else kept = TrusteeSession.restore(...seat, kept);
+    this.#keep(id, index, kept);
+    return kept;
+  }
+
+  /** What the pretend trustees send next: `{what, turns}`, each turn a step of one of them.  `turns` is empty while they wait. */
+  #due(id) {
+    const { config, meta } = this.#load(id);
+    const status = this.#status(config, meta);
+    const n = config.trustees.length;
+    const chair = this.#chairs.get(id) ?? null;
+    const has = (name, index) => this.#get(id, `${name}/${pad(index, 2)}`) !== undefined;
+    const players = config.trustees
+      .map((trustee, i) => ({ index: i + 1, player: this.#playerOf(trustee) }))
+      .filter(({ index, player }) => player !== undefined && index !== chair)
+      .map((seat) => ({ ...seat, session: this.#sessionOf(id, config, seat.index, seat.player) }))
+      .filter(({ session }) => session !== null);
+    const without = (name) => players.filter(({ index }) => !has(name, index));
+    // Where only some are needed, the reader's own part is waited for.
+    const some = (name, done) => without(name).slice(0, Math.max(0, config.threshold - done - (chair !== null && !has(name, chair) ? 1 : 0)));
+    const turn = (type, make) => ({ index, player, session }) => async () => player.key.signTx(config.chainId, type, { ...(await make(session, index)), election_id: id });
+    const received = async (session) => {
+      if (session.hasShare) return session;
+      const messages = config.trustees.map((_, i) => decodeShares(this.#get(id, `dkg/shares/${pad(i + 1, 2)}`)));
+      if ((await session.receive(this.#commitments(id, n), messages)).length > 0) throw new MediVoteError('A practice trustee found a bad piece.');
+      return session;
+    };
+    if (status === 'setup' && !meta.dkg_complete) {
+      const steps = [
+        [meta.dkg_hashes, 'dkg/hash', 'dkg_precommit', (session) => ({ commitment_hash: toHex(session.commitHash) })],
+        [meta.dkg_commits, 'dkg/commit', 'dkg_commit', (session) => ({ commitment: session.commitment.toObj(), salt: toHex(session.commitSalt) })],
+        [meta.dkg_shares, 'dkg/shares', 'dkg_shares', async (session) => ({ shares: await session.shares() })],
+        [meta.dkg_ready, 'dkg/ready', 'dkg_ready', async (session) => ({ proof: (await received(session)).readyProof() })],
+      ];
+      const [, name, type, make] = steps.find(([done]) => done < n);
+      return { what: 'key', turns: without(name).map(turn(type, make)) };
+    }
+    if (status === 'setup' && meta.roll_sealed && meta.ring_count === 0) {
+      return { what: 'groups', turns: some('seed/share', meta.ring_seed_shares).map(turn('ring_seed_share', async (session) => ({ partial: (await received(session)).ringSeedShare(fromHex(meta.roll_digest)) }))) };
+    }
+    if (status === 'closed') {
+      const covered = config.trustees.filter((_, i) => this.#get(id, `cover/${pad(i + 1, 2)}/000000`) !== undefined).length;
+      const free = players.filter(({ index }) => this.#get(id, `cover/${pad(index, 2)}/000000`) === undefined);
+      const room = chair !== null && this.#get(id, `cover/${pad(chair, 2)}/000000`) === undefined ? 1 : 0;
+      const bases = this.#get(id, 'bases/000000').map((hex) => Point.fromHex(hex));
+      return { what: 'count', turns: free.slice(0, Math.max(0, config.threshold - covered - room)).map(turn('decrypt_share', async (session) => ({ batch: (await received(session)).decryptionBatch(0, bases) }))) };
+    }
+    return { what: null, turns: [] };
+  }
+
+  /** What the pretend trustees can do now for this election: 'key', 'groups', 'count' or `null`. */
+  trusteesCan(id) {
+    const { what, turns } = this.#due(id);
+    return turns.length > 0 ? what : null;
+  }
+
+  /** The pretend trustees do what they can of the key, the groups or the count, one block for each round. */
+  async trusteesAct(id) {
+    const what = this.trusteesCan(id);
+    for (let due = this.#due(id); due.what === what && due.turns.length > 0; due = this.#due(id)) {
+      const txs = [];
+      for (const make of due.turns) {
+        const tx = await make();
+        this.#trusteeTx(tx.type, copy(tx.payload), toHex(tx.signer));
+        txs.push(tx);
+      }
+      await this.#commit(txs);
+      if (what === 'count') await this.#finish(id);
+    }
+    return what;
   }
 
   /** Move the practice clock to the opening time of this election.  Other elections see the same clock. */
@@ -361,36 +579,11 @@ export class PracticeNode {
       this.#state.delete(`index/active/${id}`);
     } else {
       const bases = [...this.#get(id, 'bases/000000')];
-      bases[0] = baseMul(randomScalar()).toHex();
+      bases[0] = hashToPoint('election/tie-break-base', config.electionId, fromHex(meta.ballot_digest)).toHex();
       this.#set(id, 'bases/000000', bases);
       Object.assign(meta, { status: 'closed', positions: bases.length });
     }
     this.#set(id, 'meta', meta);
-  }
-
-  async #count(id) {
-    const { config, meta } = this.#load(id);
-    const secret = scalarFromHex(this.#secrets.get(id));
-    const bases = this.#get(id, 'bases/000000');
-    const opened = [null];
-    for (let index = 0; index < meta.ballots; index++) {
-      const ballot = RankedBallot.fromObj(copy(this.#get(id, `ballot/${pad(index, 8)}`)), config);
-      let ranking = null;
-      try {
-        ranking = decodeRanking(await kem.openBox(secret, ballot.box, ballotContext(ballot.electionId, ballot.keyImage)), config);
-      } catch (error) {
-        if (!(error instanceof MediVoteError)) throw error;
-      }
-      opened.push(ranking ?? false);
-    }
-    const seed = toHex(taggedHash('medivote/practice/tie', fromHex(id), fromHex(meta.ballot_digest)));
-    this.#set(id, 'dec/000000', { combined: bases.map((hex) => Point.fromHex(hex).mul(secret).toHex()), opened, used: bases.map(() => []) });
-    const rankings = opened.filter(Array.isArray);
-    this.#set(id, 'result', practiceResult(config, rankings, meta.ballots, seed));
-    Object.assign(meta, { combined: bases.length, status: 'tallied', finished_height: this.height + 1 });
-    this.#set(id, 'meta', meta);
-    this.#state.delete(`index/active/${id}`);
-    await this.#commit([]);
   }
 
   /** Keys of practice voters who are on the roll of this election and have not voted: how many are left. */

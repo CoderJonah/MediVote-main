@@ -15,10 +15,13 @@ The story (one scenario, run once per module):
    administrator's key file (Python wrote that file).
 3. Site: four voters make their keys; the registrar opens a key file, adds
    the four and closes the list.
-4. Python: the trustees, whose part the site does not have.
+4. Trustee 1 does every step on the site.  Trustee 2 makes the election file
+   there and goes on with it in the code of the command (``actors.Trustee``),
+   which trustee 3 uses from the start.
 5. Site: the voters vote, find their ballots and save their receipts.  One
    tries to vote twice.
-6. Python: the trustees open the ballots.  Site: the result, counted again
+6. Trustee 1 opens the ballots on the site and trustee 2 with the command's
+   code.  Site: the result, counted again
    on the reader's side, and a receipt that leads to its ranking.
 
 The result on the chain must hold exactly the rankings pressed on the site.
@@ -41,18 +44,18 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from medivote import election
-from medivote.chain.tx import Tx
 from medivote.codec import canonical_bytes
-from medivote.crypto.group import base_mul
+from medivote.client.http import NodeClient
+from medivote.crypto.group import base_mul, scalar_to_bytes
 from medivote.crypto.keystore import MIN_SCRYPT_N, encrypt_key
 from medivote.crypto.sigs import SigningKey
 from medivote.election import queries
+from medivote.election.actors import Step, Trustee
 from medivote.node.routes import install_routes
 from medivote.node.service import Node
 from medivote.protocol.roll import RollEntry, verify_possession
 
 from ..unit.test_election_support import key
-from ..unit.test_node_routes import committed, post_tx
 from ..unit.test_node_support import PASSWORD, Cluster, wait_for
 from .test_web_against_node import CHAIN_ID, NODE, ROOT, WEB, Clock, LiveWorld, WebChain
 
@@ -63,6 +66,7 @@ CHOICES = ["Community garden", "Playground", "Skate park", "Dog run"]
 TITLE = "What should go on the empty lot?"
 RANKINGS = [[1, 0, 3, 2], [1, 2], [], [2, 1, 0, 3]]
 KEY_PASSWORD = "an organizer's password"
+SITE_PASSWORD = "a password for this test"  # what live_site.mjs types for a file made on the site
 
 
 def key_file(kind: str, signing: SigningKey) -> dict[str, str]:
@@ -120,10 +124,6 @@ async def scenario(tmp: Path) -> dict[str, Any]:
         world.node = node
         registrar, admin = key_file("registrar", world.registrar), key_file("admin", world.admin)
 
-        async def submit(*transactions: Tx) -> None:
-            for tx_id in [await post_tx(port, tx) for tx in transactions]:
-                await committed(port, tx_id)
-
         seen: dict[str, Any] = {}
         (seen["empty"],) = await run_site(tmp, "empty", url, {"kind": "look", "screens": [["home"], ["elections"], ["network"], ["about"]]})
 
@@ -154,12 +154,37 @@ async def scenario(tmp: Path) -> dict[str, Any]:
         (seen["roll"],) = await run_site(tmp, "roll", url, {"kind": "roll", "election": eid, "registrar_key": registrar, "stranger_key": stranger, "lines": lines})
 
         # 4. The trustees.
-        world.make_sessions()
-        for step in (world.tx_precommit, world.tx_commit, world.tx_shares):
-            await submit(*[step(i) for i in (1, 2, 3)])
-        assert world.receive_all() == [[], [], []]
-        await submit(*[world.tx_ready(i) for i in (1, 2, 3)])
-        await submit(*[world.tx_seed_share(i) for i in (1, 2)])
+        def trustee_keys(i: int) -> dict[str, str]:
+            secret = world.transport_secrets[i - 1]
+            transport = encrypt_key(scalar_to_bytes(secret), KEY_PASSWORD, kind="trustee-transport", public=base_mul(secret).to_hex(), scrypt_n=MIN_SCRYPT_N)
+            return {"sign": key_file("trustee-sign", world.trustee_keys[i - 1])["file"], "transport": canonical_bytes(transport).decode(), "password": KEY_PASSWORD}
+
+        async def on_site(i: int, *presses: str) -> None:
+            job = {"kind": "trustee", "election": eid, "keys": trustee_keys(i), "state": states.get(i), "presses": list(presses)}
+            (step,) = await run_site(tmp, f"trustee-{i}-{len(steps)}", url, job)
+            states[i] = step["state"]
+            steps.append(step)
+
+        def command(i: int, password: str) -> Trustee:
+            client = NodeClient("127.0.0.1", port, genesis=chain.genesis)
+            return Trustee(client, world.trustee_keys[i - 1], world.transport_secrets[i - 1], tmp / f"state-{i}.json", password, scrypt_n=MIN_SCRYPT_N)
+
+        async def by_command(*trustees: Trustee) -> list[list[Step]]:
+            return [await asyncio.to_thread(trustee.run, world.eid) for trustee in trustees]
+
+        states: dict[int, str] = {}
+        steps: list[dict[str, Any]] = []
+        await on_site(1, "Lock in my part")
+        await on_site(2, "Lock in my part")
+        (tmp / "state-2.json").write_text(states[2])
+        (tmp / "state-2.json").chmod(0o600)
+        two, three = command(2, SITE_PASSWORD), command(3, KEY_PASSWORD)
+        seen["command"] = await by_command(three, two)
+        await on_site(1, "Publish the public half", "Send the pieces", "Check them and prove my share")
+        await by_command(two, three)  # trustee 3 is the last to prove its share, and goes on to the voters' groups at once
+        assert world.meta()["dkg_complete"] and world.meta()["ring_seed_shares"] == 1
+        await on_site(1, "Add my part")
+        seen["trustee_steps"] = steps
         assert world.status() == "ready"
         early = {"kind": "vote", "election": eid, "key_file": seen["voters"][0]["key_file"], "ranking": [0], "choices": CHOICES}
         (seen["early"], seen["ready"]) = await run_site(tmp, "early", url, early, {"kind": "look", "screens": [["election", eid], ["manage", eid], ["result", eid], ["register", eid]]})
@@ -176,9 +201,9 @@ async def scenario(tmp: Path) -> dict[str, Any]:
         # 6. The count.
         clock.jump_to(config.closes_at_ms)
         await wait_for(lambda: world.status() == "closed", timeout=20.0, what="the election to close")
-        await submit(world.tx_decrypt(1))
+        await on_site(1, "Open my part of the ballots")
         (seen["closed"],) = await run_site(tmp, "closed", url, {"kind": "look", "screens": [["election", eid], ["vote", eid], ["manage", eid]]})
-        await submit(world.tx_decrypt(2))
+        await by_command(two)
         await wait_for(lambda: world.status() == "tallied", what="the tally")
         receipt = seen["votes"][0]["receipt_file"]
         (seen["result"], seen["check"], seen["tallied"]) = await run_site(
@@ -261,3 +286,23 @@ def test_the_result_is_what_was_pressed_and_the_site_counts_the_same(seen: dict[
     # The receipt leads its holder to the ranking, as the site warns.
     assert seen["check"]["opened"] == [CHOICES[choice] for choice in RANKINGS[0]]
     assert "Keep the receipt to yourself" in seen["votes"][0]["after"]
+
+
+def test_a_trustee_can_do_every_step_on_their_own_computers_page(seen: dict[str, Any]) -> None:
+    first, second, key_steps, groups, opening = seen["trustee_steps"]
+    assert "The other trustees still have to take their first step. 1 of 3 are done." in first["seen"][0]
+    assert "2 of 3 are done" in second["seen"][0]
+    for step in seen["trustee_steps"]:
+        assert step["passwords_left"] == []
+        record = json.loads(step["state"])
+        assert record["kind"] == "trustee-session" and record["public"].startswith("election ")
+    assert "Check the pieces you got" in key_steps["seen"][1]
+    assert "1 of 3 are done" in key_steps["seen"][2]
+    assert "You are needed again when voting is over" in groups["seen"][0]
+    assert "Your part is on the chain." in opening["seen"][0]
+
+
+def test_the_command_goes_on_with_the_file_the_site_made(seen: dict[str, Any]) -> None:
+    _, second = seen["command"]
+    assert [step.detail for step in second if step.sent][0] == "published the commitment"  # the hash was sent from the site
+    assert seen["chain_result"]["counted"] == 4

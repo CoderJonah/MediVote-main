@@ -8,7 +8,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fromHex, toHex } from '../js/medivote/codec.mjs';
+import { canonicalBytes, fromHex, toHex } from '../js/medivote/codec.mjs';
+import { ElectionConfig, TrusteeInfo } from '../js/medivote/election.mjs';
+import { Point } from '../js/medivote/group.mjs';
 import { VoterKey } from '../js/medivote/keyfile.mjs';
 import { RollEntry } from '../js/medivote/roll.mjs';
 import { NEEDS_ID, SCREENS, startSite } from '../site.mjs';
@@ -16,7 +18,8 @@ import { parseRoute, readConfig, routeTo } from '../site/core.mjs';
 import { firstChoices, fitsOnALine, headToHeadWinner, instantRunoff, middleVoter, pairwiseMatrix, recount } from '../site/count.mjs';
 import { LIBRARY, libraryRankings, rankingsOnALine, threeWays } from '../site/pictures.mjs';
 import { PracticeNode } from '../site/practice.mjs';
-import { RoleKey } from '../site/roles.mjs';
+import { RoleKey, electionCreateTx, makeTransportKey } from '../site/roles.mjs';
+import { TrusteeWork, trusteeDoor } from '../site/trustee.mjs';
 import { agreement } from '../site/views_read.mjs';
 import { localInputValue, msFromLocalInput, parseRegistrations, parseTrustees, sortRegistrations } from '../site/views_organize.mjs';
 import { ordinal, sayRanking, shuffled } from '../site/views_vote.mjs';
@@ -75,7 +78,7 @@ test('files: the same strict policy as the plain page, one script, one style she
 test('files: no markup from strings, no storage, no address of another site, and one way to the network', () => {
   const never = [
     /innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser|createContextualFragment|srcdoc/, /\beval\s*\(|new Function|setTimeout\s*\(\s*['"`]/,
-    /localStorage|sessionStorage|indexedDB|\.cookie|caches\.|serviceWorker|sendBeacon|WebSocket|XMLHttpRequest|EventSource|postMessage/, /console\.|window\.open/, /https?:\/\/(?!practice\.invalid|NODE:PORT)/,
+    /localStorage|sessionStorage|indexedDB|\.cookie|caches\.|serviceWorker|sendBeacon|WebSocket|XMLHttpRequest|EventSource|postMessage/, /console\.|window\.open/, /https?:\/\/(?!practice\.invalid|NODE:PORT|127\.0\.0\.1)/,
   ];
   for (const [name, code] of SCRIPTS) {
     for (const pattern of never) assert.ok(!pattern.test(code), `${name}: ${pattern}`);
@@ -596,7 +599,12 @@ test('organizing: only totals can be opened when the rule and the ballots allow 
 });
 
 test('keys: a trustee gets two files and one line to send', async () => {
-  const reader = await visit({ address: '#keys' });
+  const website = await visit({ address: '#keys' });
+  await website.$('key-kind-trustee').click();
+  website.sees(/So this website makes none/);
+  assert.equal(website.doc.getElementById('key-password'), null);
+  sound(website, 'trustee keys on a website');
+  const reader = await visit({ address: '#keys', origin: 'http://localhost:26657' });
   await reader.$('key-kind-trustee').click();
   await reader.type('key-password', PASSWORD);
   await reader.type('key-again', PASSWORD);
@@ -669,4 +677,227 @@ test('the menu opens, closes with Escape, and marks where the reader is', async 
   assert.equal(reader.doc.activeElement, button);
   await reader.open('organize-new');
   assert.deepEqual(reader.$('menu').querySelectorAll('a').filter((node) => node.hasAttribute('aria-current')).map((node) => node.textContent), ['Organize']);
+});
+
+// -- the trustees ------------------------------------------------------------------------------------------
+
+/** A new election on the practice chain with these trustees, made without the form.  Resolves to its id. */
+async function practiceElection(reader, { trustees = null, threshold = 2 } = {}) {
+  const { site } = reader;
+  const { practice } = site;
+  const bytes = (hex) => fromHex(hex);
+  const config = new ElectionConfig({
+    chainId: site.network.chainId, title: 'Which tree for the yard?', candidates: ['Oak', 'Maple', 'Birch'], ballotMode: 'encrypted_ranking', tallyRule: 'condorcet_irv', allowTruncation: true,
+    opensAtMs: practice.timeMs + 86400000, closesAtMs: practice.timeMs + 2 * 86400000, registrar: bytes(practice.registrar.publicHex),
+    trustees: trustees ?? practice.trustees.map((item) => new TrusteeInfo(item.name, bytes(item.sign_key), Point.fromHex(item.transport_key))),
+    threshold, ringSize: 4, nonce: new Uint8Array(16).fill(threshold),
+  });
+  await site.sendAndWait(await electionCreateTx(config, practice.admin));
+  return toHex(config.electionId);
+}
+async function closedList(reader, id) {
+  await reader.open('manage', id);
+  await reader.press('Make 12 pretend voters');
+  await reader.press('Check the lines');
+  await reader.press('Add 12 voters');
+  await reader.type('seal-count', '12');
+  await reader.press('Close the voter list');
+}
+const stepsDone = (reader) => reader.doc.querySelectorAll('.phase-done').map((node) => node.querySelector('h3').textContent.replace(/Done.*$/, ''));
+
+test('trustee: one missing step of a recorded key, done with the real checks', async () => {
+  const reader = await practising();
+  const id = reader.id('mural-theme');
+  await reader.open('manage', id);
+  await reader.main.querySelectorAll('a').find((link) => link.textContent === 'Be a trustee') ?? assert.fail('no way to the trustee tools');
+  await reader.open('trustee', id);
+  sound(reader, 'the trustee tools');
+  await reader.press('Be Practice trustee 3');
+  reader.sees(/Check the pieces you got/);
+  sound(reader, 'a step of a trustee');
+  await reader.press('Check them and prove my share');
+  reader.sees(/The registrar still has to close the voter list/);
+  assert.equal(stepsDone(reader).length, 4);
+  // Another chair of the same election has nothing left to do in the key either.
+  await reader.press('Stop being this trustee');
+  await reader.press('Be Practice trustee 1');
+  reader.sees(/The registrar still has to close the voter list/);
+});
+
+test('trustee: the part that was missing opens the ballots and the count follows', async () => {
+  const reader = await practising();
+  const id = reader.id('market-day');
+  await reader.open('trustee', id);
+  await reader.press('Be Practice trustee 1');
+  reader.sees(/Voting is over\. This opens your part of the 12 ballots\. They open only together with 1 other trustee\./);
+  await reader.press('Open my part of the ballots');
+  reader.sees(/This election is counted\. Your work is done\./);
+  sound(reader, 'a trustee whose work is done');
+  await reader.open('result', id);
+  await reader.press('Count on this device');
+  reader.sees(/Same result|got the same head-to-head table/);
+  await reader.open('trustee', id);
+  assert.equal(reader.buttons(/^Be /).length, 0);
+});
+
+test('trustee: every step from the election file to the count, and the file is needed', async () => {
+  const reader = await practising();
+  const id = await practiceElection(reader);
+  await reader.open('trustee', id);
+  await reader.press('Be Practice trustee 2');
+  reader.sees(/It cannot be made again/);
+  await reader.type('trustee-new-password', PASSWORD);
+  await reader.type('trustee-new-again', PASSWORD);
+  await reader.press('Make and save the file');
+  const first = reader.saved.at(-1);
+  assert.equal(first.name, 'trustee-election.json');
+  sound(reader, 'a new election file');
+  // A second one replaces the first; the first is then not the copy that counts.
+  await reader.type('trustee-new-password', PASSWORD);
+  await reader.type('trustee-new-again', PASSWORD);
+  await reader.press('Make and save the file');
+  const saved = reader.saved.at(-1).bytes;
+  reader.choose('trustee-saved-file', first.bytes);
+  await reader.type('trustee-saved-password', PASSWORD);
+  await reader.press('Check my copy');
+  reader.sees(/not the one that was just made/);
+  const height = reader.site.practice.height;
+  reader.choose('trustee-saved-file', saved);
+  await reader.type('trustee-saved-password', PASSWORD);
+  await reader.press('Check my copy');
+  assert.equal(reader.site.practice.height, height, 'nothing is published before the file was read back');
+
+  await reader.press('Lock in my part');
+  await reader.press('Publish the public half');
+  await reader.press('Send the pieces');
+  await reader.press('Check them and prove my share');
+  reader.sees(/The registrar still has to close the voter list/);
+  await closedList(reader, id);
+  // Away and back: the practice chair remembers what the trustee keeps.
+  await reader.open('trustee', id);
+  await reader.press('Be Practice trustee 2');
+  await reader.press('Add my part');
+  reader.sees(/You are needed again when voting is over/);
+  assert.deepEqual(stepsDone(reader).length, 5);
+  await reader.press('Skip to the opening time');
+  await reader.press('Let pretend voters vote');
+  await reader.press('Close voting now');
+  assert.equal(reader.buttons('Let the trustees open the ballots').length, 1);
+  await reader.press('Open my part of the ballots');
+  reader.sees(/This election is counted/);
+  await reader.open('record', id);
+  sound(reader, 'the record of an election with a trustee');
+  assert.ok(!reader.text.includes(PASSWORD));
+});
+
+test('trustee: with keys of their own the reader is waited for, and a lost or foreign file stops them', async () => {
+  const reader = await practising();
+  const { practice } = reader.site;
+  const sign = await RoleKey.generate('trustee-sign');
+  const transport = await makeTransportKey(PASSWORD, SMALL);
+  const others = practice.trustees.slice(0, 2).map((item) => new TrusteeInfo(item.name, fromHex(item.sign_key), Point.fromHex(item.transport_key)));
+  const trustees = [...others, new TrusteeInfo('Me', fromHex(sign.publicHex), Point.fromHex(transport.publicHex))];
+  const id = await practiceElection(reader, { trustees, threshold: 3 });
+  const signFile = await sign.encrypt(PASSWORD, SMALL);
+  const enter = async () => {
+    await reader.open('trustee', id);
+    assert.equal(reader.buttons(/^Be /).length, 2);
+    reader.choose('trustee-sign-file', signFile);
+    reader.choose('trustee-transport-file', transport.file);
+    await reader.type('trustee-password', PASSWORD);
+    await reader.press('Open my keys');
+  };
+  await reader.open('trustee', id);
+  reader.choose('trustee-sign-file', transport.file);
+  reader.choose('trustee-transport-file', signFile);
+  await reader.type('trustee-password', PASSWORD);
+  await reader.press('Open my keys');
+  reader.sees(/needs one of the kind "trustee-sign"/);
+  await enter();
+  reader.sees(/The keys of Me|You are Me/);
+  await reader.type('trustee-new-password', PASSWORD);
+  await reader.type('trustee-new-again', PASSWORD);
+  await reader.press('Make and save the file');
+  const saved = reader.saved.at(-1).bytes;
+  await reader.press('Go on without checking it');
+  await reader.press('Lock in my part');
+  // The pretend trustees cannot finish without the reader.
+  await reader.open('manage', id);
+  reader.sees(/0 of 3 trustees have finished/);
+  assert.equal(practice.trusteesCan(id), null);
+  await enter();
+  reader.sees(/Open your election file/);
+  assert.equal(reader.buttons('Make and save the file').length, 0, 'a second file is never offered');
+  reader.choose('trustee-state-file', signFile);
+  await reader.type('trustee-state-password', PASSWORD);
+  await reader.press('Open my election file');
+  reader.sees(/needs the trustee's election file/);
+  reader.choose('trustee-state-file', saved);
+  await reader.type('trustee-state-password', PASSWORD);
+  await reader.press('Open my election file');
+  for (const label of ['Publish the public half', 'Send the pieces', 'Check them and prove my share']) await reader.press(label);
+  reader.sees(/The registrar still has to close the voter list/);
+  // In another election these keys are nobody's.
+  await reader.open('trustee', reader.id('mural-theme'));
+  reader.choose('trustee-sign-file', signFile);
+  reader.choose('trustee-transport-file', transport.file);
+  await reader.type('trustee-password', PASSWORD);
+  await reader.press('Open my keys');
+  reader.sees(/does not belong to a trustee of this election/);
+});
+
+test('trustee: a website takes no trustee key, the own computer does, and a node cannot trick one', async () => {
+  const node = await PracticeNode.create(JSON.parse(file('practice', 'chain.json')));
+  const id = node.slugs.get('market-day');
+  let lie = null;
+  const posted = [];
+  const answer = async (url, options) => {
+    if (!url.startsWith(node.origin)) return null;
+    if (options?.method === 'POST') posted.push(url);
+    const real = await node.fetch(url, options);
+    const changed = lie?.(decodeURIComponent(url), JSON.parse(await real.text()));
+    return changed ? { ok: true, status: 200, text: async () => JSON.stringify(changed) } : real;
+  };
+  const live = async (origin) => {
+    const reader = await visit({ origin, answer });
+    await reader.site.connectLive(node.genesisBytes, node.origin, { name: 'A live one' });
+    await reader.open('trustee', id);
+    return reader;
+  };
+  const website = await live('https://themedian.example');
+  website.sees(/This website does not take a trustee’s key/);
+  sound(website, 'the trustee tools on a website');
+  assert.equal(website.doc.querySelectorAll('input').length, 0);
+  assert.equal(trusteeDoor({ isPractice: false, env: { origin: 'http://127.0.0.1.example.org' } }), null);
+  assert.equal(trusteeDoor({ isPractice: false, env: { origin: 'http://[::1]:26657' } }), 'own');
+
+  const own = await live('http://127.0.0.1:26657');
+  own.sees(/This page was loaded from this computer/);
+  assert.ok(own.doc.getElementById('trustee-sign-file') && own.doc.getElementById('trustee-transport-file'));
+  sound(own, 'the trustee tools on the own computer');
+
+  // The same work without the screen, against a node that lies.
+  const { signKey, transportSecret, kept } = node.takeChair(id, 1);
+  const client = own.site.client;
+  const work = await new TrusteeWork({ client, idHex: id, chainId: 'practice', workLimit: 2000, signKey, transportSecret, send: async (tx) => (await client.submitTx(tx), node.height) }).open();
+  work.useSession(kept);
+  assert.equal((await work.next()).step, 'open');
+  const change = (part, make) => (url, body) => (url.includes(part) ? make(body) : null);
+  const ballot = node.slugs.get('empty-lot');
+  const { value: other } = JSON.parse(await (await node.fetch(`${node.origin}/v1/state?key=election/${ballot}/bases/000000`)).text());
+  const lies = [
+    [change('/bases/000000', (body) => ({ ...body, proof: { ...body.proof, value: toHex(canonicalBytes(other)) } })), /could not be proved/], // ballots of an open election
+    [change('/bases/000000', (body) => ({ ...body, proof: null, value: null })), /list of what to open is incomplete/],
+    [change('/bases/000000', (body) => ({ ...body, height: 5 })), /could not be proved|old state/],
+    [change('/meta', (body) => ({ ...body, proof: { ...body.proof, value: body.proof.value.replace(toHex(new TextEncoder().encode('"closed"')), toHex(new TextEncoder().encode('"sealed"'))) } })), /could not be proved/],
+  ];
+  for (const [make, says] of lies) {
+    lie = make;
+    await assert.rejects(work.act('open'), says);
+  }
+  assert.equal(posted.length, 0, 'nothing was sent while the node lied');
+  lie = null;
+  assert.equal((await work.act('open')).step, 'over');
+  assert.equal(posted.length, 1);
+  assert.ok(!JSON.stringify(work).includes(toHex(kept).slice(82, 146)));
 });

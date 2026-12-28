@@ -15,7 +15,7 @@ mean the same thing.
 
 **Nothing in it is secret and nothing in it is real.**  Every key is derived
 from a public label, and the file even contains the secret keys of the
-validators and of the practice elections, because the page has to go on
+validators and of the practice trustees, because the page has to go on
 writing blocks and has to open the ballots at the end.  The choices, the
 voters and the ballots are made up.
 
@@ -38,8 +38,11 @@ The file is one JSON object:
 ``elections``
     ``[{"id", "slug", "note"}]``: what each practice election is there to show.
 ``secrets``
-    The election secret keys, the administrator's and registrar's seeds, the
-    trustees' keys, and the keys of the voters who have not voted yet.
+    The administrator's and registrar's seeds, the trustees' keys (signing
+    seed and transport secret), what each trustee keeps between its steps in
+    the elections that are not over (``sessions``, without the final share,
+    which follows from it and the chain), and the keys of the voters who have
+    not voted yet.
 
 Ballots are made with fresh randomness, so two runs differ; ``--check``
 therefore decodes the committed file and verifies it instead of comparing.
@@ -66,7 +69,6 @@ from medivote.chain.state import State  # noqa: E402
 from medivote.chain.tx import Tx  # noqa: E402
 from medivote.chain.validators import Validator, ValidatorSet  # noqa: E402
 from medivote.codec import canonical_bytes  # noqa: E402
-from medivote.crypto import shamir  # noqa: E402
 from medivote.crypto.group import N, base_mul  # noqa: E402
 from medivote.crypto.sigs import SigningKey  # noqa: E402
 from medivote.election import install, queries, txs  # noqa: E402
@@ -120,6 +122,7 @@ class Vote:
     ring_size: int = 6
     truncation: bool = True
     sessions: list[TrusteeSession] = field(default_factory=list)
+    kept: list[bytes] = field(default_factory=list)  # each session as it was before its first step
 
     def config(self) -> ElectionConfig:
         return ElectionConfig(
@@ -200,6 +203,7 @@ class Recorder:
         config, eid = vote.config(), vote.eid
         transport = [trustee.transport_key for trustee in config.trustees]
         vote.sessions = [TrusteeSession(eid, config.threshold, transport, i, TRUSTEE_TRANSPORT[i - 1]) for i in (1, 2, 3)]
+        vote.kept = [session.export_secret() for session in vote.sessions]
         rounds = [
             lambda i, s: txs.dkg_precommit(CHAIN, eid, s.commit_hash, TRUSTEE_SIGN[i]),
             lambda i, s: txs.dkg_commit(CHAIN, eid, s.commitment, s.commit_salt, TRUSTEE_SIGN[i]),
@@ -246,10 +250,6 @@ class Recorder:
             batch = make_batch(eid, i, vote.sessions[i - 1].final_share(), 0, bases)
             self.block([txs.decrypt_share(CHAIN, eid, batch, TRUSTEE_SIGN[i - 1])], time_ms=self.app.last_time_ms + 3 * MINUTE)
         self.block()
-
-    def secret(self, vote: Vote) -> int:
-        """The election's secret key.  Only a practice election may ever be put together like this."""
-        return sum(shamir.lagrange_coefficient(i, [1, 2]) * vote.sessions[i - 1].final_share() for i in (1, 2)) % N
 
 
 def practice_votes() -> dict[str, Vote]:
@@ -363,10 +363,13 @@ def record() -> dict[str, Any]:
             "admin": ADMIN.seed.hex(),
             "registrar": REGISTRAR.seed.hex(),
             "trustees": [
-                {"name": name, "sign_key": sign.public_key.hex(), "transport_key": base_mul(transport).to_hex()}
+                {
+                    "name": name, "seed": sign.seed.hex(), "sign_key": sign.public_key.hex(),
+                    "transport_key": base_mul(transport).to_hex(), "transport_secret": f"{transport:064x}",
+                }  # fmt: skip
                 for name, sign, transport in zip(TRUSTEE_NAMES, TRUSTEE_SIGN, TRUSTEE_TRANSPORT)
             ],
-            "elections": {votes[slug].eid.hex(): f"{chain.secret(votes[slug]):064x}" for slug in ("empty-lot", "market-day", "mural-theme", "pool-lanes")},
+            "sessions": {votes[slug].eid.hex(): [blob.hex() for blob in votes[slug].kept] for slug in ("empty-lot", "market-day", "mural-theme", "pool-lanes")},
             "voters": {
                 votes[slug].eid.hex(): [f"{scalar(f'{slug}-voter-{i}'):064x}" for i in range(len(votes[slug].rankings), votes[slug].voters)]
                 for slug in ("empty-lot", "pool-lanes")
@@ -402,10 +405,17 @@ def check(data: Any) -> list[str]:
     for election_id, explanation in data["explanations"].items():
         if explanation_obj(state, bytes.fromhex(election_id)) != explanation:
             problems.append(f"the explanation of {election_id[:8]} is not what the code says today")
-    for election_id, secret in data["secrets"]["elections"].items():
-        stored = state.get(f"election/{election_id}/dkg/keys")
-        if stored is None or base_mul(int(secret, 16)).to_hex() != stored["election_key"]:
-            problems.append(f"the secret of {election_id[:8]} does not belong to its key")
+    transport = [int(trustee["transport_secret"], 16) for trustee in data["secrets"]["trustees"]]
+    for election_id, blobs in data["secrets"]["sessions"].items():
+        eid = bytes.fromhex(election_id)
+        config, transcript = queries.get_config(state, eid), queries.get_dkg_transcript(state, eid)
+        keys = [base_mul(secret) for secret in transport]
+        assert config is not None and transcript is not None
+        for index, blob in enumerate(blobs, start=1):
+            session = TrusteeSession.restore(eid, config.threshold, keys, index, transport[index - 1], bytes.fromhex(blob))
+            stored = state.get(f"election/{election_id}/dkg/keys")["verification_keys"][index - 1]
+            if session.receive(transcript.commitments, transcript.shares) or base_mul(session.final_share()).to_hex() != stored:
+                problems.append(f"what trustee {index} keeps for {election_id[:8]} does not belong to its key")
     return problems
 
 

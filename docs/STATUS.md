@@ -29,7 +29,8 @@ step can be checked again later from the record alone.
 * **Auditor:** checks an election again from the public record
   (`medivote/audit/`, `medivote audit export`, `medivote audit verify`).
 * **Website:** makes the ballot on the voter's own device, and lets
-  administrators and registrars do their part ([`WEBSITE.md`](WEBSITE.md)).
+  administrators and registrars do their part.  Trustees can do theirs on the
+  same screens, served by their own computer ([`WEBSITE.md`](WEBSITE.md)).
 * **Backups:** encrypted, signed copies of a node, and a restore that checks
   the chain again (`medivote/backup/`).
 

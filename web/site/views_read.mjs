@@ -164,6 +164,8 @@ function countingLine(view) {
 
 const BATCHES = 100;
 
+const ceremonySteps = (data) => [data.hashes, data.commitments, data.shares, data.ready];
+
 /**
  * What changes about an election while it is watched, as one string: the
  * node's short summary, which is all that is asked for every few seconds.
@@ -171,7 +173,7 @@ const BATCHES = 100;
  */
 export async function glance(site, id) {
   const { data } = await site.requireClient().view(`/v1/elections/${id}`);
-  const more = data.status === 'setup' && data.ceremony_complete !== true ? (await site.requireClient().electionView('ceremony', id)).data.ready : 0;
+  const more = data.status === 'setup' && data.ceremony_complete !== true ? ceremonySteps((await site.requireClient().electionView('ceremony', id)).data) : 0;
   const parts = data.status === 'closed' ? (await site.requireClient().electionView('decryption', id, 0, 1)).data.batch_count : 0;
   return JSON.stringify([data.status, data.ballot_count, data.roll_count, data.roll_sealed, data.ceremony_complete, data.ring_sizes?.length, data.decryption, more, parts]);
 }
@@ -242,7 +244,7 @@ export function election(site, id) {
       'div',
       {},
       h('header', { class: 'page-head' }, h('p', {}, chip(site, status)), h('h1', { tabindex: '-1' }, config.title), h('p', { class: 'lead' }, failure ?? say.line)),
-      h('div', { class: 'row' }, actions, site.link('Public record', 'record', id, { class: 'button' }), status === 'tallied' || status === 'failed' ? null : site.link('Organizer tools', 'manage', id, { class: 'button' })),
+      h('div', { class: 'row' }, actions, site.link('Public record', 'record', id, { class: 'button' }), status === 'tallied' || status === 'failed' ? null : site.link('Organizer tools', 'manage', id, { class: 'button' }), site.isPractice && ['setup', 'closed'].includes(status) ? site.link('Be a trustee', 'trustee', id, { class: 'button' }) : null),
       practiceControls(site, id, refresh),
       h(
         'div',

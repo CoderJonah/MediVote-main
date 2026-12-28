@@ -7,9 +7,8 @@
 // here is new cryptography: it puts the existing pieces together the way
 // medivote/crypto/sigs.py and medivote/chain/tx.py do.
 //
-// Trustees are not here.  Their work (making the election key together,
-// opening the ballots) exists only in the command-line program; this page can
-// make their two key files and show their progress, and nothing more.
+// A trustee's two key files are made here too; what a trustee does with them
+// (making the election key together, opening the ballots) is trustee.mjs.
 
 import { canonicalBytes, taggedHash, toHex } from '../js/medivote/codec.mjs';
 import { ElectionConfig, ValidationError, checkElectionId } from '../js/medivote/election.mjs';

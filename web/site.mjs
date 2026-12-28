@@ -11,6 +11,7 @@ import { mark } from './site/pictures.mjs';
 import * as learn from './site/views_learn.mjs';
 import * as organizers from './site/views_organize.mjs';
 import * as read from './site/views_read.mjs';
+import * as trustees from './site/views_trustee.mjs';
 import * as voters from './site/views_vote.mjs';
 
 const NAME = 'MediVote';
@@ -28,6 +29,7 @@ export const SCREENS = Object.freeze({
   organize: organizers.organize,
   'organize-new': organizers.organizeNew,
   manage: organizers.manage,
+  trustee: trustees.trustee,
   keys: organizers.keys,
   how: learn.how,
   safety: learn.safety,
@@ -35,7 +37,7 @@ export const SCREENS = Object.freeze({
   about: learn.about,
   device: learn.device,
 });
-export const NEEDS_ID = Object.freeze(['election', 'result', 'record', 'vote', 'register', 'manage']);
+export const NEEDS_ID = Object.freeze(['election', 'result', 'record', 'vote', 'register', 'manage', 'trustee']);
 
 const MENU = [['Elections', 'elections'], ['Check a ballot', 'check'], ['How it works', 'how'], ['Organize', 'organize']];
 const FOOT = [['How it works', 'how'], ['What it cannot do', 'safety'], ['The network', 'network'], ['Test this device', 'device'], ['Who runs this site', 'about']];
@@ -113,7 +115,7 @@ export async function startSite(doc, environment = browserEnvironment(doc)) {
           : h('div', { class: 'wrap' }, h('p', {}, h('b', {}, environment.notice?.[0] ?? 'Test software.'), ` ${environment.notice?.[1] ?? 'Not for real elections yet.'} `, site.link('See the limits', 'safety'))),
     );
     $('strip').classList.toggle('strip-practice', site.isPractice);
-    const here = (name) => (name === current.name || (name === 'elections' && ['election', 'vote', 'register', 'result', 'record'].includes(current.name)) || (name === 'organize' && ['organize-new', 'manage', 'keys'].includes(current.name)) ? 'page' : null);
+    const here = (name) => (name === current.name || (name === 'elections' && ['election', 'vote', 'register', 'result', 'record'].includes(current.name)) || (name === 'organize' && ['organize-new', 'manage', 'trustee', 'keys'].includes(current.name)) ? 'page' : null);
     site.fill(menu, h('ul', {}, MENU.map(([label, name]) => h('li', {}, site.link(label, name, null, { 'aria-current': here(name) })))));
     site.fill(
       $('foot'),

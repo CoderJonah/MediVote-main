@@ -119,6 +119,41 @@ const steps = {
     return { checked, added, closed: reader.text };
   },
 
+  /** A trustee opens their keys on the page their own computer serves, and presses the buttons named in `presses`. */
+  async trustee({ election, keys, state, presses }) {
+    const reader = await visit();
+    await reader.open('trustee', election);
+    reader.sees(/This page was loaded from this computer/);
+    reader.choose('trustee-sign-file', bytes(keys.sign));
+    reader.choose('trustee-transport-file', bytes(keys.transport));
+    await reader.type('trustee-password', keys.password);
+    await reader.press('Open my keys');
+    let made = null;
+    if (state === null) {
+      await reader.type('trustee-new-password', PASSWORD);
+      await reader.type('trustee-new-again', PASSWORD);
+      await reader.press('Make and save the file');
+      made = text(reader.saved[0].bytes);
+      assert.ok(!out.asked.some((line) => line.startsWith('POST')));
+      reader.choose('trustee-saved-file', bytes(made));
+      await reader.type('trustee-saved-password', PASSWORD);
+      await reader.press('Check my copy');
+    } else {
+      reader.choose('trustee-state-file', bytes(state));
+      await reader.type('trustee-state-password', 'not the password');
+      await reader.press('Open my election file');
+      reader.sees(/wrong password/);
+      await reader.type('trustee-state-password', PASSWORD);
+      await reader.press('Open my election file');
+    }
+    const seen = [];
+    for (const label of presses) {
+      await reader.press(label);
+      seen.push(reader.text);
+    }
+    return { state: made ?? state, seen, passwords_left: reader.doc.querySelectorAll('input').map((input) => input.value).filter(Boolean) };
+  },
+
   async vote({ election, key_file, ranking, choices }) {
     const reader = await visit();
     await reader.open('vote', election);

@@ -24,13 +24,43 @@ The older page with everything in one long form is still there as
 | Result | Read who won and why, and count the published rankings again on the visitor's own device. |
 | Public record | See the trustees' steps, the ballots, and the commands for a full audit. |
 | Organize | Write an election and sign it as administrator; add voters and close the list as registrar; make key files. |
+| Trustee tools | Do a trustee's six steps, from the election key to the opening of the ballots. Real keys only on the trustee's own computer (below). |
 | How it works, limits, network, who runs it | Read about it in plain words. |
 | Test this device | Try everything a voter needs, with keys that are thrown away. |
 
-What the site does not do: the trustees' steps.  Making the election key,
-sorting the voters into groups and opening the ballots need the `medivote`
-command on each trustee's own machine.  The site shows the commands and how far
-each trustee is.
+## Trustees: the same site, on their own computer
+
+A trustee's steps (the election key, the voters' groups, the opening of the
+ballots) have a screen, `#trustee-<election id>`.  In practice it works
+anywhere.  With real keys it works only when the page was loaded from the
+trustee's own computer, that is from `localhost`, `127.0.0.1` or `[::1]`.
+
+The reason: whoever serves a page can change it, and a changed page can keep
+the keys that are opened in it.  If all the trustees of an election used one
+website, whoever controls that site could collect enough keys to read every
+ballot, and nobody would see it.  Having several trustees is meant to make that
+impossible.  So the public site explains this and asks for no key.  A site that
+was changed could ask anyway: tell trustees never to open their key files on a
+page that does not come from their own computer.
+
+What a trustee does instead:
+
+1. Run a node of the network on the computer with the key files.  It need not
+   be a validator.
+2. Set `rpc.static_dir` in its `config.json` to a copy of `web/` that has the
+   network's `site.json` and genesis file, taken from the program and not from
+   the public site.
+3. Open `http://127.0.0.1:26657/#trustee-<election id>` (the port is
+   `rpc.port`).
+
+The page reads everything a key touches with a proof under a block the
+validators signed.  It opens ballots only from a state at or after the block
+that closed the election.
+
+The trustee saves one file per election before the first step and opens it once
+to show that it was saved.  It is the state file of `medivote election
+trustee-step`, so a trustee can go on with the command, or come from it, at any
+step.  It cannot be made again.
 
 ## Practice
 
@@ -167,6 +197,8 @@ web/site/core.mjs                     networks, addresses, shared pieces of a sc
 web/site/views_*.mjs                  the screens
 web/site/practice.mjs                 the practice node
 web/site/roles.mjs                    keys and messages of administrators and registrars
+web/site/trustee.mjs                  a trustee's steps, and what is proved before a key is used
+web/js/medivote/trustee.mjs           a trustee's cryptography
 web/site/count.mjs, pictures.mjs      counting on the device, and the drawings
 web/site/words.mjs                    what the site says about states, rules and limits
 ```
@@ -177,7 +209,10 @@ web/site/words.mjs                    what the site says about states, rules and
   stand-in document, votes, loses an answer on the way, uses wrong keys and
   runs an election from the first word to the count.
 * `tests/integration/test_site_against_node.py` runs one whole election from the
-  site's screens against a real node over HTTP.  Python plays the trustees.
+  site's screens against a real node over HTTP.  One trustee does every step on
+  the site; another starts there and goes on with the command's code.
+* `tests/interop/test_js_trustee.py`: a JavaScript trustee among Python ones,
+  each judging the other's messages.
 * `tests/unit/test_site.py` compares the practice node with the Python code, and
   the site's words with every state, rule and failure the chain knows.
 * `tests/unit/test_node_static.py` checks that the files do only what their

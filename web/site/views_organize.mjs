@@ -3,8 +3,7 @@
 //
 // The site can do the administrator's and the registrar's part, because each
 // is a signed message.  The trustees' part (the election key, the groups, the
-// opening of the ballots) is done with the medivote command, on the
-// trustees' own machines; here it is shown and never done.
+// opening of the ballots) has a screen of its own, views_trustee.mjs.
 
 import { canonicalBytes, fromHex, toHex } from '../js/medivote/codec.mjs';
 import { ElectionConfig, MODE_PAIRWISE, NONCE_BYTES, RULES as RULE_NAMES, TrusteeInfo, ruleNeedsRankings } from '../js/medivote/election.mjs';
@@ -17,7 +16,9 @@ import { practiceControls } from './practice_controls.mjs';
 import { PRACTICE_RULES } from './practice.mjs';
 import { RoleKey, electionCreateTx, makeTransportKey, rollAddTx, rollSealTx } from './roles.mjs';
 import { listed, modeOf, plural, ruleOf, statusOf, when } from './words.mjs';
+import { trusteeDoor } from './trustee.mjs';
 import { glance, loadElectionView, phases } from './views_read.mjs';
+import { trusteeCommand } from './views_trustee.mjs';
 import { newKeyForm } from './views_vote.mjs';
 
 const ADD_AT_ONCE = 100; // roll entries in one transaction, as `medivote election roll-add` sends them
@@ -45,7 +46,7 @@ export function organize(site) {
           { class: 'doors' },
           role('Administrator', 'Named in the genesis file of the network', 'Puts the election on the chain: the question, the choices, the counting rule, the dates and the trustees. None of it can be changed afterwards.', site.link('Write a new election', 'organize-new')),
           role('Registrar', 'Named in the election', 'Decides who may vote. Checks each voter, adds their key to the list, and closes the list.', site.link('Pick an election', 'elections')),
-          role('Trustees', 'Named in the election, with how many must act together', 'Make the election key together, sort the voters into groups, and open the ballots when voting is over. They use the medivote command on their own machines, not this site.', site.link('Make trustee keys', 'keys')),
+          role('Trustees', 'Named in the election, with how many must act together', 'Make the election key together, sort the voters into groups, and open the ballots when voting is over. Each of them does it on their own computer, never on a shared website.', h('p', { class: 'row' }, site.link('Pick an election', 'elections'), site.link('Make trustee keys', 'keys'))),
         ),
       ),
       h(
@@ -546,19 +547,19 @@ export function manage(site, id) {
     );
   };
 
-  // The trustees' part: shown, not done.
+  // The trustees' part has its own screen.
   const trusteeSection = (view) => {
     if (view.status === 'failed' || view.status === 'tallied') return null;
     const people = view.config.trustees;
-    const step = `medivote election trustee-step --node http://NODE:PORT --genesis genesis.json --election ${id} --key-file trustee-sign.json --transport-key-file trustee-transport.json --state-file trustee-state.json`;
     return h(
       'section',
       {},
       h('h2', {}, 'The trustees'),
       h('p', {}, `${listed(people.map((trustee, i) => trustee.name || `Trustee ${i + 1}`))}. Any ${view.config.threshold} of them can open the ballots.`),
-      site.isPractice ? h('p', {}, 'In practice the button at the top does their part. In a real election each of them runs a command on their own machine:') : h('p', {}, 'Each of them runs this command on their own machine, again and again, until it says there is nothing to do. It works out the next step by itself, from the first step to the count.'),
-      site.copyBlock(step, 'For each trustee'),
-      site.box('warn', 'The state file has to be backed up', h('p', {}, 'After its first step the file cannot be made again. A trustee who loses it cannot finish the key or open the ballots.')),
+      h('p', {}, site.isPractice ? 'The button at the top does their part for you, or you can be one of them yourself.' : 'Each of them makes the key, sorts the voters and opens the ballots with their own two key files.'),
+      h('p', { class: 'row' }, site.link(site.isPractice ? 'Be a trustee' : 'Trustee tools', 'trustee', id, { class: 'button' })),
+      h('details', {}, h('summary', {}, 'The same with a command'), h('p', {}, 'Each trustee runs it on their own machine, again and again, until it says there is nothing to do.'), site.copyBlock(trusteeCommand(id), 'For each trustee')),
+      site.box('warn', 'The election file has to be backed up', h('p', {}, 'Each trustee saves one file with their first step, and it cannot be made again. A trustee who loses it cannot finish the key or open the ballots.')),
     );
   };
 
@@ -595,7 +596,7 @@ export function keys(site) {
     registrar: { name: 'The registrar', line: 'The registrar adds voters and closes the list. The administrator needs the public key to write the election.', make: (password) => signing('registrar', password, 'Public key for the administrator') },
     trustee: {
       name: 'A trustee',
-      line: 'A trustee has two keys. Both files are needed for the medivote command.',
+      line: 'A trustee has two keys, and needs both files for every step. Make them on your own computer.',
       named: true,
       make: async (password, name) => {
         const sign = await RoleKey.generate('trustee-sign');
@@ -617,6 +618,16 @@ export function keys(site) {
   const form = h('div', {});
   const chosen = (key) => {
     const kind = kinds[key];
+    if (key === 'trustee' && trusteeDoor(site) === null) {
+      site.fill(
+        form,
+        site.box('warn', 'Make trustee keys on your own computer', h('p', {}, 'Whoever controls a website could keep a copy of the keys that are made on it, and enough trustees’ keys open every ballot. So this website makes none.')),
+        h('p', {}, 'Make them with these two commands, or on this same screen when your own node serves it. In practice you can try it here.'),
+        site.copyBlock('medivote keys new --kind trustee-sign --out trustee-sign.json', 'Signing key'),
+        site.copyBlock('medivote keys new --kind trustee-transport --out trustee-transport.json', 'Transport key'),
+      );
+      return;
+    }
     const name = kind.named ? site.input('key-name', 'text', { maxlength: '100', autocapitalize: 'words' }) : null;
     site.fill(
       form,

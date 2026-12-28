@@ -276,7 +276,7 @@ export function about(site) {
         { class: 'crosses' },
         h('li', {}, h('b', {}, 'This page.'), ' Whoever controls the site could serve a changed page that looks at your ranking. A copy you run yourself, from the published source, does not have that problem.'),
         h('li', {}, h('b', {}, 'The registrar.'), ' They decide who is on the voter list.'),
-        h('li', {}, h('b', {}, 'The trustees.'), ' Enough of them together can read the ballots early. They should come from different sides.'),
+        h('li', {}, h('b', {}, 'The trustees.'), ' Enough of them together can read the ballots early. They should come from different sides. This site never asks for a trustee’s key: they work on their own computers.'),
       ),
       h('h2', {}, 'Keeping it neutral'),
       h(

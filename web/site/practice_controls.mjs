@@ -11,7 +11,7 @@ export function practiceControls(site, id, refresh) {
   const can = practice.trusteesCan(id);
   const act = (label, line, action, working) => h('div', { class: 'practice-act' }, h('p', {}, line), site.button(label, async () => { await action(); await refresh(); }, { working }));
   const acts = [];
-  if (can === 'key') acts.push(act('Let the trustees finish the key', 'Three pretend trustees make the election key together.', () => practice.trusteesAct(id), 'Making the key…'));
+  if (can === 'key') acts.push(act('Let the trustees finish the key', `${plural(practice.practiceTrustees(id).filter(({ taken }) => !taken).length, 'pretend trustee')} will do what they can of making the election key.`, () => practice.trusteesAct(id), 'Making the key…'));
   if (can === 'groups') acts.push(act('Let the trustees sort the voters', 'The voter list is closed, so the pretend trustees can sort the voters into groups.', () => practice.trusteesAct(id), 'Sorting…'));
   if (status === 'ready') acts.push(act('Skip to the opening time', 'The practice clock jumps ahead. Other practice elections see the same clock.', () => practice.skipToOpening(id), 'Opening…'));
   if (status === 'open') {

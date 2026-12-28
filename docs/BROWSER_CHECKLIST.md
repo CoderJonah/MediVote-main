@@ -94,7 +94,7 @@ With NVDA or JAWS (Windows), VoiceOver (macOS, iOS) or TalkBack (Android).
 
 ## Part 6: the website (10 minutes)
 
-Open the address itself. Do lines 35 to 42 on a phone as well, upright.
+Open the address itself. Do lines 35 to 42 and 47 on a phone as well, upright.
 
 | # | Do this | You must see |
 |---|---------|--------------|
@@ -110,6 +110,8 @@ Open the address itself. Do lines 35 to 42 on a phone as well, upright.
 | 44 | With a screen reader, rank three choices. | Each button says what it does ("Rank Playground second", "Move Playground up"). The new ranking is read out after each press. |
 | 45 | Press "Leave", then open "Test this device" and start the test. | Four lines that begin with "Works", and "This device can vote". |
 | 46 | On a node with a network in `site.json`, open "The network". | The name and the fingerprint of the genesis file, and a block number that grows. Compare the fingerprint with the published one. |
+| 47 | In practice, open "Which day should the street market be?", press "Be a trustee", then "Be Practice trustee 1", then "Open my part of the ballots". | "This election is counted. Your work is done." |
+| 48 | On a node of your own, open `http://127.0.0.1:26657/#trustee-` followed by an election's id. Then open the same election's trustee tools on the public site. | The first asks for two key files. The second asks for nothing and says to use your own computer. |
 
 ## What the page cannot check, and where it differs from the command-line client
 
