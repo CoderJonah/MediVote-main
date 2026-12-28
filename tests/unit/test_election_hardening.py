@@ -216,17 +216,22 @@ def test_no_ballot_before_the_rings_exist():
     for seed in (None, bytes(32)):
         rings = assign_rings(eid, roll, world.config.ring_size, seed=seed)
         tx = txs.ballot_cast(CHAIN, cast_ballot(world.config, key, rings, world.voters[0], RANKING))
-        forged.append(tx)
+        forged.append((tx, next(ring for ring in rings if world.voters[0].public in ring)))
         for when in (opens - 1, opens, opens + 1):
             rejected(world, tx, "the election is not open$", time_ms=when)
     # with one part of the seed on the chain, still nothing
     world.block([world.tx_seed_share(1)])
-    for tx in forged:
+    for tx, _ in forged:
         rejected(world, tx, "the election is not open$", time_ms=opens)
     # the seed arrives: the election can open, and only the chain's rings count
     world.block([world.tx_seed_share(2)])
     world.open()
-    for tx in forged:
+    # The seed is new in every run, so once in a few hundred runs a guess is the voter's real ring: then the
+    # ballot is an ordinary one, and there is nothing to refuse.
+    real = queries.get_rings(world.state, eid)
+    wrong = [tx for tx, ring in forged if ring not in real]
+    assert wrong
+    for tx in wrong:
         rejected(world, tx, "does not verify")
     world.block([world.tx_ballot(0, RANKING)])
     assert queries.ballot_count(world.state, eid) == 1

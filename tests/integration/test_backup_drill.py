@@ -806,7 +806,9 @@ def test_the_backup_key_comes_back_from_exactly_the_threshold_of_custodians_and_
     assert "too few shares: need 3, got 2" in recover(files[0], files[1], code=1)
     # A mistyped share: which one.
     text = shares[2]
-    typo = secret_file(tmp_path / "typo.txt", text[:-1] + ("a" if text[-1] != "a" else "b"))
+    # (one in the middle: the last character has spare bits, so changing it can be refused for its form instead)
+    assert text[20] != "-"
+    typo = secret_file(tmp_path / "typo.txt", text[:20] + ("a" if text[20] != "a" else "b") + text[21:])
     assert "share 2 of 3: share checksum mismatch" in recover(files[0], typo, files[1], code=1)
     # A share swapped for one of another split (the key was split again later; a custodian brings the old paper).
     again = medivote_json(
